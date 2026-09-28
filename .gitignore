@@ -22,6 +22,7 @@ logs/
 .env.production
 DELL.env
 cabinet-pm.env
+scripts/publish-office-secrets.bat
 
 # SharePoint credentials (contains client secret — never commit)
 sharepoint-config.json

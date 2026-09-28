@@ -31,6 +31,15 @@ async function start() {
     console.log(`Sync API listening on http://0.0.0.0:${config.port}`);
     console.log(`Health: http://localhost:${config.port}/health`);
     console.log(`Dashboard: http://localhost:${config.port}/dashboard`);
+    const dir = config.tabletUpdatesDir;
+    const feedPath = dir && String(dir).startsWith('\\\\')
+      ? `${String(dir).replace(/\\+$/, '')}\\version.json`
+      : path.join(dir || '', 'version.json');
+    const feedOk = dir && require('fs').existsSync(feedPath);
+    console.log(
+      `Tablet updates: ${dir || '(none)'} — version.json ${feedOk ? 'OK' : 'MISSING'}`
+    );
+    console.log(`  Feed URL: http://localhost:${config.port}/tablet-updates/version.json`);
   });
 }
 

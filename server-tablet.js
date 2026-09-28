@@ -132,6 +132,24 @@ if (cabinetEnv.loaded.length) {
   );
 }
 
+function preferHttpUpdateFeed() {
+  if (process.env.SYNC_USE_LEGACY === '1') return;
+  const sync = String(process.env.SYNC_API_URL || 'http://172.16.10.124:3090').replace(/\/$/, '');
+  const update = String(process.env.CABINET_PM_UPDATE_URL || '').trim();
+  const httpFeed = `${sync}/tablet-updates`;
+  if (!update || update.startsWith('\\\\') || update.startsWith('//')) {
+    process.env.CABINET_PM_UPDATE_URL = httpFeed;
+  }
+  if (!process.env.SYNC_API_URL) {
+    process.env.SYNC_API_URL = sync;
+  }
+}
+
+if (process.env.SYNC_USE_LEGACY !== '1' && !process.env.SYNC_API_URL) {
+  process.env.SYNC_API_URL = 'http://172.16.10.124:3090';
+}
+preferHttpUpdateFeed();
+
 // Packaged: DB under %APPDATA%\CabinetPM (survives installer upgrades).
 // Dev: ./data. Legacy <exeDir>/data is migrated once if AppData is empty.
 const { prepareTabletDatabase } = require('./backend/utils/tablet-paths');
@@ -304,9 +322,7 @@ initializeDatabase()
         if (process.env.SYNC_USE_LEGACY !== '1' && !process.env.SYNC_API_URL) {
             process.env.SYNC_API_URL = 'http://172.16.10.124:3090';
         }
-        if (!process.env.CABINET_PM_UPDATE_URL) {
-            process.env.CABINET_PM_UPDATE_URL = `${String(process.env.SYNC_API_URL || 'http://172.16.10.124:3090').replace(/\/$/, '')}/tablet-updates`;
-        }
+        preferHttpUpdateFeed();
         const { getDefaultMongoUri } = require('./backend/utils/mongo-uri');
         const mongoUri = getDefaultMongoUri();
         if (setupEnhancedMergeSyncEndpoints) {

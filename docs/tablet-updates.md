@@ -55,6 +55,37 @@ Offline or a missing feed is a quiet skip — work continues.
 node scripts/publish-tablet-update.js --out \\office-server\share\CabinetPM\updates --notes "Short release notes"
 ```
 
+**Office master (`172.16.10.124`):** From the repo root (same as 2.0.2 / 2.0.3):
+
+```bat
+scripts\publish-office-update.bat --notes "Short release notes"
+```
+
+That runs `net use \\172.16.10.124\CabinetPm /user:172.16.10.124\emerson` (password prompt), then copies `version.json` + the newest `CabinetPM-Setup-*.exe` into `\\172.16.10.124\CabinetPm\Updates`.
+
+Manual equivalent:
+
+```bat
+%SystemRoot%\System32\net.exe use \\172.16.10.124\CabinetPm /user:172.16.10.124\emerson *
+node scripts/publish-tablet-update.js --out \\172.16.10.124\CabinetPm\Updates --notes "Short release notes"
+```
+
+If login fails after a bad attempt: `%SystemRoot%\System32\net.exe use \\172.16.10.124\CabinetPm /delete /y` then try again.
+
+Optional password file (gitignored): copy `scripts/publish-office-secrets.bat.example` to `scripts/publish-office-secrets.bat` so `publish-office-update.bat` does not prompt.
+
+### HTTP 404 on `http://172.16.10.124:3090/tablet-updates/version.json`
+
+The **files on the share are fine**; the sync service on the master must expose the HTTP feed. If `/health` works but `/tablet-updates/version.json` is 404, the master is still on an old sync-server without that route.
+
+From this PC (after share login):
+
+```bat
+scripts\copy-sync-tablet-updates-patch-to-share.bat
+```
+
+On **172.16.10.124**, apply `\\172.16.10.124\CabinetPm\Updates\sync-tablet-updates-patch\README-APPLY-ON-MASTER.txt` (copy the three `sync-server` files, set `TABLET_UPDATES_DIR=C:\CabinetPm\Updates` if needed, restart the sync service). Then open `http://localhost:3090/tablet-updates/version.json` on the master — it should show your published version.
+
 For GitHub, upload `dist/installer/CabinetPM-Setup-<version>.exe` to the release, then publish `version.json` with `--installer-url` set to that asset URL (the exe is still copied next to `version.json` for a local/UNC copy).
 
 Do not put the live tablet database in the update folder.

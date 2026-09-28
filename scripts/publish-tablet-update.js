@@ -12,6 +12,64 @@ const path = require('path');
 
 const root = path.resolve(__dirname, '..');
 
+function isUnc(p) {
+  return /^\\\\[^\\]+\\[^\\]+/i.test(String(p || '').trim());
+}
+
+/** Keep UNC paths intact; path.resolve can break some \\server\share inputs. */
+function resolveDestDir(out) {
+  const trimmed = String(out || '').trim();
+  if (isUnc(trimmed)) {
+    return trimmed.replace(/[/\\]+$/, '');
+  }
+  return path.resolve(trimmed);
+}
+
+function joinDest(base, ...parts) {
+  if (isUnc(base)) {
+    const b = base.replace(/[/\\]+$/, '');
+    return parts.reduce((acc, p) => `${acc}\\${String(p).replace(/^[/\\]+/, '')}`, b);
+  }
+  return path.join(base, ...parts);
+}
+
+function printUncAccessHelp(dir, err) {
+  console.error('');
+  console.error('Cannot access update folder:', dir);
+  if (err) console.error('  ', err.message);
+  console.error('');
+  console.error('Connect the share the same way as 2.0.2 publish, then run publish again:');
+  console.error('  scripts\\publish-office-update.bat --notes "..."');
+  console.error('Or manually:');
+  console.error('  %SystemRoot%\\System32\\net.exe use \\\\172.16.10.124\\CabinetPm /user:172.16.10.124\\emerson *');
+  console.error('  node scripts/publish-tablet-update.js --out \\\\172.16.10.124\\CabinetPm\\Updates');
+}
+
+function ensureDestDir(dir) {
+  if (fs.existsSync(dir)) return;
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+  } catch (e) {
+    if (isUnc(dir)) {
+      printUncAccessHelp(dir, e);
+      process.exit(1);
+    }
+    throw e;
+  }
+}
+
+function copyToDest(src, dest) {
+  try {
+    fs.copyFileSync(src, dest);
+  } catch (e) {
+    if (isUnc(path.dirname(dest))) {
+      printUncAccessHelp(path.dirname(dest), e);
+      process.exit(1);
+    }
+    throw e;
+  }
+}
+
 function arg(name) {
   const i = process.argv.indexOf(name);
   if (i === -1) return null;
@@ -58,14 +116,20 @@ if (!installerPath || !fs.existsSync(installerPath)) {
 }
 
 const fileName = path.basename(installerPath);
-const destDir = path.resolve(out);
-fs.mkdirSync(destDir, { recursive: true });
-const destExe = path.join(destDir, fileName);
+const destDir = resolveDestDir(out);
+ensureDestDir(destDir);
+const destExe = joinDest(destDir, fileName);
 if (path.resolve(installerPath) !== path.resolve(destExe)) {
-  fs.copyFileSync(installerPath, destExe);
+  copyToDest(installerPath, destExe);
 }
 
-const installerUrl = arg('--installer-url') || fileName;
+const httpFeedBase = (
+  arg('--http-feed-base') ||
+  process.env.TABLET_UPDATE_HTTP_BASE ||
+  'http://172.16.10.124:3090/tablet-updates'
+).replace(/\/$/, '');
+const installerUrlArg = arg('--installer-url');
+const installerUrl = installerUrlArg || `${httpFeedBase}/${fileName}`;
 const feed = {
   version: buildInfo.version || pkg.version,
   buildId: buildInfo.buildId || pkg.version,
@@ -75,7 +139,34 @@ const feed = {
   minSchemaSafe: true,
 };
 
-fs.writeFileSync(path.join(destDir, 'version.json'), JSON.stringify(feed, null, 2) + '\n', 'utf8');
+try {
+  fs.writeFileSync(joinDest(destDir, 'version.json'), JSON.stringify(feed, null, 2) + '\n', 'utf8');
+} catch (e) {
+  if (isUnc(destDir)) {
+    printUncAccessHelp(destDir, e);
+    process.exit(1);
+  }
+  throw e;
+}
+function syncMasterHttpFeed(versionJsonPath, installerPath) {
+  const masterFeed = '\\\\172.16.10.124\\C$\\IBS APP\\tablet-updates-feed';
+  try {
+    fs.mkdirSync(masterFeed, { recursive: true });
+    fs.copyFileSync(versionJsonPath, joinDest(masterFeed, 'version.json'));
+    fs.copyFileSync(installerPath, joinDest(masterFeed, path.basename(installerPath)));
+    console.log('  master HTTP feed synced to', masterFeed);
+    return true;
+  } catch (e) {
+    console.warn('  master HTTP feed sync skipped:', e.message);
+    return false;
+  }
+}
+
+const isOfficeUpdates = /\\\\172\.16\.10\.124\\CabinetPm\\Updates/i.test(destDir);
+if (isOfficeUpdates) {
+  syncMasterHttpFeed(joinDest(destDir, 'version.json'), destExe);
+}
+
 console.log('Published update feed:');
 console.log('  folder   ', destDir);
 console.log('  version  ', feed.version, feed.buildId);

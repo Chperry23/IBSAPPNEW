@@ -2,7 +2,8 @@ import { useState, useEffect } from 'react';
 import Layout from '../components/Layout';
 import api from '../services/api';
 import soundSystem from '../utils/sounds';
-import { applyAppUpdate, checkAppUpdate } from '../utils/appUpdates';
+import { applyAppUpdate, checkAppUpdate, markPendingUpdateVersion } from '../utils/appUpdates';
+import { usePostUpdateExitCountdown } from '../utils/usePostUpdateExitCountdown';
 
 export default function Sync() {
   const [deviceInfo, setDeviceInfo] = useState(null);
@@ -22,6 +23,10 @@ export default function Sync() {
   const [pendingAdminAction, setPendingAdminAction] = useState(null); // fn to call after auth
   const [updateInfo, setUpdateInfo] = useState(null);
   const [updateBusy, setUpdateBusy] = useState(false);
+  /** null | downloading | success | error */
+  const [updateInstallPhase, setUpdateInstallPhase] = useState(null);
+  const [updateInstallDetail, setUpdateInstallDetail] = useState('');
+  const updateExitCountdown = usePostUpdateExitCountdown(updateInstallPhase === 'success', 5);
 
   useEffect(() => {
     loadAllData();
@@ -349,14 +354,23 @@ export default function Sync() {
       setUpdateInfo(result);
       if (quiet && !result.updateAvailable) return;
       if (result.updateAvailable) {
-        showMessage(result.message || 'Update available', 'success');
+        soundSystem.playSuccess();
+        showMessage(result.message || `Update available — ${result.remote?.version || 'newer build'}`, 'success');
       } else if (result.reachable === false || result.configured === false) {
         showMessage(result.message || 'No update feed / offline', 'info');
       } else {
-        showMessage(result.message || 'Up to date', 'success');
+        soundSystem.playSuccess();
+        showMessage(
+          result.message ||
+            `You're on the latest version (${result.local?.version || 'current'}).`,
+          'success'
+        );
       }
     } catch (error) {
-      if (!quiet) showMessage(`Update check failed: ${error.message}`, 'error');
+      if (!quiet) {
+        soundSystem.playError();
+        showMessage(`Update check failed: ${error.message}`, 'error');
+      }
     } finally {
       setUpdateBusy(false);
     }
@@ -367,18 +381,43 @@ export default function Sync() {
       showMessage('No update is available', 'error');
       return;
     }
+    const targetVersion = updateInfo.remote?.version || '';
+    setUpdateBusy(true);
+    setUpdateInstallPhase('downloading');
+    setUpdateInstallDetail('Downloading installer from the office server…');
+    setMessage(null);
+
+    const finishSuccess = (message) => {
+      markPendingUpdateVersion(targetVersion);
+      setUpdateInstallPhase('success');
+      setUpdateInstallDetail(
+        message ||
+          'Update downloaded. The installer is running — this window will close shortly. Reopen Cabinet PM from the desktop shortcut when setup finishes.'
+      );
+      soundSystem.playSuccess();
+    };
+
     try {
-      setUpdateBusy(true);
-      showMessage('Downloading installer… Cabinet PM will close when the installer starts.', 'info');
-      const result = await applyAppUpdate(updateInfo.remote?.installerUrl);
+      const result = await applyAppUpdate();
       if (result.ok) {
-        showMessage(result.message || 'Installer started. Reopen Cabinet PM when it finishes.', 'success');
-      } else {
-        showMessage(result.error || 'Update apply failed', 'error');
+        finishSuccess(result.message);
+        return;
       }
+      setUpdateInstallPhase('error');
+      setUpdateInstallDetail(result.error || 'Update apply failed');
+      soundSystem.playError();
+      setUpdateBusy(false);
     } catch (error) {
-      showMessage(`Update apply failed: ${error.message}`, 'error');
-    } finally {
+      // Server often exits right after responding; connection drop can still mean success.
+      if (targetVersion) {
+        finishSuccess(
+          'Update is installing. If Cabinet PM closes, reopen it from the desktop shortcut when setup finishes.'
+        );
+        return;
+      }
+      setUpdateInstallPhase('error');
+      setUpdateInstallDetail(error.message || 'Update apply failed');
+      soundSystem.playError();
       setUpdateBusy(false);
     }
   };
@@ -435,6 +474,68 @@ export default function Sync() {
   return (
     <Layout>
       {/* Full-screen sync loading modal – blocks page until sync finishes */}
+      {updateInstallPhase && (
+        <div
+          className="modal-backdrop modal-backdrop-priority"
+          aria-modal="true"
+          aria-busy={updateInstallPhase === 'downloading'}
+        >
+          <div className="bg-gray-800 border border-gray-600 rounded-2xl shadow-2xl p-10 max-w-md w-full mx-4 text-center">
+            {updateInstallPhase === 'downloading' && (
+              <>
+                <div className="w-20 h-20 mx-auto mb-6 border-4 border-blue-500 border-t-transparent rounded-full animate-spin" />
+                <h2 className="text-xl font-semibold text-gray-100 mb-2">Installing update</h2>
+                <p className="text-gray-400 mb-4">{updateInstallDetail}</p>
+                <div className="h-2 w-full rounded-full bg-gray-700 overflow-hidden mb-2">
+                  <div className="h-full w-1/3 bg-blue-500 rounded-full animate-[pulse_1.2s_ease-in-out_infinite]" />
+                </div>
+                <p className="text-sm text-gray-500">Large downloads can take a few minutes on Wi‑Fi.</p>
+              </>
+            )}
+            {updateInstallPhase === 'success' && (
+              <>
+                <div className="text-5xl mb-4" aria-hidden>
+                  ✓
+                </div>
+                <h2 className="text-xl font-semibold text-green-300 mb-2">Update started successfully</h2>
+                <p className="text-gray-300 mb-4">{updateInstallDetail}</p>
+                {updateInfo?.remote?.version && (
+                  <p className="text-sm text-green-200/90">
+                    After you sign in again, you should be on version {updateInfo.remote.version}.
+                  </p>
+                )}
+                {updateExitCountdown != null && updateExitCountdown > 0 && (
+                  <p className="text-sm text-amber-200/95 mt-4">
+                    Reloading in {updateExitCountdown}… This page will stop responding when Cabinet PM
+                    closes for setup. Reopen the app from the desktop shortcut when the installer
+                    finishes.
+                  </p>
+                )}
+              </>
+            )}
+            {updateInstallPhase === 'error' && (
+              <>
+                <div className="text-5xl mb-4 text-red-400" aria-hidden>
+                  ✕
+                </div>
+                <h2 className="text-xl font-semibold text-red-300 mb-2">Update failed</h2>
+                <p className="text-gray-300 mb-6">{updateInstallDetail}</p>
+                <button
+                  type="button"
+                  className="px-4 py-2 rounded-lg bg-gray-700 text-white hover:bg-gray-600"
+                  onClick={() => {
+                    setUpdateInstallPhase(null);
+                    setUpdateInstallDetail('');
+                  }}
+                >
+                  Close
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
       {syncing && (
         <div
           className="modal-backdrop modal-backdrop-priority"
@@ -463,10 +564,10 @@ export default function Sync() {
           <button
             type="button"
             onClick={checkForUpdates}
-            disabled={updateBusy || syncing}
+            disabled={updateBusy || syncing || updateInstallPhase === 'downloading'}
             className="px-4 py-2 rounded-lg border border-gray-600 bg-gray-800 text-gray-100 hover:bg-gray-700 disabled:opacity-50"
           >
-            {updateBusy ? 'Checking…' : 'Check for updates'}
+            {updateBusy && !updateInstallPhase ? 'Checking…' : 'Check for updates'}
           </button>
           {updateInfo?.updateAvailable && (
             <button
@@ -499,19 +600,29 @@ export default function Sync() {
           <button
             type="button"
             onClick={applyUpdate}
-            disabled={updateBusy || syncing}
+            disabled={updateBusy || syncing || updateInstallPhase === 'downloading' || updateInstallPhase === 'success'}
             className="mt-3 px-4 py-2 rounded-lg bg-blue-600 text-white hover:bg-blue-500 disabled:opacity-50"
           >
-            {updateBusy ? 'Installing…' : `Install ${updateInfo.remote?.version || 'update'}`}
+            {updateInstallPhase === 'downloading' || updateInstallPhase === 'success'
+              ? 'Installing…'
+              : `Install ${updateInfo.remote?.version || 'update'}`}
           </button>
         </div>
       )}
-      {updateInfo?.local && !updateInfo.updateAvailable && (
-        <p className="text-xs text-gray-500 -mt-6 mb-6">
-          Local {updateInfo.local.version}
-          {updateInfo.local.buildId ? ` (${updateInfo.local.buildId})` : ''}
-          {updateInfo.message ? ` — ${updateInfo.message}` : ''}
-        </p>
+      {updateInfo?.local && !updateInfo.updateAvailable && updateInfo.reachable !== false && (
+        <div className="mb-6 rounded-xl border border-green-600/40 bg-green-950/30 px-4 py-3 text-green-100">
+          <div className="font-semibold">You&apos;re on the latest version</div>
+          <p className="text-sm text-green-200/85 mt-1">
+            {updateInfo.local.version}
+            {updateInfo.local.buildId ? ` (${updateInfo.local.buildId})` : ''}
+            {updateInfo.message ? ` — ${updateInfo.message}` : ''}
+          </p>
+        </div>
+      )}
+      {updateInfo?.reachable === false && (
+        <div className="mb-6 rounded-xl border border-yellow-600/40 bg-yellow-950/30 px-4 py-3 text-yellow-100 text-sm">
+          {updateInfo.message || 'Could not reach the update server.'}
+        </div>
       )}
 
       {/* Message */}

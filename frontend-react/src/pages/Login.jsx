@@ -1,9 +1,11 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { LogIn, UserPlus } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
+import { consumePendingUpdateSuccess, fetchAppVersion } from '../utils/appUpdates';
 
 export default function Login() {
   const [isLogin, setIsLogin] = useState(true);
+  const [updateSuccessNote, setUpdateSuccessNote] = useState('');
   const [formData, setFormData] = useState({
     username: '',
     email: '',
@@ -13,6 +15,22 @@ export default function Login() {
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
   const { login, register } = useAuth();
+
+  useEffect(() => {
+    let cancelled = false;
+    fetchAppVersion()
+      .then((v) => {
+        if (cancelled || !v?.version) return;
+        const pending = consumePendingUpdateSuccess(v.version);
+        if (pending) {
+          setUpdateSuccessNote(`Update complete — you're now on version ${v.version}.`);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const handleChange = (e) => {
     setFormData({
@@ -68,7 +86,7 @@ export default function Login() {
       <div className="relative w-full max-w-md">
         <div className="mb-8 text-center">
           <img
-            src="/logo.svg"
+            src="/eci-logo.png"
             alt=""
             className="mx-auto mb-4 h-16 w-16 rounded-2xl shadow-xl shadow-blue-900/40"
             width={64}
@@ -76,6 +94,12 @@ export default function Login() {
           />
           <h1 className="page-title justify-center text-3xl">Cabinet PM</h1>
           <p className="mt-2 text-sm text-gray-400">ECI Industrial Solutions</p>
+          <p className="mt-1 text-sm font-medium text-blue-300/90">Yo Duane.</p>
+          {updateSuccessNote && (
+            <p className="mt-3 rounded-lg border border-green-600/50 bg-green-950/40 px-3 py-2 text-sm font-medium text-green-200">
+              ✓ {updateSuccessNote}
+            </p>
+          )}
           <p className="mt-1 text-sm text-gray-500">
             {isLogin ? 'Sign in to continue field PM work' : 'Create an account for this tablet'}
           </p>

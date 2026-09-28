@@ -10,6 +10,62 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 ### Added
 - 
 
+## [2.0.12] - 2026-09-28
+
+### Added
+-
+
+
+## [2.0.11] - 2026-09-28
+
+### Added
+- After a successful in-app update, a 5-second countdown reloads the page so users see Cabinet PM has stopped; reopen from the desktop shortcut.
+- ECI DeltaV icon on `CabinetPM.exe`, installer, and sign-in logo (`ECI_POWER_DELTAV-square.png` → `app-icon.ico`).
+
+### Removed
+- Sign-in test / “Dustin” line.
+
+
+## [2.0.10] - 2026-09-28
+
+### Added
+- Test release to verify end-to-end in-app update from 2.0.9 (sign-in line confirms 2.0.10).
+
+
+## [2.0.9] - 2026-09-28
+
+### Added
+- Sync page update flow: full-screen progress modal, success confirmation, and green “latest version” banner after check.
+- Login screen confirms successful in-app update when the new version matches the pending install.
+
+### Fixed
+- Apply-update API returns feed version without redundant feed fetches; server waits longer before exit so the client can read the JSON response.
+
+
+## [2.0.8] - 2026-09-25
+
+### Added
+-
+
+
+## [2.0.7] - 2026-09-25
+
+### Added
+-
+
+
+## [2.0.6] - 2026-09-25
+
+### Added
+-
+
+
+## [2.0.5] - 2026-09-25
+
+### Added
+-
+
+
 ## [2.0.4] - 2026-09-25
 
 ### Added
@@ -58,9 +114,17 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 - UUID + soft-delete tombstones for synced tables
 - Customer import bundle (FHX/registry)
 
-[Unreleased]: https://github.com/Chperry23/IBSAPPNEW/compare/v2.0.4...develop
+[Unreleased]: https://github.com/Chperry23/IBSAPPNEW/compare/v2.0.12...develop
 [2.0.0]: https://github.com/Chperry23/IBSAPPNEW/releases/tag/v2.0.0
 [2.0.1]: https://github.com/Chperry23/IBSAPPNEW/compare/v2.0.0...v2.0.1
 [2.0.2]: https://github.com/Chperry23/IBSAPPNEW/compare/v2.0.1...v2.0.2
 [2.0.3]: https://github.com/Chperry23/IBSAPPNEW/compare/v2.0.2...v2.0.3
 [2.0.4]: https://github.com/Chperry23/IBSAPPNEW/compare/v2.0.3...v2.0.4
+[2.0.5]: https://github.com/Chperry23/IBSAPPNEW/compare/v2.0.4...v2.0.5
+[2.0.6]: https://github.com/Chperry23/IBSAPPNEW/compare/v2.0.5...v2.0.6
+[2.0.7]: https://github.com/Chperry23/IBSAPPNEW/compare/v2.0.6...v2.0.7
+[2.0.8]: https://github.com/Chperry23/IBSAPPNEW/compare/v2.0.7...v2.0.8
+[2.0.9]: https://github.com/Chperry23/IBSAPPNEW/compare/v2.0.8...v2.0.9
+[2.0.10]: https://github.com/Chperry23/IBSAPPNEW/compare/v2.0.9...v2.0.10
+[2.0.11]: https://github.com/Chperry23/IBSAPPNEW/compare/v2.0.10...v2.0.11
+[2.0.12]: https://github.com/Chperry23/IBSAPPNEW/compare/v2.0.11...v2.0.12

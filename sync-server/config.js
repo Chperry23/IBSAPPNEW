@@ -1,9 +1,38 @@
+const fs = require('fs');
+const path = require('path');
+
+/** On the master box, prefer the local Updates folder (Windows service often cannot read UNC to itself). */
+function defaultTabletUpdatesDir() {
+  if (process.env.TABLET_UPDATES_DIR) {
+    return process.env.TABLET_UPDATES_DIR;
+  }
+  const repoFeed = path.join(__dirname, '..', 'tablet-updates-feed');
+  const candidates = [
+    repoFeed,
+    'C:\\IBS APP\\tablet-updates-feed',
+    'C:\\CabinetPm\\Updates',
+    'C:\\CabinetPM\\Updates',
+    '\\\\172.16.10.124\\CabinetPm\\Updates',
+  ];
+  for (const dir of candidates) {
+    const feedPath = dir.startsWith('\\\\')
+      ? `${dir.replace(/\\+$/, '')}\\version.json`
+      : path.join(dir, 'version.json');
+    if (fs.existsSync(feedPath)) return dir.replace(/\\+$/, '');
+  }
+  for (const dir of candidates) {
+    const feedPath = dir.startsWith('\\\\')
+      ? `${dir.replace(/\\+$/, '')}\\version.json`
+      : path.join(dir, 'version.json');
+    if (fs.existsSync(feedPath)) return dir.replace(/\\+$/, '');
+  }
+  return '\\\\172.16.10.124\\CabinetPm\\Updates';
+}
+
 module.exports = {
   port: parseInt(process.env.SYNC_SERVER_PORT || '3090', 10),
   /** Folder with version.json + setup exe (same as UNC publish target on master). */
-  tabletUpdatesDir:
-    process.env.TABLET_UPDATES_DIR ||
-    '\\\\172.16.10.124\\CabinetPm\\Updates',
+  tabletUpdatesDir: defaultTabletUpdatesDir(),
   mongoUri:
     process.env.MONGODB_URI ||
     'mongodb://127.0.0.1:27017/cabinet_pm_db?directConnection=true',

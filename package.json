@@ -1,6 +1,6 @@
 {
   "name": "cabinet-pm-tablet",
-  "version": "2.0.4",
+  "version": "2.0.12",
   "description": "Cabinet PM Tablet Application - Preventive Maintenance & Inspection Management System",
   "main": "server-tablet.js",
   "bin": "server-tablet.js",
@@ -25,7 +25,8 @@
     "version:patch": "node scripts/release-version.js patch",
     "version:minor": "node scripts/release-version.js minor",
     "version:major": "node scripts/release-version.js major",
-    "build:exe": "node build-exe.js",
+    "build:icon": "node scripts/refresh-app-icon.js",
+    "build:exe": "npm run build:icon && node build-exe.js",
     "build:full": "node create-full-package.js",
     "build:installer": "node scripts/build-installer.js",
     "publish:update": "node scripts/publish-tablet-update.js",
@@ -57,7 +58,9 @@
   },
   "devDependencies": {
     "pkg": "^5.8.1",
-    "rcedit": "^5.0.2"
+    "png-to-ico": "^3.0.2",
+    "rcedit": "^5.0.2",
+    "sharp": "^0.35.5"
   },
   "pkg": {
     "assets": [

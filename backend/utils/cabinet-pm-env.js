@@ -35,6 +35,16 @@ function candidateFiles(appBasePath) {
   ];
 }
 
+/** SMB update folders fail for most tablets; use sync-server HTTP feed instead. */
+function normalizeUpdateFeedUrl(value) {
+  const v = String(value || '').trim();
+  if (!v) return v;
+  const isUnc = v.startsWith('\\\\') || v.startsWith('//');
+  if (!isUnc) return v.replace(/\/$/, '');
+  const sync = String(process.env.SYNC_API_URL || 'http://172.16.10.124:3090').replace(/\/$/, '');
+  return `${sync}/tablet-updates`;
+}
+
 /**
  * @param {string} appBasePath repo root in dev, exe directory when packaged
  * @returns {{ loaded: string[], keys: string[] }}
@@ -48,9 +58,16 @@ function loadCabinetPmEnv(appBasePath) {
     loaded.push(file);
     for (const [key, value] of Object.entries(parsed)) {
       if (process.env[key] && !fromFiles.has(key)) continue;
-      process.env[key] = value;
+      let next = value;
+      if (key === 'CABINET_PM_UPDATE_URL') {
+        next = normalizeUpdateFeedUrl(value);
+      }
+      process.env[key] = next;
       fromFiles.add(key);
     }
+  }
+  if (process.env.CABINET_PM_UPDATE_URL) {
+    process.env.CABINET_PM_UPDATE_URL = normalizeUpdateFeedUrl(process.env.CABINET_PM_UPDATE_URL);
   }
   return { loaded, keys: [...fromFiles] };
 }
@@ -59,4 +76,5 @@ module.exports = {
   loadCabinetPmEnv,
   parseEnvFile,
   candidateFiles,
+  normalizeUpdateFeedUrl,
 };

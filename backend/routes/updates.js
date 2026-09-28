@@ -57,8 +57,8 @@ function updateFeedCandidates() {
     seen.add(b);
     out.push(b);
   };
-  add(updateBase());
   add(syncUpdatesHttpBase());
+  add(updateBase());
   return out;
 }
 
@@ -119,6 +119,40 @@ async function fetchVersionFeed(base) {
   return { ok: true, feed, source: url, baseUsed: base };
 }
 
+function resolveInstallerSource(installerUrl, feedBase) {
+  const rel = String(installerUrl || '').trim();
+  if (!rel) return null;
+
+  if (rel.startsWith('\\\\') || /^[A-Za-z]:\\/.test(rel)) {
+    return { kind: 'file', path: rel };
+  }
+  if (/^https?:\/\//i.test(rel)) {
+    return { kind: 'http', url: rel };
+  }
+
+  const bases = [];
+  const add = (b) => {
+    const n = String(b || '').trim().replace(/\/$/, '');
+    if (n && !bases.includes(n)) bases.push(n);
+  };
+  add(feedBase);
+  add(syncUpdatesHttpBase());
+  add(updateBase());
+
+  for (const base of bases) {
+    if (base.startsWith('\\\\') || /^[A-Za-z]:\\/.test(base)) {
+      const filePath = base.startsWith('\\\\')
+        ? `${base.replace(/\\+$/, '')}\\${rel.replace(/^\//, '')}`
+        : path.join(base, rel);
+      return { kind: 'file', path: filePath };
+    }
+    if (/^https?:\/\//i.test(base)) {
+      return { kind: 'http', url: `${base}/${rel.replace(/^\//, '')}` };
+    }
+  }
+  return null;
+}
+
 async function fetchVersionFeedAny() {
   const candidates = updateFeedCandidates();
   if (!candidates.length) {
@@ -136,6 +170,11 @@ async function fetchVersionFeedAny() {
   }
   return { ok: false, error: lastError };
 }
+
+/** Public build label for login screen (no secrets). */
+router.get('/api/app/version', (req, res) => {
+  res.json(localVersion());
+});
 
 /** GET /api/updates/check — compare local build to feed (offline → soft skip). */
 router.get('/api/updates/check', requireAuth, async (req, res) => {
@@ -160,6 +199,7 @@ router.get('/api/updates/check', requireAuth, async (req, res) => {
         reachable: false,
         updateAvailable: false,
         local,
+        feedCandidates: candidates,
         message: result.error,
       });
     }
@@ -209,46 +249,43 @@ router.get('/api/updates/check', requireAuth, async (req, res) => {
  */
 router.post('/api/updates/apply', requireAuth, async (req, res) => {
   let installerUrl = String(req.body?.installerUrl || '').trim();
-  let feedBase = updateBase();
 
   try {
+    const feed = await fetchVersionFeedAny();
+    if (!feed.ok) {
+      return res.status(400).json({ ok: false, error: feed.error });
+    }
+    const feedBase = feed.baseUsed || updateBase();
     if (!installerUrl) {
-      const feed = await fetchVersionFeedAny();
-      if (!feed.ok) {
-        return res.status(400).json({ ok: false, error: feed.error });
-      }
-      feedBase = feed.baseUsed || feedBase;
       installerUrl = String(feed.feed.installerUrl || feed.feed.installer || '').trim();
     }
     if (!installerUrl) {
       return res.status(400).json({ ok: false, error: 'No installerUrl in update feed' });
     }
 
+    const source = resolveInstallerSource(installerUrl, feedBase);
+    if (!source) {
+      return res.status(400).json({
+        ok: false,
+        error: `Unsupported installerUrl scheme (${installerUrl}). Feed base: ${feedBase || 'none'}`,
+      });
+    }
+
     const tmpDir = path.join(require('os').tmpdir(), 'CabinetPM-updates');
     fs.mkdirSync(tmpDir, { recursive: true });
-    const fileName = path.basename(installerUrl.split('?')[0]) || 'CabinetPM-Setup.exe';
+    const fileName =
+      path.basename((source.kind === 'http' ? source.url : source.path).split('?')[0]) ||
+      'CabinetPM-Setup.exe';
     const dest = path.join(tmpDir, fileName);
 
-    if (installerUrl.startsWith('\\\\') || /^[A-Za-z]:\\/.test(installerUrl)) {
-      fs.copyFileSync(installerUrl, dest);
-    } else if (/^https?:\/\//i.test(installerUrl)) {
-      const r = await fetch(installerUrl, { signal: AbortSignal.timeout(300000) });
+    if (source.kind === 'file') {
+      fs.copyFileSync(source.path, dest);
+    } else {
+      const r = await fetch(source.url, { signal: AbortSignal.timeout(300000) });
       if (!r.ok) {
-        return res.status(502).json({ ok: false, error: `Download failed HTTP ${r.status}` });
-      }
-      const buf = Buffer.from(await r.arrayBuffer());
-      fs.writeFileSync(dest, buf);
-    } else if (feedBase && (feedBase.startsWith('\\\\') || /^[A-Za-z]:\\/.test(feedBase))) {
-      fs.copyFileSync(path.join(feedBase, installerUrl), dest);
-    } else if (feedBase && /^https?:\/\//i.test(feedBase)) {
-      const url = `${feedBase.replace(/\/$/, '')}/${installerUrl.replace(/^\//, '')}`;
-      const r = await fetch(url, { signal: AbortSignal.timeout(300000) });
-      if (!r.ok) {
-        return res.status(502).json({ ok: false, error: `Download failed HTTP ${r.status} from ${url}` });
+        return res.status(502).json({ ok: false, error: `Download failed HTTP ${r.status} from ${source.url}` });
       }
       fs.writeFileSync(dest, Buffer.from(await r.arrayBuffer()));
-    } else {
-      return res.status(400).json({ ok: false, error: 'Unsupported installerUrl scheme' });
     }
 
     // Inno Setup quiet upgrade flags — DB stays in AppData
@@ -259,14 +296,16 @@ router.post('/api/updates/apply', requireAuth, async (req, res) => {
     });
     child.unref();
 
-    res.json({
+    const payload = {
       ok: true,
+      version: feed.feed?.version || null,
       message:
-        'Installer started. Cabinet PM will close so the upgrade can replace program files. Your database in AppData is not replaced. Reopen Cabinet PM when the installer finishes.',
+        'Update downloaded successfully. The installer is starting now. Cabinet PM will close in a few seconds — when setup finishes, reopen it from the desktop shortcut.',
       installer: dest,
-    });
-    // Unlock program files for Inno. The response is already flushed by Express.
-    setTimeout(() => process.exit(0), 1500);
+    };
+    res.json(payload);
+    // Let the tablet receive JSON before exit (Inno needs this process to release files).
+    setTimeout(() => process.exit(0), 6000);
   } catch (e) {
     res.status(500).json({ ok: false, error: e.message });
   }

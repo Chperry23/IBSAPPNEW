@@ -13,6 +13,7 @@
 #endif
 
 [Setup]
+SetupIconFile=..\app-icon.ico
 AppId={{8F3C2A1B-9D4E-4F6A-B2C1-CABINETPM0001}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
