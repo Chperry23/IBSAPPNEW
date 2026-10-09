@@ -3,6 +3,7 @@ const config = require('../config');
 const { MODEL_MAP, STRING_ID_TABLES } = require('../../backend/services/sync-tables');
 const { SyncStaging, SyncSession, SyncChange } = require('../models/sync-meta');
 const { getServerVersion, allocateVersions } = require('./version-counter');
+const { incomingLosesToCloud } = require('./lww');
 
 function rowChecksum(row) {
   return crypto.createHash('sha256').update(JSON.stringify(row)).digest('hex').slice(0, 16);
@@ -25,6 +26,16 @@ function stripMongoFields(row) {
   const copy = { ...row };
   delete copy.__v;
   return copy;
+}
+
+/** Write the row as stored. Mongoose replaceOne/create would drop or recast columns. */
+async function storeExactDoc(Model, id, doc, session) {
+  const stored = { ...doc, _id: id };
+  const invalid = new Model(stored).validateSync();
+  if (invalid) throw invalid;
+  const opts = { upsert: true };
+  if (session) opts.session = session;
+  await Model.collection.replaceOne({ _id: id }, stored, opts);
 }
 
 function toMongoDoc(tableName, row) {
@@ -59,13 +70,12 @@ async function upsertByUuid(tableName, row, session) {
   const uuid = row.uuid;
   if (!uuid) throw new Error(`${tableName}: row missing uuid`);
 
-  const q = session ? { session } : {};
   const existingId = await Model.findOne({ uuid }).select('_id').session(session || null).lean();
   const doc = toMongoDoc(tableName, row);
 
   if (existingId) {
     doc._id = existingId._id;
-    await Model.replaceOne({ _id: existingId._id }, doc, q);
+    await storeExactDoc(Model, existingId._id, doc, session);
     return { operation: row.deleted ? 'delete' : 'upsert', _id: existingId._id };
   }
 
@@ -76,7 +86,7 @@ async function upsertByUuid(tableName, row, session) {
       .lean();
     if (byUsername) {
       doc._id = byUsername._id;
-      await Model.replaceOne({ _id: byUsername._id }, doc, q);
+      await storeExactDoc(Model, byUsername._id, doc, session);
       return { operation: 'upsert', _id: byUsername._id };
     }
   }
@@ -85,7 +95,7 @@ async function upsertByUuid(tableName, row, session) {
     const byId = await Model.findById(String(row.id)).select('_id uuid').session(session || null).lean();
     if (byId) {
       doc._id = byId._id;
-      await Model.replaceOne({ _id: byId._id }, doc, q);
+      await storeExactDoc(Model, byId._id, doc, session);
       return { operation: row.deleted ? 'delete' : 'upsert', _id: byId._id };
     }
   }
@@ -103,7 +113,7 @@ async function upsertByUuid(tableName, row, session) {
       .lean();
     if (byName) {
       doc._id = byName._id;
-      await Model.replaceOne({ _id: byName._id }, doc, q);
+      await storeExactDoc(Model, byName._id, doc, session);
       return { operation: 'upsert', _id: byName._id };
     }
   }
@@ -115,7 +125,7 @@ async function upsertByUuid(tableName, row, session) {
       .lean();
     if (byCustomer) {
       doc._id = byCustomer._id;
-      await Model.replaceOne({ _id: byCustomer._id }, doc, q);
+      await storeExactDoc(Model, byCustomer._id, doc, session);
       return { operation: 'upsert', _id: byCustomer._id };
     }
   }
@@ -131,7 +141,7 @@ async function upsertByUuid(tableName, row, session) {
       .lean();
     if (byBiz) {
       doc._id = byBiz._id;
-      await Model.replaceOne({ _id: byBiz._id }, doc, q);
+      await storeExactDoc(Model, byBiz._id, doc, session);
       return { operation: 'upsert', _id: byBiz._id };
     }
   }
@@ -149,7 +159,7 @@ async function upsertByUuid(tableName, row, session) {
       .lean();
     if (byBiz) {
       doc._id = byBiz._id;
-      await Model.replaceOne({ _id: byBiz._id }, doc, q);
+      await storeExactDoc(Model, byBiz._id, doc, session);
       return { operation: 'upsert', _id: byBiz._id };
     }
   }
@@ -158,7 +168,7 @@ async function upsertByUuid(tableName, row, session) {
     const idTaken = await Model.findById(doc._id).select('_id uuid').session(session || null).lean();
     if (idTaken) {
       if (idTaken.uuid === uuid) {
-        await Model.replaceOne({ _id: idTaken._id }, doc, q);
+        await storeExactDoc(Model, idTaken._id, doc, session);
         return { operation: 'upsert', _id: idTaken._id };
       }
       delete doc._id;
@@ -177,12 +187,25 @@ async function upsertByUuid(tableName, row, session) {
     }
   }
 
-  await Model.create([doc], session ? { session } : {});
+  await storeExactDoc(Model, doc._id, doc, session);
   return { operation: 'upsert', _id: doc._id };
+}
+
+async function cloudUpdatedAt(tableName, uuid) {
+  const Model = MODEL_MAP[tableName];
+  if (!Model || !uuid) return null;
+  const existing = await Model.findOne({ uuid }).select('updated_at').lean();
+  return existing ? existing.updated_at : null;
 }
 
 async function applyStagedRow(tableName, row) {
   const isDelete = row.deleted === 1 || row.deleted === true;
+  if (!isDelete) {
+    const cloudAt = await cloudUpdatedAt(tableName, row.uuid);
+    if (incomingLosesToCloud(row, cloudAt)) {
+      return { operation: 'conflict', _id: null };
+    }
+  }
   if (isDelete) {
     const Model = MODEL_MAP[tableName];
     if (!Model) throw new Error(`Unknown table: ${tableName}`);
@@ -216,6 +239,7 @@ async function commitSession(token) {
       alreadyCommitted: true,
       cursor: syncSession.cursor_after,
       rowsApplied: syncSession.rows_applied,
+      conflicts: syncSession.conflicts || [],
     };
   }
 
@@ -257,23 +281,69 @@ async function commitSession(token) {
       rowsApplied: 0,
       checksums: {},
       cursorBefore,
+      conflicts: [],
     };
   }
 
+  const conflicts = [];
+  const applicable = [];
+  for (const item of flat) {
+    const cloudAt = await cloudUpdatedAt(item.tableName, item.row.uuid);
+    if (incomingLosesToCloud(item.row, cloudAt)) {
+      conflicts.push({ table: item.tableName, uuid: item.row.uuid });
+    } else {
+      applicable.push(item);
+    }
+  }
+  if (conflicts.length) {
+    console.log(`   ${conflicts.length} row(s) kept on cloud (newer updated_at)`);
+  }
+
   const batchSize = config.commitBatchSize || 250;
-  const { start } = await allocateVersions(flat.length);
+
+  if (applicable.length === 0) {
+    await SyncSession.updateOne(
+      { _id: token },
+      {
+        $set: {
+          status: 'committed',
+          rows_applied: 0,
+          conflicts,
+          cursor_before: cursorBefore,
+          cursor_after: cursorBefore,
+          completed_at: new Date(),
+        },
+      }
+    );
+    await SyncStaging.deleteMany({ token });
+    return {
+      alreadyCommitted: false,
+      cursor: cursorBefore,
+      rowsApplied: 0,
+      checksums: {},
+      cursorBefore,
+    conflicts,
+  };
+  }
+
+  const { start } = await allocateVersions(applicable.length);
   let version = start;
 
-  for (let i = 0; i < flat.length; i += batchSize) {
-    const batch = flat.slice(i, i + batchSize);
+  for (let i = 0; i < applicable.length; i += batchSize) {
+    const batch = applicable.slice(i, i + batchSize);
     const changeDocs = [];
 
     for (const { tableName, row } of batch) {
       const isDelete = row.deleted === 1 || row.deleted === true;
+      let applied;
       try {
-        await applyStagedRow(tableName, row);
+        applied = await applyStagedRow(tableName, row);
       } catch (err) {
         throw new Error(`${tableName} (${rowHint(tableName, row)}): ${err.message}`);
+      }
+      if (applied?.operation === 'conflict') {
+        conflicts.push({ table: tableName, uuid: row.uuid });
+        continue;
       }
 
       changeDocs.push({
@@ -295,7 +365,7 @@ async function commitSession(token) {
     }
 
     const batchNum = Math.floor(i / batchSize) + 1;
-    const totalBatches = Math.ceil(flat.length / batchSize);
+    const totalBatches = Math.ceil(applicable.length / batchSize);
     console.log(`   ✓ commit batch ${batchNum}/${totalBatches} (${batch.length} row(s))`);
   }
 
@@ -307,6 +377,7 @@ async function commitSession(token) {
       $set: {
         status: 'committed',
         rows_applied: rowsApplied,
+        conflicts,
         cursor_before: cursorBefore,
         cursor_after: cursorAfter,
         completed_at: new Date(),
@@ -327,6 +398,7 @@ async function commitSession(token) {
     rowsApplied,
     checksums,
     cursorBefore,
+    conflicts,
   };
 }
 

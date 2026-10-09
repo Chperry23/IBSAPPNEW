@@ -14,12 +14,18 @@ export default function CabinetInspectionFull() {
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState(null);
   const autoSaveTimeoutRef = useRef(null);
+  const latestFormRef = useRef(null);
+  const saveGenRef = useRef(0);
+  const saveChainRef = useRef(Promise.resolve());
+  const skipNextFormSaveRef = useRef(true);
   
   // Available nodes for assignment
   const [availableControllers, setAvailableControllers] = useState([]);
   const [availableWorkstations, setAvailableWorkstations] = useState([]);
   const [availableSwitches, setAvailableSwitches] = useState([]);
   const [locations, setLocations] = useState([]);
+  const [renamingLocation, setRenamingLocation] = useState(false);
+  const [locationRename, setLocationRename] = useState('');
   const [customSwitchModels, setCustomSwitchModels] = useState([]);
 
   // Collapsed sections state - initialize with all sections
@@ -133,6 +139,16 @@ export default function CabinetInspectionFull() {
   }, [id]);
 
   useEffect(() => {
+    return () => {
+      if (!autoSaveTimeoutRef.current) return;
+      clearTimeout(autoSaveTimeoutRef.current);
+      autoSaveTimeoutRef.current = null;
+      const pending = latestFormRef.current;
+      if (pending && id) api.updateCabinet(id, pending).catch(() => {});
+    };
+  }, [id]);
+
+  useEffect(() => {
     if (customer?.id) loadCustomModels();
   }, [customer?.id]);
 
@@ -229,6 +245,7 @@ export default function CabinetInspectionFull() {
       console.log('  Diodes:', parsedData.diodes);
 
       setCabinet(parsedData);
+      skipNextFormSaveRef.current = true;
       setFormData(parsedData);
 
       // Load session and customer data
@@ -316,21 +333,24 @@ export default function CabinetInspectionFull() {
     setCollapsed({ ...collapsed, [section]: !collapsed[section] });
   };
 
-  const updateFormData = async (field, value, shouldAutoSave = false) => {
-    const newFormData = { ...formData, [field]: value };
+  const updateFormData = (field, value, shouldAutoSave = false) => {
+    const base = latestFormRef.current || formData;
+    const newFormData = { ...base, [field]: value };
+    latestFormRef.current = newFormData;
     setFormData(newFormData);
-    
-    // Auto-save for rack equipment checkboxes
-    if (shouldAutoSave && isRack) {
-      await autoSaveCabinet(newFormData);
-    }
+    if (shouldAutoSave) autoSaveCabinet(newFormData);
+    else scheduleAutoSave();
   };
 
   const updateInspection = (field, value) => {
-    setFormData({
-      ...formData,
-      inspection: { ...formData.inspection, [field]: value },
-    });
+    const base = latestFormRef.current || formData;
+    const next = {
+      ...base,
+      inspection: { ...(base.inspection || {}), [field]: value },
+    };
+    latestFormRef.current = next;
+    setFormData(next);
+    scheduleAutoSave();
   };
 
   const addFanFailure = () => {
@@ -378,41 +398,52 @@ export default function CabinetInspectionFull() {
 
   // Add item functions
   const addPowerSupply = () => {
-    setFormData({
-      ...formData,
+    const base = latestFormRef.current || formData;
+    const next = {
+      ...base,
       power_supplies: [
-        ...formData.power_supplies,
+        ...(base.power_supplies || []),
         {
           id: Date.now(),
           voltage_type: '24VDC',
-          // AC measurements
           line_neutral: '',
           line_ground: '',
           neutral_ground: '',
-          // DC measurement
           dc_reading: '',
-          // Status
           status: '',
           psu_dead: false,
           comments: '',
         },
       ],
-    });
+    };
+    latestFormRef.current = next;
+    setFormData(next);
+    autoSaveCabinet(next);
   };
 
   const removePowerSupply = (index) => {
-    const updated = formData.power_supplies.filter((_, i) => i !== index);
-    setFormData({ ...formData, power_supplies: updated });
+    const base = latestFormRef.current || formData;
+    const next = {
+      ...base,
+      power_supplies: (base.power_supplies || []).filter((_, i) => i !== index),
+    };
+    latestFormRef.current = next;
+    setFormData(next);
+    autoSaveCabinet(next);
   };
 
   const addDistributionBlock = () => {
-    setFormData({
-      ...formData,
+    const base = latestFormRef.current || formData;
+    const next = {
+      ...base,
       distribution_blocks: [
-        ...formData.distribution_blocks,
+        ...(base.distribution_blocks || []),
         { id: Date.now(), type: '', condition: '', comments: '', voltage_type: '24VDC', dc_reading: '' },
       ],
-    });
+    };
+    latestFormRef.current = next;
+    setFormData(next);
+    autoSaveCabinet(next);
   };
 
   const removeDistributionBlock = async (index) => {
@@ -477,34 +508,53 @@ export default function CabinetInspectionFull() {
     await autoSaveCabinet({ ...formData, power_injected_baseplates: updated });
   };
 
-  const autoSaveCabinet = async (dataToSave = null) => {
-    if (session?.status === 'completed') return;
-    
-    const data = dataToSave || formData;
-    
-    console.log('💾 Auto-saving cabinet...');
-    try {
-      const result = await api.updateCabinet(id, data);
-      console.log('✅ Auto-save result:', result);
-      
-      // Don't reload on auto-save to avoid disrupting user
-      // Just update local state
-      if (result.success) {
-        console.log('✅ Auto-saved successfully');
-      }
-    } catch (error) {
-      console.error('❌ Auto-save error:', error);
+  const autoSaveCabinet = (dataToSave = null) => {
+    if (session?.status === 'completed') return Promise.resolve();
+    if (dataToSave) latestFormRef.current = dataToSave;
+    if (autoSaveTimeoutRef.current) {
+      clearTimeout(autoSaveTimeoutRef.current);
+      autoSaveTimeoutRef.current = null;
     }
+    const gen = ++saveGenRef.current;
+    saveChainRef.current = saveChainRef.current.then(async () => {
+      if (gen !== saveGenRef.current) return;
+      const snapshot = latestFormRef.current;
+      if (!snapshot) return;
+      try {
+        await api.updateCabinet(id, snapshot);
+      } catch (error) {
+        console.error('Auto-save error:', error);
+      }
+    });
+    return saveChainRef.current;
   };
 
+  const scheduleAutoSave = () => {
+    if (autoSaveTimeoutRef.current) clearTimeout(autoSaveTimeoutRef.current);
+    autoSaveTimeoutRef.current = setTimeout(() => {
+      autoSaveTimeoutRef.current = null;
+      autoSaveCabinet();
+    }, 400);
+  };
+
+  useEffect(() => {
+    latestFormRef.current = formData;
+    if (skipNextFormSaveRef.current) {
+      skipNextFormSaveRef.current = false;
+      return;
+    }
+    scheduleAutoSave();
+  }, [formData]);
+
   const addNetworkEquipment = () => {
-    setFormData({
-      ...formData,
+    const base = latestFormRef.current || formData;
+    const next = {
+      ...base,
       network_equipment: [
-        ...formData.network_equipment,
+        ...(base.network_equipment || []),
         {
           id: Date.now(),
-          node_id: '', // For switch assignment
+          node_id: '',
           node_name: '',
           equipment_type: '',
           model_number: '',
@@ -514,7 +564,10 @@ export default function CabinetInspectionFull() {
           comments: '',
         },
       ],
-    });
+    };
+    latestFormRef.current = next;
+    setFormData(next);
+    autoSaveCabinet(next);
   };
 
   // Workstation modal functions
@@ -596,21 +649,33 @@ export default function CabinetInspectionFull() {
         console.error('Error unassigning workstation:', error);
       }
     }
-    const updated = formData.workstations.filter((_, i) => i !== index);
-    setFormData({ ...formData, workstations: updated });
-    // Note: don't call loadCabinetData() here - it would overwrite unsaved local form changes.
+    const base = latestFormRef.current || formData;
+    const next = {
+      ...base,
+      workstations: (base.workstations || []).filter((_, i) => i !== index),
+    };
+    latestFormRef.current = next;
+    setFormData(next);
+    autoSaveCabinet(next);
   };
 
   const removeNetworkEquipment = (index) => {
-    const updated = formData.network_equipment.filter((_, i) => i !== index);
-    setFormData({ ...formData, network_equipment: updated });
+    const base = latestFormRef.current || formData;
+    const next = {
+      ...base,
+      network_equipment: (base.network_equipment || []).filter((_, i) => i !== index),
+    };
+    latestFormRef.current = next;
+    setFormData(next);
+    autoSaveCabinet(next);
   };
 
   const addController = () => {
-    setFormData({
-      ...formData,
+    const base = latestFormRef.current || formData;
+    const next = {
+      ...base,
       controllers: [
-        ...formData.controllers,
+        ...(base.controllers || []),
         {
           id: Date.now(),
           node_id: '',
@@ -624,7 +689,10 @@ export default function CabinetInspectionFull() {
           is_redundant: false,
         },
       ],
-    });
+    };
+    latestFormRef.current = next;
+    setFormData(next);
+    autoSaveCabinet(next);
   };
 
   const removeController = async (index) => {
@@ -640,10 +708,14 @@ export default function CabinetInspectionFull() {
         console.error('Error unassigning controller:', error);
       }
     }
-    const updated = formData.controllers.filter((_, i) => i !== index);
-    setFormData({ ...formData, controllers: updated });
-    // Note: don't call loadCabinetData() here - it would overwrite unsaved local form changes.
-    // The available controllers list updates automatically via usedControllerIds tracking.
+    const base = latestFormRef.current || formData;
+    const next = {
+      ...base,
+      controllers: (base.controllers || []).filter((_, i) => i !== index),
+    };
+    latestFormRef.current = next;
+    setFormData(next);
+    autoSaveCabinet(next);
   };
 
   const fetchAvailableNodes = async () => {
@@ -1048,14 +1120,9 @@ export default function CabinetInspectionFull() {
     }
     
     const newFormData = { ...formData, power_supplies: updated };
+    latestFormRef.current = newFormData;
     setFormData(newFormData);
-    
-    if (autoSaveTimeoutRef.current) {
-      clearTimeout(autoSaveTimeoutRef.current);
-    }
-    autoSaveTimeoutRef.current = setTimeout(() => {
-      autoSaveCabinet(newFormData);
-    }, 500);
+    scheduleAutoSave();
   };
 
   // Calculate section status
@@ -1204,6 +1271,41 @@ export default function CabinetInspectionFull() {
   const isCabinet = formData.cabinet_type === 'cabinet';
   const isRack = formData.cabinet_type === 'rack';
   const isViewOnly = session?.status === 'completed';
+  const selectedLocation = locations.find((l) => String(l.id) === String(formData?.location_id || ''));
+
+  const saveCabinetLocationName = async () => {
+    if (!selectedLocation) return;
+    const name = locationRename.trim();
+    if (!name) {
+      showMessage('Location name cannot be empty', 'error');
+      return;
+    }
+    try {
+      const result = await api.request(`/api/locations/${selectedLocation.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          location_name: name,
+          description: selectedLocation.description || '',
+          is_collapsed: selectedLocation.is_collapsed || 0,
+          sort_order: selectedLocation.sort_order || 0,
+        }),
+      });
+      if (result.success) {
+        setLocations((prev) => prev.map((l) => (
+          l.id === selectedLocation.id ? { ...l, location_name: name } : l
+        )));
+        setRenamingLocation(false);
+        soundSystem.playSuccess();
+        showMessage(`Renamed location to "${name}"`, 'success');
+      } else {
+        soundSystem.playError();
+        showMessage(result.error || 'Could not rename location', 'error');
+      }
+    } catch (error) {
+      soundSystem.playError();
+      showMessage('Could not rename location', 'error');
+    }
+  };
   
   // Debug logging
   console.log('🔍 Cabinet Type Debug:', {
@@ -1364,6 +1466,36 @@ export default function CabinetInspectionFull() {
                       </option>
                     ))}
                   </select>
+                  {!isViewOnly && selectedLocation && (
+                    renamingLocation ? (
+                      <div className="mt-2 flex flex-wrap items-center gap-2">
+                        <input
+                          className="form-input py-1"
+                          value={locationRename}
+                          onChange={(e) => setLocationRename(e.target.value)}
+                          aria-label="Location name"
+                          autoFocus
+                        />
+                        <button type="button" className="btn btn-primary btn-sm" onClick={saveCabinetLocationName}>
+                          Save name
+                        </button>
+                        <button type="button" className="btn btn-secondary btn-sm" onClick={() => setRenamingLocation(false)}>
+                          Cancel
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        className="mt-2 text-sm text-blue-300 hover:text-blue-200"
+                        onClick={() => {
+                          setLocationRename(selectedLocation.location_name || '');
+                          setRenamingLocation(true);
+                        }}
+                      >
+                        Rename this location
+                      </button>
+                    )
+                  )}
                 </div>
                 <div>
                   <label className="form-label">Type</label>

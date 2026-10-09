@@ -8,7 +8,18 @@ let cached = null;
 let cachedMtime = null;
 
 function envPath() {
-  return process.env.DELL_ENV_PATH || path.resolve(__dirname, '../../DELL.env');
+  if (process.env.DELL_ENV_PATH) return process.env.DELL_ENV_PATH;
+  const candidates = [];
+  // Packaged tablets: DELL.env sits next to CabinetPM.exe (installer payload).
+  // __dirname inside the pkg snapshot is not that folder.
+  if (typeof process.pkg !== 'undefined') {
+    candidates.push(path.join(path.dirname(process.execPath), 'DELL.env'));
+  }
+  candidates.push(path.resolve(__dirname, '../../DELL.env'));
+  for (const file of candidates) {
+    if (fs.existsSync(file)) return file;
+  }
+  return candidates[0];
 }
 
 function loadDellEnv(force = false) {

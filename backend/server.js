@@ -26,6 +26,7 @@ const customErrorTypesRoutes = require('./routes/customErrorTypes');
 const searchRoutes = require('./routes/search');
 const demoReportRoutes = require('./routes/demoReport');
 const dellDispatchesRoutes = require('./routes/dellDispatches');
+const { isLoopbackRequest } = require('./utils/app-lifetime');
 
 const PORT = process.env.PORT || 3000;
 
@@ -68,6 +69,43 @@ function createApp(options = {}) {
     // Fallback when no build-info.json exists (dev mode)
     const pkg = JSON.parse(fs.readFileSync(path.join(appRoot, 'package.json'), 'utf8'));
     res.json({ version: pkg.version, buildId: 'dev', buildDate: null, git: null });
+  });
+
+  // Tablet window lifetime. Logout does not stop the process; Quit and
+  // closing the app window do. Dev servers leave allowAppExit unset.
+  app.locals.allowAppExit = options.allowAppExit === true;
+
+  app.get('/api/app/lifetime', (req, res) => {
+    res.json({ app: 'cabinet-pm', exitOnClose: !!app.locals.allowAppExit });
+  });
+
+  app.post('/api/app/show', (req, res) => {
+    if (!isLoopbackRequest(req)) return res.status(403).json({ ok: false });
+    if (typeof app.locals.showAppWindow !== 'function') {
+      return res.status(404).json({ ok: false });
+    }
+    Promise.resolve(app.locals.showAppWindow())
+      .then((shown) => res.json({ ok: !!shown }))
+      .catch((err) => res.status(500).json({ ok: false, error: err.message }));
+  });
+
+  app.post('/api/app/heartbeat', (req, res) => {
+    if (!isLoopbackRequest(req)) return res.status(403).json({ ok: false });
+    if (typeof app.locals.noteHeartbeat === 'function') app.locals.noteHeartbeat();
+    res.json({ ok: true });
+  });
+
+  app.post('/api/app/quit', (req, res) => {
+    if (!isLoopbackRequest(req)) return res.status(403).json({ ok: false });
+    if (!app.locals.allowAppExit || typeof app.locals.requestAppExit !== 'function') {
+      return res.status(404).json({ ok: false, error: 'Quit is available in the tablet app' });
+    }
+    res.json({ ok: true });
+    res.on('finish', () => {
+      setTimeout(() => {
+        try { app.locals.requestAppExit('quit'); } catch (_) {}
+      }, 200);
+    });
   });
 
   app.use(express.static(staticPath));
@@ -165,7 +203,7 @@ if (require.main === module) {
 
   initializeDatabase()
     .then(() => {
-      app.listen(PORT, () => {
+      const server = app.listen(PORT, () => {
         console.log(`✅ Server running on port ${PORT}`);
         console.log('🔑 Default login: admin / cabinet123');
         if (isPackaged) {
@@ -173,6 +211,8 @@ if (require.main === module) {
           exec(`start http://localhost:${PORT}`, () => {});
         }
       });
+      server.requestTimeout = 20 * 60 * 1000;
+      server.headersTimeout = 21 * 60 * 1000;
     })
     .catch((err) => {
       console.error('❌ Failed to initialize database:', err);

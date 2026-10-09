@@ -5,6 +5,7 @@
 const zlib = require('zlib');
 const { promisify } = require('util');
 const { SYNC_TABLES, REGISTRY_TABLES, PUSH_SKIP_TABLES } = require('./sync-tables');
+const { localIsNewer } = require('../../sync-server/services/lww');
 const {
   markChangesSynced,
   pruneStaleChangeLog,
@@ -253,6 +254,7 @@ class SyncClient {
     }
 
     const deviceId = await this.getDeviceId();
+    if (onProgress) onProgress({ phase: 'prepare', detail: 'Preparing local changes…' });
     const locMigrate = await migrateCabinetNamesIntoLocations(this.localDb);
     if (locMigrate.copied > 0 || locMigrate.backfilledUuid > 0) {
       console.log(
@@ -345,33 +347,90 @@ class SyncClient {
 
     console.log(`📤 Committing ${rowCount.toLocaleString()} staged row(s)...`);
     const commit = await this.fetchJson(`/sync/commit/${token}`, { method: 'POST' });
-    console.log(`✅ Push committed: ${commit.rows_applied ?? rowCount} row(s) applied, cursor → ${commit.cursor ?? '?'}`);
+    const conflicts = commit.conflicts || [];
+    const conflictKeys = new Set(conflicts.map((c) => `${c.table}|${c.uuid}`));
+    console.log(
+      `✅ Push committed: ${commit.rows_applied ?? rowCount} row(s) applied, cursor → ${commit.cursor ?? '?'}` +
+        (conflicts.length ? `, ${conflicts.length} kept local (cloud was newer)` : '')
+    );
     if (onProgress) onProgress({ phase: 'commit', done: true });
 
+    const markStarted = Date.now();
+    let marked = 0;
+    console.log(`📝 Marking ${rowCount.toLocaleString()} local row(s) as synced...`);
     for (const [tableName, rows] of Object.entries(tables)) {
-      for (const row of rows) {
+      const uuids = rows
+        .filter((row) => !conflictKeys.has(`${tableName}|${row.uuid}`))
+        .map((row) => row.uuid)
+        .filter(Boolean);
+      const chunkSize = 400;
+      for (let i = 0; i < uuids.length; i += chunkSize) {
+        const slice = uuids.slice(i, i + chunkSize);
+        const placeholders = slice.map(() => '?').join(',');
         await this.localDb
-          .prepare(`UPDATE ${tableName} SET synced = 1 WHERE uuid = ?`)
-          .run([row.uuid]);
+          .prepare(`UPDATE ${tableName} SET synced = 1 WHERE uuid IN (${placeholders})`)
+          .run(slice);
+        marked += slice.length;
+        if (onProgress) onProgress({ phase: 'commit', marked, total: rowCount });
       }
     }
     if (journalIds.length) await markChangesSynced(this.localDb, journalIds);
+    console.log(`📝 Local rows marked synced (${marked.toLocaleString()}) in ${Date.now() - markStarted}ms`);
     // Do NOT markAllPendingJournalSynced — that cleared journal for rows never uploaded.
 
+    const conflictNote = conflicts.length
+      ? ` ${conflicts.length} older edit(s) were not uploaded because the cloud copy is newer.`
+      : '';
     return {
       success: true,
       totalPushed: commit.rows_applied ?? rowCount,
+      totalConflicts: conflicts.length,
+      conflicts,
       cursor: commit.cursor,
       mode: 'sync-api',
-      message: `Uploaded ${commit.rows_applied ?? rowCount} records via sync API`,
+      message: `Uploaded ${commit.rows_applied ?? rowCount} records via sync API.${conflictNote}`,
     };
   }
 
   async applyChange(change) {
     const { table_name, operation, payload, uuid } = change;
     if (!payload && !uuid) return { action: 'skipped' };
+    if (!SYNC_TABLES.includes(table_name)) return { action: 'skipped' };
 
     const row = payload || {};
+    if (uuid) {
+      const existing = await this.localDb
+        .prepare(`SELECT updated_at FROM ${table_name} WHERE uuid = ?`)
+        .get([uuid]);
+      if (existing && localIsNewer(existing.updated_at, row.updated_at)) {
+        await this.localDb
+          .prepare(`UPDATE ${table_name} SET synced = 0 WHERE uuid = ?`)
+          .run([uuid]);
+        console.log(
+          `📥 Kept local ${table_name} ${uuid} — it is newer than the cloud copy`
+        );
+        return { action: 'conflict', reason: 'local_newer' };
+      }
+    }
+
+    if (table_name === 'cabinets' && operation !== 'delete' && uuid) {
+      const { incomingWouldWipeReadings } = require('../utils/cabinet-readings');
+      const localCab = await this.localDb
+        .prepare(
+          `SELECT power_supplies, distribution_blocks, diodes FROM cabinets WHERE uuid = ?`
+        )
+        .get([uuid]);
+      if (localCab && incomingWouldWipeReadings(localCab, row)) {
+        await this.localDb
+          .prepare(`UPDATE cabinets SET synced = 0 WHERE uuid = ?`)
+          .run([uuid]);
+        console.log(
+          `📥 Kept local cabinet readings (${uuid}). The cloud copy has no voltage readings, so this download did not replace them.`
+        );
+        return { action: 'conflict', reason: 'kept_local_readings' };
+      }
+    }
+
     if (operation === 'delete') {
       await this.localDb
         .prepare(
@@ -613,6 +672,7 @@ class SyncClient {
     }
 
     const deviceId = await this.getDeviceId();
+    if (onProgress) onProgress({ phase: 'pull', pulled: 0, detail: 'Checking cloud for changes…' });
 
     // Fresh install: sync_changes only has incremental uploads, not a full snapshot.
     // Pull entire cloud DB first when there are no customers/sessions/cabinets yet.
@@ -675,23 +735,43 @@ class SyncClient {
 
     const since = await getSyncCursor(this.localDb);
     let totalPulled = 0;
+    let totalConflicts = 0;
     let cursor = since;
     let hasMore = true;
     let lastResult = null;
 
     while (hasMore) {
+      if (onProgress) {
+        onProgress({
+          phase: 'fetch',
+          pulled: totalPulled,
+          detail: 'Asking the cloud for the next batch…',
+        });
+      }
+      console.log(`📥 Asking cloud for changes after cursor ${cursor}…`);
       const result = await this.fetchJson(`/sync/changes?since=${cursor}&gzip=1`);
       lastResult = result;
       const changes = result.changes || [];
       hasMore = !!result.hasMore;
+      console.log(`📥 Cloud sent ${changes.length} change(s) (hasMore=${hasMore}). Saving them locally…`);
 
-      for (const change of changes) {
-        await this.applyChange(change);
-        totalPulled += 1;
+      for (let i = 0; i < changes.length; i++) {
+        const change = changes[i];
+        const applied = await this.applyChange(change);
+        if (applied?.action === 'conflict') totalConflicts += 1;
+        else totalPulled += 1;
         cursor = Math.max(cursor, change.server_version);
+        if (onProgress && (i === 0 || (i + 1) % 25 === 0 || i === changes.length - 1)) {
+          onProgress({
+            phase: 'pull',
+            pulled: totalPulled,
+            batchSaved: i + 1,
+            batchTotal: changes.length,
+            cursor,
+          });
+        }
       }
 
-      if (onProgress) onProgress({ phase: 'pull', pulled: totalPulled, cursor });
       if (changes.length === 0) hasMore = false;
     }
 
@@ -704,9 +784,9 @@ class SyncClient {
       body: JSON.stringify({ device_id: deviceId, cursor: newCursor }),
     });
 
-    // sync_changes journal is not complete for legacy uploads — reconcile via Mongo pull
+    // Legacy timestamp pull only when explicitly requested. Normal tablets use the server cursor.
     let legacyReconciled = 0;
-    if (this.legacy) {
+    if (this.legacy && process.env.SYNC_USE_LEGACY === '1') {
       try {
         const connected = await this.legacy.connectToMongoDB();
         if (connected) {
@@ -725,6 +805,7 @@ class SyncClient {
     return {
       success: true,
       totalPulled,
+      totalConflicts,
       cursor: newCursor,
       mode: 'sync-api',
       registryUpdated: registry.updated,
@@ -774,9 +855,11 @@ class SyncClient {
       success: !!(pullResult.success && pushResult.success),
       totalPulled: pullResult.totalPulled ?? 0,
       totalPushed: pushResult.totalPushed ?? 0,
+      totalConflicts: (pullResult.totalConflicts || 0) + (pushResult.totalConflicts || 0),
       order: pending > 0 ? 'push-then-pull' : 'pull-then-push',
       message: pushResult.success && pullResult.success
-        ? `Sync complete (↑${pushResult.totalPushed ?? 0} ↓${pullResult.totalPulled ?? 0})`
+        ? `Sync complete (↑${pushResult.totalPushed ?? 0} ↓${pullResult.totalPulled ?? 0}` +
+          `${(pullResult.totalConflicts || 0) + (pushResult.totalConflicts || 0) > 0 ? `, ${(pullResult.totalConflicts || 0) + (pushResult.totalConflicts || 0)} kept local` : ''})`
         : `Sync incomplete: ${[pushResult.error, pullResult.error].filter(Boolean).join('; ') || 'see details'}`,
       pull: pullResult,
       push: pushResult,

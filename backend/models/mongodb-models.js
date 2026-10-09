@@ -3,6 +3,12 @@
 
 const mongoose = require('mongoose');
 
+// Sync writes the full SQLite row. Keep columns that are not listed on the schema
+// so a tablet download (including a fresh bootstrap) still receives every field.
+mongoose.plugin((schema) => {
+  schema.set('strict', false);
+});
+
 // Users Schema
 const userSchema = new mongoose.Schema({
   _id: { type: Number, required: true }, // Maps to SQLite id (INTEGER PRIMARY KEY)
@@ -142,8 +148,16 @@ const nodeSchema = new mongoose.Schema({
   node_name: { type: String, required: true },
   node_type: { type: String },
   model: { type: String },
+  description: { type: String },
   serial: { type: String },
   firmware: { type: String },
+  version: { type: String },
+  status: { type: String },
+  redundant: { type: String },
+  os_name: { type: String },
+  os_service_pack: { type: String },
+  bios_version: { type: String },
+  oem_type_description: { type: String },
   assigned_cabinet_id: { type: String }, // cabinet id when assigned in session
   assigned_at: { type: Date },
   uuid: { type: String },

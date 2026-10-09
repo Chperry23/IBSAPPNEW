@@ -40,9 +40,13 @@ if (!fs.existsSync(exe)) {
 }
 copyFile(exe, path.join(out, 'CabinetPM.exe'));
 
-for (const f of ['build-info.json', 'cabinet-pm.env', 'Launch-CabinetPM.vbs', 'START-CABINET-PM-EXE.bat', 'DIAGNOSE.bat', 'README-TABLET.txt']) {
+for (const f of ['build-info.json', 'cabinet-pm.env', 'DELL.env', 'Launch-CabinetPM.vbs', 'START-CABINET-PM-EXE.bat', 'DIAGNOSE.bat', 'README-TABLET.txt']) {
   const src = path.join(root, f);
   if (fs.existsSync(src)) copyFile(src, path.join(out, f));
+  else if (f === 'DELL.env') {
+    console.error('Missing DELL.env in the repo root — field tablets cannot open Dell dispatch without it.');
+    process.exit(1);
+  }
 }
 
 // sqlite3 is a native module and cannot live inside the pkg snapshot.

@@ -3,12 +3,25 @@ const router = express.Router();
 const db = require('../config/database');
 const requireAuth = require('../middleware/auth');
 const { v4: uuidv4 } = require('uuid');
-const { syncFieldsForInsert, afterSyncableWrite } = require('../utils/sync-write-helper');
+const { syncFieldsForInsert, afterSyncableWrite, softDeleteSyncRow } = require('../utils/sync-write-helper');
+
+async function softDeleteMatching(table, whereSql, params) {
+  const rows = await db.prepare(
+    `SELECT id FROM ${table} WHERE ${whereSql} AND COALESCE(deleted, 0) = 0`
+  ).all(params);
+  let count = 0;
+  for (const row of rows) {
+    if (await softDeleteSyncRow(db, table, row.id)) count += 1;
+  }
+  return count;
+}
 
 // Get all customers
 router.get('/', requireAuth, async (req, res) => {
   try {
-    const customers = await db.prepare('SELECT * FROM customers ORDER BY name').all([]);
+    const customers = await db.prepare(
+      'SELECT * FROM customers WHERE COALESCE(deleted, 0) = 0 ORDER BY name'
+    ).all([]);
     res.json(customers);
   } catch (error) {
     console.error('Get customers error:', error);
@@ -26,6 +39,7 @@ router.get('/with-counts', requireAuth, async (req, res) => {
              COUNT(CASE WHEN s.status != 'completed' THEN 1 END) as active_sessions
       FROM customers c
       LEFT JOIN sessions s ON c.id = s.customer_id AND (s.deleted IS NULL OR s.deleted = 0)
+      WHERE COALESCE(c.deleted, 0) = 0
       GROUP BY c.id, c.name, c.location, c.contact_info, c.created_at, c.updated_at
       ORDER BY c.name
     `).all([]);
@@ -168,15 +182,33 @@ router.delete('/:customerId', requireAuth, async (req, res) => {
   const customerId = parseInt(req.params.customerId);
   
   try {
-    // Delete all related records first due to foreign key constraints
-    // Delete in proper order: metric history -> cabinets -> sessions -> nodes -> customer
-    await db.prepare('DELETE FROM customer_metric_history WHERE customer_id = ?').run([customerId]);
-    await db.prepare('DELETE FROM cabinets WHERE pm_session_id IN (SELECT id FROM sessions WHERE customer_id = ?)').run([customerId]);
-    await db.prepare('DELETE FROM sessions WHERE customer_id = ?').run([customerId]);
-    await db.prepare('DELETE FROM nodes WHERE customer_id = ?').run([customerId]);
-    const result = await db.prepare('DELETE FROM customers WHERE id = ?').run([customerId]);
-    
-    if (result.changes === 0) {
+    const sessions = await db.prepare(
+      'SELECT id FROM sessions WHERE customer_id = ? AND COALESCE(deleted, 0) = 0'
+    ).all([customerId]);
+    const sessionIds = sessions.map((row) => row.id);
+    if (sessionIds.length) {
+      const placeholders = sessionIds.map(() => '?').join(',');
+      const bySession = [
+        ['cabinets', 'pm_session_id'],
+        ['cabinet_locations', 'session_id'],
+        ['session_node_maintenance', 'session_id'],
+        ['session_pm_notes', 'session_id'],
+        ['session_diagnostics', 'session_id'],
+        ['session_ii_documents', 'session_id'],
+        ['session_ii_equipment', 'session_id'],
+        ['session_ii_checklist', 'session_id'],
+        ['session_ii_equipment_used', 'session_id'],
+      ];
+      for (const [table, column] of bySession) {
+        await softDeleteMatching(table, `${column} IN (${placeholders})`, sessionIds);
+      }
+    }
+    await softDeleteMatching('sessions', 'customer_id = ?', [customerId]);
+    await softDeleteMatching('nodes', 'customer_id = ?', [customerId]);
+    await softDeleteMatching('customer_metric_history', 'customer_id = ?', [customerId]);
+    await softDeleteMatching('customer_notes', 'customer_id = ?', [customerId]);
+    const removed = await softDeleteSyncRow(db, 'customers', customerId);
+    if (!removed) {
       return res.status(404).json({ error: 'Customer not found' });
     }
     

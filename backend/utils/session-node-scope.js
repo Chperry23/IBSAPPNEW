@@ -195,7 +195,7 @@ async function copySessionExclusionTombstones(sourceSessionId, destSessionId) {
       await db
         .prepare(
           `UPDATE session_node_maintenance
-           SET is_custom_node = 1, synced = 0
+           SET is_custom_node = 1, synced = 0, updated_at = CURRENT_TIMESTAMP
            WHERE session_id = ? AND node_id = ?`
         )
         .run([destSessionId, row.node_id]);

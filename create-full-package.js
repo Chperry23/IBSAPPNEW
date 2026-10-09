@@ -58,7 +58,8 @@ function createPackage(includeExe) {
   const files = [
     'README-TABLET.txt',
     'TABLET-DEPLOYMENT-GUIDE.md',
-    'build-info.json'
+    'build-info.json',
+    'DELL.env'
   ];
   
   // Add appropriate launcher based on what's available

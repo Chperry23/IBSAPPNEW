@@ -32,10 +32,14 @@ async function getPendingChanges(db) {
 
 async function markChangesSynced(db, ids) {
   if (!ids?.length) return;
-  const placeholders = ids.map(() => '?').join(',');
-  await db
-    .prepare(`UPDATE change_log SET synced_at = CURRENT_TIMESTAMP WHERE id IN (${placeholders})`)
-    .run(ids);
+  const chunkSize = 400;
+  for (let i = 0; i < ids.length; i += chunkSize) {
+    const slice = ids.slice(i, i + chunkSize);
+    const placeholders = slice.map(() => '?').join(',');
+    await db
+      .prepare(`UPDATE change_log SET synced_at = CURRENT_TIMESTAMP WHERE id IN (${placeholders})`)
+      .run(slice);
+  }
 }
 
 /** Mark every pending journal entry as uploaded (after successful push). */

@@ -804,7 +804,7 @@ async function performSystemRegistryImport(customerId, xmlData) {
         // AMS doesn't have assignment tracking, safe to use INSERT OR REPLACE
         const existingAms = await db.prepare('SELECT id FROM sys_ams_systems WHERE customer_id = ?').get([customerId]);
         if (existingAms) {
-          await db.prepare(`UPDATE sys_ams_systems SET software_revision = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`).run([getField(ams, 'SoftwareRevision'), existingAms.id]);
+          await db.prepare(`UPDATE sys_ams_systems SET software_revision = ?, synced = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?`).run([getField(ams, 'SoftwareRevision'), existingAms.id]);
           updatedCount++;
         } else {
           await db.prepare(

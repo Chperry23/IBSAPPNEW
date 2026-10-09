@@ -82,7 +82,11 @@ export function buildDispatchTimeline(dispatch) {
       workOrder: dispatch.work_order || dispatch.dps_number || null,
     });
   }
-  if (dispatch?.updated_at && dispatch.status && ['received', 'installed'].includes(dispatch.status)) {
+  if (
+    dispatch?.updated_at &&
+    dispatch.status &&
+    ['received', 'installed', 'completed'].includes(dispatch.status)
+  ) {
     synthetic.push({
       at: dispatch.updated_at,
       source: 'Local update',

@@ -118,6 +118,16 @@
     background-color: color-mix(in srgb, var(--surface-elevated) 40%, transparent);
   }
 
+  .assign-scroll {
+    overflow-y: scroll;
+    scrollbar-gutter: stable;
+    min-height: 0;
+  }
+
+  .assign-scroll::-webkit-scrollbar {
+    width: 12px;
+  }
+
   .form-input {
     @apply w-full px-4 py-2.5 border rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none transition-all text-gray-100 placeholder-gray-500 shadow-inner min-h-10;
     background-color: var(--surface-inset);

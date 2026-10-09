@@ -21,8 +21,15 @@ function sortCardNumbersSelected(nums) {
   });
 }
 
-function formatSlotCardLabel(cardNumber) {
-  return isNoCardSentinelValue(cardNumber) ? 'No Card' : `Card ${cardNumber}`;
+/** Numbered slot with no hardware present (card_display from API) */
+function isMissingSlotCard(cardNumber, cardDisplay) {
+  return !isNoCardSentinelValue(cardNumber) && String(cardDisplay || '').trim() === 'No Card';
+}
+
+function formatSlotCardLabel(cardNumber, cardDisplay = null) {
+  if (isNoCardSentinelValue(cardNumber)) return 'No Card';
+  if (isMissingSlotCard(cardNumber, cardDisplay)) return `Card ${cardNumber} · no card`;
+  return `Card ${cardNumber}`;
 }
 
 /** Collapsed → chevron right; expanded → chevron down */
@@ -76,6 +83,8 @@ export default function DiagnosticsAdvanced({ sessionId, isCompleted, customerId
   const [manualCardType, setManualCardType] = useState('');
   /** Manual tab step 1: multiple cards 1–100 per type */
   const [manualSelectedCardNumbers, setManualSelectedCardNumbers] = useState([]);
+  /** Slot numbers 1–100 marked missing (no card in that slot); whole-type uses IO_NO_CARD_NUMBER only */
+  const [manualMissingSlotNumbers, setManualMissingSlotNumbers] = useState(() => new Set());
   const [manualChannels, setManualChannels] = useState([]); // multi-select 1-60
   const [showCardDetailModal, setShowCardDetailModal] = useState(false);
   /** { card_type, card_number, controller_name } for step-2 error entry */
@@ -288,6 +297,7 @@ export default function DiagnosticsAdvanced({ sessionId, isCompleted, customerId
     setErrorDescription('');
     setManualCardType('');
     setManualSelectedCardNumbers([]);
+    setManualMissingSlotNumbers(new Set());
     setManualChannels([]);
     setManualPort(null);
     setManualPdt('');
@@ -331,6 +341,7 @@ export default function DiagnosticsAdvanced({ sessionId, isCompleted, customerId
     setFlowStep('pick-device');
     setManualCardType('');
     setManualSelectedCardNumbers([]);
+    setManualMissingSlotNumbers(new Set());
     setCiocPool([]);
     setCiocCheckedKeys([]);
   };
@@ -339,6 +350,7 @@ export default function DiagnosticsAdvanced({ sessionId, isCompleted, customerId
   const resetManualForm = () => {
     setManualCardType('');
     setManualSelectedCardNumbers([]);
+    setManualMissingSlotNumbers(new Set());
     setManualChannels([]);
     setManualPort(null);
     setManualPdt('');
@@ -444,12 +456,14 @@ export default function DiagnosticsAdvanced({ sessionId, isCompleted, customerId
         const cardNumN = Number(cardNum);
         const key = `${manualCardType}|${cardNumN}`;
         if (existing.has(key)) continue;
+        const wholeTypeNoCard = isNoCardSentinelValue(cardNumN);
+        const missingInSlot = !wholeTypeNoCard && manualMissingSlotNumbers.has(cardNumN);
         const resp = await api.request(`/api/sessions/${sessionId}/diagnostics`, {
           method: 'POST',
           body: JSON.stringify({
             controller_name: ctrlName,
             card_number: cardNumN,
-            card_display: isNoCardSentinelValue(cardNumN) ? 'No Card' : null,
+            card_display: wholeTypeNoCard || missingInSlot ? 'No Card' : null,
             channel_number: null,
             error_type: IO_CARD_SLOT,
             error_description: 'Card software — add I/O errors below',
@@ -482,6 +496,7 @@ export default function DiagnosticsAdvanced({ sessionId, isCompleted, customerId
       }
       const diagData = await loadData();
       setManualSelectedCardNumbers([]);
+      setManualMissingSlotNumbers(new Set());
       if (onlyNoCardSlot && added > 0) {
         const slotRow =
           (newRowId != null && diagData.find((d) => String(d.id) === String(newRowId))) ||
@@ -507,6 +522,7 @@ export default function DiagnosticsAdvanced({ sessionId, isCompleted, customerId
     setCardDetailContext({
       card_type: slot.card_type,
       card_number: slot.card_number,
+      card_display: slot.card_display || null,
       controller_name: slot.controller_name,
       slotId: slot.id,
     });
@@ -536,7 +552,12 @@ export default function DiagnosticsAdvanced({ sessionId, isCompleted, customerId
 
   const removeCardSlot = async (slot, e) => {
     e?.stopPropagation?.();
-    if (!confirm(`Remove "${cardTypeLabel(slot.card_type)} · ${formatSlotCardLabel(slot.card_number)}" from this controller?`)) return;
+    if (
+      !confirm(
+        `Remove "${cardTypeLabel(slot.card_type)} · ${formatSlotCardLabel(slot.card_number, slot.card_display)}" from this controller?`
+      )
+    )
+      return;
     try {
       await api.request(`/api/sessions/${sessionId}/diagnostics/${slot.id}`, { method: 'DELETE' });
       soundSystem.playSuccess();
@@ -552,13 +573,18 @@ export default function DiagnosticsAdvanced({ sessionId, isCompleted, customerId
     if (!cardDetailContext) return;
 
     const cardNum = Number(cardDetailContext.card_number);
-    const isNoCardSlot = isNoCardSentinelValue(cardDetailContext.card_number);
+    const isWholeTypeNoCard = isNoCardSentinelValue(cardDetailContext.card_number);
+    const isMissingFromController = isMissingSlotCard(
+      cardDetailContext.card_number,
+      cardDetailContext.card_display
+    );
+    const skipPortChannelFields = isWholeTypeNoCard || isMissingFromController;
     const ct = cardDetailContext.card_type;
 
     // Build validation errors for all required fields
     const errs = {};
     if (!selectedErrorType) errs.error_type = 'Select an error type';
-    if (!isNoCardSlot) {
+    if (!skipPortChannelFields) {
       if (ct === 'hart' && manualChannels.length === 0) errs.channels = 'Select at least one channel';
       if (ct === 'eioc' && !manualPdt.trim()) errs.pdt = 'PDT is required';
       if (ct === 'eioc' && !manualLdt.trim()) errs.ldt = 'LDT is required';
@@ -580,7 +606,7 @@ export default function DiagnosticsAdvanced({ sessionId, isCompleted, customerId
 
     const payloads = [];
 
-    if (isNoCardSlot) {
+    if (skipPortChannelFields) {
       payloads.push({
         controller_name: ctrl,
         card_number: cardNum,
@@ -1011,7 +1037,8 @@ export default function DiagnosticsAdvanced({ sessionId, isCompleted, customerId
                             <div className="px-3 py-2 bg-gray-700/35 border-b border-gray-600/50 flex flex-wrap items-center gap-2">
                               <span className="text-sm font-semibold text-gray-100">{cardTypeLabel(typeKey)}</span>
                               <span className="text-xs text-gray-500">
-                                Registered: {slots.map((s) => formatSlotCardLabel(s.card_number)).join(', ')}
+                                Registered:{' '}
+                                {slots.map((s) => formatSlotCardLabel(s.card_number, s.card_display)).join(', ')}
                               </span>
                             </div>
                             <div className="px-3 py-2 flex flex-wrap gap-2">
@@ -1024,7 +1051,9 @@ export default function DiagnosticsAdvanced({ sessionId, isCompleted, customerId
                                     title={
                                       isNoCardSentinelValue(slot.card_number)
                                         ? 'No Card — applies to this entire card type on the controller (config without numbered slots)'
-                                        : undefined
+                                        : isMissingSlotCard(slot.card_number, slot.card_display)
+                                          ? 'Hardware missing from this slot on the controller'
+                                          : undefined
                                     }
                                     className={`inline-flex items-stretch rounded-lg overflow-hidden border ${
                                       needs
@@ -1039,11 +1068,16 @@ export default function DiagnosticsAdvanced({ sessionId, isCompleted, customerId
                                       className="px-3 py-2 text-left hover:bg-white/5 disabled:opacity-50 min-w-[5.5rem]"
                                     >
                                       <div className="text-lg font-bold leading-tight text-white tabular-nums">
-                                        {formatSlotCardLabel(slot.card_number)}
+                                        {formatSlotCardLabel(slot.card_number, slot.card_display)}
                                       </div>
                                       {isNoCardSentinelValue(slot.card_number) && (
                                         <div className="text-[10px] font-normal leading-tight text-gray-400 mt-0.5 max-w-[10rem]">
                                           Whole card type · config, no cards
+                                        </div>
+                                      )}
+                                      {isMissingSlotCard(slot.card_number, slot.card_display) && (
+                                        <div className="text-[10px] font-normal leading-tight text-amber-200/90 mt-0.5 max-w-[10rem]">
+                                          Missing from controller
                                         </div>
                                       )}
                                       <div
@@ -1419,48 +1453,107 @@ export default function DiagnosticsAdvanced({ sessionId, isCompleted, customerId
                   <div>
                     <label className="form-label">Card numbers (1–100) and/or No Card</label>
                     <p className="text-xs text-gray-500 mb-2">
-                      <strong className="text-gray-300">No Card</strong> — controller has this card type in configuration but there are no physical/populated
-                      cards for it. Use this so your I/O errors apply to that <strong className="text-gray-300">entire card category</strong> on this controller,
-                      as if it affects every slot that type would cover.
+                      Pick slot numbers, then use <strong className="text-gray-300">No Card</strong> to mark those slots as{' '}
+                      <strong className="text-gray-300">missing hardware</strong> (e.g. Card 32 · no card). With{' '}
+                      <strong className="text-gray-300">no</strong> slot numbers selected, <strong className="text-gray-300">No Card</strong> means the whole
+                      card type on this controller has config but no populated cards.
                     </p>
-                    <div className="flex flex-wrap gap-2 mb-2">
+                    <div className="flex flex-wrap items-center gap-2 mb-2">
                       <button
                         type="button"
-                        title="Applies to the entire card type on this controller (config exists but no numbered cards populated)"
-                        onClick={() =>
+                        title={
+                          manualSelectedCardNumbers.some((c) => !isNoCardSentinelValue(c))
+                            ? 'Mark selected slot numbers as missing from the controller'
+                            : 'Entire card type on controller (no numbered slots populated)'
+                        }
+                        onClick={() => {
+                          const numbered = manualSelectedCardNumbers.filter((c) => !isNoCardSentinelValue(c));
+                          if (numbered.length > 0) {
+                            const allMarked = numbered.every((n) => manualMissingSlotNumbers.has(n));
+                            setManualMissingSlotNumbers((prev) => {
+                              const next = new Set(prev);
+                              if (allMarked) numbered.forEach((n) => next.delete(n));
+                              else numbered.forEach((n) => next.add(n));
+                              return next;
+                            });
+                            setManualSelectedCardNumbers((prev) => prev.filter((c) => !isNoCardSentinelValue(c)));
+                            return;
+                          }
+                          setManualMissingSlotNumbers(new Set());
                           setManualSelectedCardNumbers((prev) =>
                             prev.some((c) => isNoCardSentinelValue(c))
                               ? prev.filter((c) => !isNoCardSentinelValue(c))
-                              : [...prev, IO_NO_CARD_NUMBER]
-                          )
-                        }
+                              : [IO_NO_CARD_NUMBER]
+                          );
+                        }}
                         className={`rounded-lg border px-4 py-2 text-sm font-semibold transition-all ${
-                          manualSelectedCardNumbers.some((c) => isNoCardSentinelValue(c))
+                          manualSelectedCardNumbers.some((c) => isNoCardSentinelValue(c)) ||
+                          manualSelectedCardNumbers.some((c) => manualMissingSlotNumbers.has(c))
                             ? 'border-amber-400 bg-amber-600/25 text-amber-100 ring-2 ring-amber-500/40'
                             : 'border-gray-600 bg-gray-700/30 text-gray-300 hover:border-amber-500/50'
                         }`}
                       >
                         No Card
                       </button>
+                      <button
+                        type="button"
+                        className="text-xs text-blue-400 hover:text-blue-300"
+                        onClick={() => {
+                          const numberedOnly = manualSelectedCardNumbers.filter((c) => !isNoCardSentinelValue(c));
+                          const allSelected = numberedOnly.length === 100;
+                          if (allSelected) {
+                            setManualSelectedCardNumbers((prev) =>
+                              prev.filter((c) => isNoCardSentinelValue(c))
+                            );
+                            setManualMissingSlotNumbers(new Set());
+                          } else {
+                            setManualSelectedCardNumbers((prev) => {
+                              const keepSentinel = prev.filter((c) => isNoCardSentinelValue(c));
+                              return sortCardNumbersSelected([
+                                ...keepSentinel,
+                                ...Array.from({ length: 100 }, (_, i) => i + 1),
+                              ]);
+                            });
+                          }
+                        }}
+                      >
+                        {manualSelectedCardNumbers.filter((c) => !isNoCardSentinelValue(c)).length === 100
+                          ? 'Clear all numbers'
+                          : 'Select all numbers'}
+                      </button>
                     </div>
                     <div className="flex flex-wrap gap-1.5 max-h-40 overflow-y-auto border border-gray-600 rounded-lg p-2 bg-gray-900/30">
                       {Array.from({ length: 100 }, (_, i) => i + 1).map((n) => {
                         const selected = manualSelectedCardNumbers.includes(n);
+                        const missing = manualMissingSlotNumbers.has(n);
                         return (
                           <button
                             key={n}
                             type="button"
-                            onClick={() =>
-                              setManualSelectedCardNumbers(
-                                selected
-                                  ? manualSelectedCardNumbers.filter((c) => c !== n)
-                                  : sortCardNumbersSelected([...manualSelectedCardNumbers, n])
-                              )
-                            }
+                            onClick={() => {
+                              if (selected) {
+                                setManualSelectedCardNumbers(manualSelectedCardNumbers.filter((c) => c !== n));
+                                setManualMissingSlotNumbers((prev) => {
+                                  if (!prev.has(n)) return prev;
+                                  const next = new Set(prev);
+                                  next.delete(n);
+                                  return next;
+                                });
+                              } else {
+                                setManualSelectedCardNumbers(
+                                  sortCardNumbersSelected([
+                                    ...manualSelectedCardNumbers.filter((c) => !isNoCardSentinelValue(c)),
+                                    n,
+                                  ])
+                                );
+                              }
+                            }}
                             className={`w-9 h-9 rounded border text-sm font-medium transition-all ${
-                              selected
-                                ? 'bg-blue-600 border-blue-400 text-white'
-                                : 'bg-gray-700/30 border-gray-600 text-gray-300 hover:border-gray-500'
+                              missing
+                                ? 'bg-amber-600/90 border-amber-400 text-white'
+                                : selected
+                                  ? 'bg-blue-600 border-blue-400 text-white'
+                                  : 'bg-gray-700/30 border-gray-600 text-gray-300 hover:border-gray-500'
                             }`}
                           >
                             {n}
@@ -1472,7 +1565,11 @@ export default function DiagnosticsAdvanced({ sessionId, isCompleted, customerId
                       <p className="text-xs text-gray-500 mt-1">
                         Selected:{' '}
                         {sortCardNumbersSelected(manualSelectedCardNumbers)
-                          .map((c) => (isNoCardSentinelValue(c) ? 'No Card (entire card type)' : c))
+                          .map((c) => {
+                            if (isNoCardSentinelValue(c)) return 'No Card (entire card type)';
+                            if (manualMissingSlotNumbers.has(c)) return `${c} · no card`;
+                            return String(c);
+                          })
                           .join(', ')}
                       </p>
                     )}
@@ -1608,7 +1705,9 @@ export default function DiagnosticsAdvanced({ sessionId, isCompleted, customerId
 
                   // Select all / unselect all in pool
                   const selectAllChecked = () => {
-                    setCiocCheckedKeys(ciocPool.map((d) => deviceKey(d)));
+                    const allKeys = ciocPool.map((d) => deviceKey(d));
+                    const allOn = allKeys.length > 0 && allKeys.every((k) => checkedSet.has(k));
+                    setCiocCheckedKeys(allOn ? [] : allKeys);
                   };
                   const unselectAllChecked = () => {
                     setCiocCheckedKeys([]);
@@ -1699,7 +1798,10 @@ export default function DiagnosticsAdvanced({ sessionId, isCompleted, customerId
                                 onClick={selectAllChecked}
                                 className="text-xs text-blue-400 hover:text-blue-300"
                               >
-                                Select all
+                                {ciocPool.length > 0 &&
+                                ciocPool.every((d) => checkedSet.has(deviceKey(d)))
+                                  ? 'Unselect all'
+                                  : 'Select all'}
                               </button>
                               <button
                                 type="button"
@@ -1808,12 +1910,32 @@ export default function DiagnosticsAdvanced({ sessionId, isCompleted, customerId
                           className="text-xs text-blue-400 hover:text-blue-300 whitespace-nowrap"
                           onClick={() => {
                             const filtered = getFilteredDevices(selectedCard.devices);
-                            const existingKeys = new Set(selectedDevices.map(deviceKey));
-                            const toAdd = filtered.filter((dev) => !existingKeys.has(deviceKey(dev)));
-                            setSelectedDevices([...selectedDevices, ...toAdd]);
+                            const filteredKeys = new Set(filtered.map(deviceKey));
+                            const allFilteredSelected =
+                              filtered.length > 0 &&
+                              filtered.every((dev) =>
+                                selectedDevices.some((d) => deviceKey(d) === deviceKey(dev))
+                              );
+                            if (allFilteredSelected) {
+                              setSelectedDevices(
+                                selectedDevices.filter((d) => !filteredKeys.has(deviceKey(d)))
+                              );
+                            } else {
+                              const existingKeys = new Set(selectedDevices.map(deviceKey));
+                              const toAdd = filtered.filter((dev) => !existingKeys.has(deviceKey(dev)));
+                              setSelectedDevices([...selectedDevices, ...toAdd]);
+                            }
                           }}
                         >
-                          Select all
+                          {(() => {
+                            const filtered = getFilteredDevices(selectedCard.devices);
+                            const allFilteredSelected =
+                              filtered.length > 0 &&
+                              filtered.every((dev) =>
+                                selectedDevices.some((d) => deviceKey(d) === deviceKey(dev))
+                              );
+                            return allFilteredSelected ? 'Unselect all' : 'Select all';
+                          })()}
                         </button>
                         <button
                           type="button"
@@ -1969,7 +2091,7 @@ export default function DiagnosticsAdvanced({ sessionId, isCompleted, customerId
               <div>
                 <h3 className="text-lg font-semibold text-gray-100">
                   Add I/O error — {cardTypeLabel(cardDetailContext.card_type)} ·{' '}
-                  {formatSlotCardLabel(cardDetailContext.card_number)}
+                  {formatSlotCardLabel(cardDetailContext.card_number, cardDetailContext.card_display)}
                 </h3>
                 <p className="text-sm text-gray-400">{cardDetailContext.controller_name}</p>
               </div>
@@ -1985,7 +2107,15 @@ export default function DiagnosticsAdvanced({ sessionId, isCompleted, customerId
                   Choose error type and optional notes below; port/channel are not used here.
                 </div>
               )}
-              {!isNoCardSentinelValue(cardDetailContext.card_number) && cardDetailContext.card_type === 'hart' && (
+              {isMissingSlotCard(cardDetailContext.card_number, cardDetailContext.card_display) && (
+                <div className="rounded-lg border border-amber-500/45 bg-amber-950/30 px-4 py-3 text-sm text-amber-100/95">
+                  <strong>Card {cardDetailContext.card_number} · no card</strong> — this slot is empty on the controller (hardware missing). Choose error type
+                  and optional notes below; port/channel are not used here.
+                </div>
+              )}
+              {!isNoCardSentinelValue(cardDetailContext.card_number) &&
+                !isMissingSlotCard(cardDetailContext.card_number, cardDetailContext.card_display) &&
+                cardDetailContext.card_type === 'hart' && (
                 <div>
                   <label className={`form-label ${cardDetailErrors.channels ? 'text-red-400' : ''}`}>
                     Channels (1–60, select multiple) <span className="text-red-400">*</span>
@@ -2016,6 +2146,7 @@ export default function DiagnosticsAdvanced({ sessionId, isCompleted, customerId
                 </div>
               )}
               {!isNoCardSentinelValue(cardDetailContext.card_number) &&
+                !isMissingSlotCard(cardDetailContext.card_number, cardDetailContext.card_display) &&
                 (cardDetailContext.card_type === 'devicenet' ||
                 cardDetailContext.card_type === 'fieldbus' ||
                 cardDetailContext.card_type === 'profibus' ||
@@ -2075,7 +2206,9 @@ export default function DiagnosticsAdvanced({ sessionId, isCompleted, customerId
                   </div>
                 </>
               )}
-              {!isNoCardSentinelValue(cardDetailContext.card_number) && cardDetailContext.card_type === 'eioc' && (
+              {!isNoCardSentinelValue(cardDetailContext.card_number) &&
+                !isMissingSlotCard(cardDetailContext.card_number, cardDetailContext.card_display) &&
+                cardDetailContext.card_type === 'eioc' && (
                 <div className="grid grid-cols-2 gap-4">
                   <div>
                     <label className={`form-label ${cardDetailErrors.pdt ? 'text-red-400' : ''}`}>
@@ -2113,6 +2246,7 @@ export default function DiagnosticsAdvanced({ sessionId, isCompleted, customerId
               )}
               {selectedErrorType === 'no_card' &&
                 !isNoCardSentinelValue(cardDetailContext.card_number) &&
+                !isMissingSlotCard(cardDetailContext.card_number, cardDetailContext.card_display) &&
                 cardDetailContext.card_type !== 'hart' && (
                 <div>
                   <label className="form-label">Channels (optional — indicate which channel slot is missing a card)</label>

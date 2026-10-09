@@ -1,9 +1,12 @@
 import { useState, useEffect, useRef } from 'react';
 import { Link } from 'react-router-dom';
 import DellDispatchWizard from './DellDispatchWizard';
+import { DISPATCH_FILE_ACCEPT, readDispatchFiles } from '../utils/readDispatchFiles';
 import DellSubmitOverlay from './DellSubmitOverlay';
 import { parseDellSubmitResponse, parseDellRefreshResponse } from '../utils/dellSubmitMessages';
 import { parseDellStatusSummary, getDispatchHeadline } from '../utils/parseDellStatusRaw';
+
+import { canMarkDispatchComplete } from '../utils/dellDispatchStatus';
 
 const STATUS_CLASS = {
   draft: 'bg-gray-600/40 text-gray-300 border-gray-500/30',
@@ -14,6 +17,7 @@ const STATUS_CLASS = {
   denied: 'bg-red-500/20 text-red-300 border-red-500/30',
   received: 'bg-green-500/20 text-green-300 border-green-500/30',
   installed: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+  completed: 'bg-emerald-600/25 text-emerald-200 border-emerald-500/40',
 };
 
 /**
@@ -65,6 +69,29 @@ export default function DellPartsPanel({
       setShowWizard(true);
     }
   }, [initialNodeId]);
+
+  const addDispatchFiles = async (dispatchId, list) => {
+    const { files, errors } = await readDispatchFiles(list);
+    if (errors.length) showMessage?.(errors.join(' '), 'error');
+    if (!files.length) return;
+    try {
+      const res = await fetch(`/api/dell-dispatches/${dispatchId}/attachments`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ attachments: files }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok || body.success === false) {
+        showMessage?.(body.error || 'Could not upload the file', 'error');
+        return;
+      }
+      showMessage?.('File added to the dispatch', 'success');
+      await load();
+    } catch (err) {
+      showMessage?.(err.message || 'Could not upload the file', 'error');
+    }
+  };
 
   const needsRequest = needed.filter((n) => n.needs_request);
   const cannotDispatch = needed.filter((n) => !n.dell_capable);
@@ -323,7 +350,8 @@ export default function DellPartsPanel({
       <section>
         <h3 className="text-lg font-semibold text-gray-100 mb-1">Open / recent dispatches</h3>
         <p className="text-xs text-gray-500 mb-3">
-          Local tracker — use <strong>Update from Dell</strong> to pull work-order status (shipped / delivered / etc.)
+          Local tracker — use <strong>Update from Dell</strong> when you can, or <strong>Mark complete</strong> when
+          the job is done (Dell status is often delayed).
         </p>
         {dispatches.length === 0 ? (
           <p className="text-sm text-gray-500 py-4">No dispatches for this customer yet.</p>
@@ -381,24 +409,30 @@ export default function DellPartsPanel({
                                 <img src={a.url} alt="" className="w-full h-full object-cover" />
                               </button>
                             ) : (
-                              <button
+                              <a
                                 key={a.id}
-                                type="button"
                                 className="text-[10px] text-blue-400 hover:underline"
-                                onClick={() =>
-                                  setPreview({
-                                    url: a.url,
-                                    filename: a.filename,
-                                    isImage: false,
-                                  })
-                                }
+                                href={`${a.url}?download=1`}
+                                title={a.filename}
                               >
                                 {a.filename}
-                              </button>
+                              </a>
                             )
                           )}
                         </div>
                       )}
+                      <label className="mt-1 block text-[10px] text-gray-400">
+                        Add TSR zip or log
+                        <input
+                          type="file"
+                          accept={DISPATCH_FILE_ACCEPT}
+                          className="mt-0.5 block max-w-[9rem] text-[10px] text-gray-300"
+                          onChange={(e) => {
+                            addDispatchFiles(d.id, e.target.files);
+                            e.target.value = '';
+                          }}
+                        />
+                      </label>
                     </td>
                     <td className="font-mono text-xs">
                       {d.dps_number || d.work_order || (
@@ -452,24 +486,23 @@ export default function DellPartsPanel({
                               : 'Update from Dell'}
                           </button>
                         )}
-                        {['submitted', 'issued', 'shipped'].includes(d.status) && (
-                          <button
-                            type="button"
-                            disabled={Boolean(busyAction)}
-                            className="px-2 py-0.5 rounded text-[10px] bg-green-700 text-white disabled:opacity-40 disabled:cursor-not-allowed"
-                            onClick={() => markLocal(d.id, 'received')}
-                          >
-                            Received
-                          </button>
-                        )}
-                        {d.status === 'received' && (
+                        {canMarkDispatchComplete(d.status) && (
                           <button
                             type="button"
                             disabled={Boolean(busyAction)}
                             className="px-2 py-0.5 rounded text-[10px] bg-emerald-700 text-white disabled:opacity-40 disabled:cursor-not-allowed"
-                            onClick={() => markLocal(d.id, 'installed')}
+                            onClick={() => {
+                              if (
+                                !window.confirm(
+                                  'Mark this dispatch complete? Dell may not show a final status yet.'
+                                )
+                              ) {
+                                return;
+                              }
+                              markLocal(d.id, 'completed');
+                            }}
                           >
-                            Installed
+                            Complete
                           </button>
                         )}
                         <button

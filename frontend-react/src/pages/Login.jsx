@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { LogIn, UserPlus } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import { consumePendingUpdateSuccess, fetchAppVersion } from '../utils/appUpdates';
+import { QuitAppButton } from '../components/AppLifetime';
 
 export default function Login() {
   const [isLogin, setIsLogin] = useState(true);
@@ -93,8 +94,7 @@ export default function Login() {
             height={64}
           />
           <h1 className="page-title justify-center text-3xl">Cabinet PM</h1>
-          <p className="mt-2 text-sm text-gray-400">ECI Industrial Solutions</p>
-          <p className="mt-1 text-sm font-medium text-blue-300/90">Yo Duane.</p>
+          <p className="mt-2 text-sm text-gray-400">Equipment and Controls Inc.</p>
           {updateSuccessNote && (
             <p className="mt-3 rounded-lg border border-green-600/50 bg-green-950/40 px-3 py-2 text-sm font-medium text-green-200">
               ✓ {updateSuccessNote}
@@ -214,6 +214,9 @@ export default function Login() {
           </div>
         </div>
 
+        <div className="mt-4 flex justify-center">
+          <QuitAppButton className="btn btn-secondary btn-sm" />
+        </div>
         <p className="mt-6 text-center text-xs text-gray-500">
           Internal use · Cabinet preventive maintenance
         </p>

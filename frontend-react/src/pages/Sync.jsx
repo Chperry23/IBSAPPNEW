@@ -5,11 +5,42 @@ import soundSystem from '../utils/sounds';
 import { applyAppUpdate, checkAppUpdate, markPendingUpdateVersion } from '../utils/appUpdates';
 import { usePostUpdateExitCountdown } from '../utils/usePostUpdateExitCountdown';
 
+function describeSyncProgress(p) {
+  if (!p || p.phase === 'waiting' || p.phase === 'starting') return 'Starting…';
+  if (p.phase === 'prepare') return 'Preparing local changes to upload…';
+  if (p.phase === 'upload') return `Uploading chunk ${p.chunk || 1} of ${p.total || '?'}…`;
+  if (p.phase === 'commit') {
+    if (p.marked != null) {
+      return `Cloud save finished. Marking ${Number(p.marked).toLocaleString()} of ${Number(p.total || p.marked).toLocaleString()} local rows…`;
+    }
+    return 'Cloud save finished. Updating this tablet…';
+  }
+  if (p.phase === 'fetch') {
+    const saved = Number(p.pulled || 0).toLocaleString();
+    return Number(p.pulled || 0) > 0
+      ? `${saved} saved on this tablet. Asking the cloud for the next batch…`
+      : 'Connected. Asking the cloud for the first batch…';
+  }
+  if (p.phase === 'pull') {
+    const saved = Number(p.pulled || 0).toLocaleString();
+    if (p.batchTotal) {
+      return `Saving this batch… ${Number(p.batchSaved || 0).toLocaleString()} of ${Number(p.batchTotal).toLocaleString()} (${saved} total)`;
+    }
+    return `Downloading changes… ${saved} saved on this tablet`;
+  }
+  if (p.phase === 'registry') {
+    return `Downloading ${p.table || 'equipment'} (${p.tableIndex || 1}/${p.tableTotal || '?'})… ${Number(p.fetched || 0).toLocaleString()} rows`;
+  }
+  return 'Working…';
+}
+
 export default function Sync() {
   const [deviceInfo, setDeviceInfo] = useState(null);
   const [syncStatus, setSyncStatus] = useState(null);
   const [connectionStatus, setConnectionStatus] = useState(null);
   const [syncing, setSyncing] = useState(false);
+  const [syncProgressText, setSyncProgressText] = useState('');
+  const [syncElapsed, setSyncElapsed] = useState(0);
   const [message, setMessage] = useState(null);
   const [loading, setLoading] = useState(false);
   const [syncMode, setSyncMode] = useState(null);
@@ -32,6 +63,18 @@ export default function Sync() {
     loadAllData();
     checkForUpdates({ quiet: true });
   }, []);
+
+  useEffect(() => {
+    if (!syncing) {
+      setSyncElapsed(0);
+      return undefined;
+    }
+    const started = Date.now();
+    const timer = setInterval(() => {
+      setSyncElapsed(Math.floor((Date.now() - started) / 1000));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [syncing]);
 
   const loadAllData = async () => {
     loadDeviceInfo();
@@ -147,6 +190,27 @@ export default function Sync() {
     }
   };
 
+  const runTrackedSync = async (endpoint, fallback) => {
+    const progressId = `sync_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    setSyncProgressText(fallback);
+    const timer = setInterval(async () => {
+      try {
+        const p = await api.request(`/api/sync/enhanced-merge/progress/${encodeURIComponent(progressId)}`);
+        if (p && p.phase && p.phase !== 'waiting') setSyncProgressText(describeSyncProgress(p));
+      } catch (_) {
+        /* keep the last status line */
+      }
+    }, 800);
+    try {
+      return await api.request(endpoint, {
+        method: 'POST',
+        body: JSON.stringify({ progressId }),
+      });
+    } finally {
+      clearInterval(timer);
+    }
+  };
+
   const downloadFromCloud = async () => {
     if (!(await ensureConnected())) return;
     const pending = calculateTotalUnsynced();
@@ -162,7 +226,7 @@ export default function Sync() {
     setSyncing(true);
     showMessage('Downloading latest data from cloud...', 'info');
     try {
-      const result = await api.request('/api/sync/enhanced-merge/pull', { method: 'POST' });
+      const result = await runTrackedSync('/api/sync/enhanced-merge/pull', 'Checking cloud for changes…');
       if (result.success) {
         const conflicts = result.totalConflicts ?? result.data?.conflicts ?? 0;
         const conflictMsg = conflicts > 0
@@ -181,6 +245,7 @@ export default function Sync() {
       showMessage(`Download failed: ${error.message || 'network error'}`, 'error');
     } finally {
       setSyncing(false);
+      setSyncProgressText('');
     }
   };
 
@@ -263,7 +328,10 @@ export default function Sync() {
       : 'Uploading your changes to cloud...';
     showMessage(uploadLabel, 'info');
     try {
-      const result = await api.request('/api/sync/enhanced-merge/push', { method: 'POST' });
+      const result = await runTrackedSync(
+        '/api/sync/enhanced-merge/push',
+        'Preparing local changes to upload…'
+      );
       if (result.success) {
         soundSystem.playSuccess();
         const warn = result.warnings?.length ? ` (warnings: ${result.warnings.join('; ')})` : '';
@@ -284,6 +352,7 @@ export default function Sync() {
       await refreshStatus();
     } finally {
       setSyncing(false);
+      setSyncProgressText('');
     }
   };
 
@@ -298,7 +367,10 @@ export default function Sync() {
       'info'
     );
     try {
-      const result = await api.request('/api/sync/enhanced-merge/full', { method: 'POST' });
+      const result = await runTrackedSync(
+        '/api/sync/enhanced-merge/full',
+        pending > 0 ? 'Uploading your changes first…' : 'Downloading latest changes…'
+      );
       if (result.success) {
         soundSystem.playSuccess();
         const order = result.order || result.data?.order;
@@ -320,6 +392,7 @@ export default function Sync() {
       await refreshStatus();
     } finally {
       setSyncing(false);
+      setSyncProgressText('');
     }
   };
 
@@ -546,9 +619,10 @@ export default function Sync() {
           <div className="bg-gray-800 border border-gray-600 rounded-2xl shadow-2xl p-10 max-w-md w-full mx-4 text-center">
             <div className="w-20 h-20 mx-auto mb-6 border-4 border-blue-500 border-t-transparent rounded-full animate-spin" />
             <h2 className="text-xl font-semibold text-gray-100 mb-2">Syncing with cloud</h2>
-            <p className="text-gray-400 mb-6">
-              {message?.text || 'Please wait...'}
+            <p className="text-gray-200 mb-2 min-h-[3rem]">
+              {syncProgressText || message?.text || 'Please wait...'}
             </p>
+            <p className="text-sm text-blue-300 mb-4">{syncElapsed}s elapsed</p>
             <p className="text-sm text-gray-500">Do not leave this page until sync is complete.</p>
           </div>
         </div>

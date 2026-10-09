@@ -14,6 +14,7 @@ import {
   ArrowRight,
   Trash2,
   Columns2,
+  Pencil,
 } from 'lucide-react';
 import Layout from '../components/Layout';
 import api from '../services/api';
@@ -51,6 +52,8 @@ export default function SessionDetailFull() {
   const [bulkAssignCabinetFilter, setBulkAssignCabinetFilter] = useState('');
   const [bulkAssignBusy, setBulkAssignBusy] = useState(false);
   const [showManageLocationsModal, setShowManageLocationsModal] = useState(false);
+  const [editingLocationId, setEditingLocationId] = useState(null);
+  const [editingLocationName, setEditingLocationName] = useState('');
   const [showCompleteSessionModal, setShowCompleteSessionModal] = useState(false);
   const [completeSaveToHistory, setCompleteSaveToHistory] = useState(true);
   const [completionWarnings, setCompletionWarnings] = useState([]);
@@ -366,6 +369,46 @@ export default function SessionDetailFull() {
     setAssigningCabinetId(cabinetId);
     setSelectedLocationId(currentLocationId || '');
     setShowAssignLocationModal(true);
+  };
+
+  const startRenameLocation = (loc) => {
+    setEditingLocationId(loc.id);
+    setEditingLocationName(loc.location_name || '');
+  };
+
+  const saveLocationName = async (loc) => {
+    const name = editingLocationName.trim();
+    if (!name) {
+      showMessage('Location name cannot be empty', 'error');
+      return;
+    }
+    if (name === (loc.location_name || '')) {
+      setEditingLocationId(null);
+      return;
+    }
+    try {
+      const result = await api.request(`/api/locations/${loc.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          location_name: name,
+          description: loc.description || '',
+          is_collapsed: loc.is_collapsed || 0,
+          sort_order: loc.sort_order || 0,
+        }),
+      });
+      if (result.success) {
+        soundSystem.playSuccess();
+        setEditingLocationId(null);
+        loadSessionData();
+        showMessage(`Renamed location to "${name}"`, 'success');
+      } else {
+        soundSystem.playError();
+        showMessage(result.error || 'Could not rename location', 'error');
+      }
+    } catch (error) {
+      soundSystem.playError();
+      showMessage('Could not rename location', 'error');
+    }
   };
 
   const handleDeleteLocation = async (locationId, locationName) => {
@@ -948,23 +991,62 @@ export default function SessionDetailFull() {
                 return (
                   <div key={loc.id || 'unassigned'} className="rounded-lg border border-gray-600 bg-gray-800/30">
                     {/* Location Container Header */}
-                    <div className="flex items-center justify-between px-4 py-3 bg-gray-700/50 rounded-t-lg border-b border-gray-600">
-                      <div className="flex items-center gap-3">
+                    <div className="flex items-center justify-between gap-3 px-4 py-3 bg-gray-700/50 rounded-t-lg border-b border-gray-600">
+                      <div className="flex min-w-0 flex-1 items-center gap-3">
                         <span className="text-lg">{loc.id ? '📍' : '📦'}</span>
-                        <h3 className="text-gray-100 font-semibold">{loc.location_name}</h3>
-                        <span className="text-xs text-gray-400 bg-gray-600/50 px-2 py-0.5 rounded-full">
-                          {locationCabinets.length} {locationCabinets.length === 1 ? 'cabinet' : 'cabinets'}
-                        </span>
+                        {loc.id && editingLocationId === loc.id ? (
+                          <form
+                            className="flex min-w-0 flex-1 flex-wrap items-center gap-2"
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              saveLocationName(loc);
+                            }}
+                          >
+                            <input
+                              className="form-input min-w-[12rem] flex-1 py-1"
+                              value={editingLocationName}
+                              onChange={(e) => setEditingLocationName(e.target.value)}
+                              aria-label="Location name"
+                              autoFocus
+                            />
+                            <button type="submit" className="btn btn-primary btn-sm">Save</button>
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-sm"
+                              onClick={() => setEditingLocationId(null)}
+                            >
+                              Cancel
+                            </button>
+                          </form>
+                        ) : (
+                          <>
+                            <h3 className="truncate text-gray-100 font-semibold">{loc.location_name}</h3>
+                            <span className="text-xs text-gray-400 bg-gray-600/50 px-2 py-0.5 rounded-full shrink-0">
+                              {locationCabinets.length} {locationCabinets.length === 1 ? 'cabinet' : 'cabinets'}
+                            </span>
+                          </>
+                        )}
                       </div>
-                      {loc.id && session.status !== 'completed' && (
-                        <button
-                          onClick={() => handleDeleteLocation(loc.id, loc.location_name)}
-                          className="inline-flex items-center gap-1 text-red-400 hover:text-red-300 text-sm px-2 py-1 rounded hover:bg-red-900/20"
-                          title="Delete location"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" aria-hidden />
-                          Delete location
-                        </button>
+                      {loc.id && session.status !== 'completed' && editingLocationId !== loc.id && (
+                        <div className="flex shrink-0 items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => startRenameLocation(loc)}
+                            className="inline-flex items-center gap-1 text-blue-300 hover:text-blue-200 text-sm px-2 py-1 rounded hover:bg-blue-900/20"
+                            title="Rename location"
+                          >
+                            <Pencil className="h-3.5 w-3.5" aria-hidden />
+                            Rename
+                          </button>
+                          <button
+                            onClick={() => handleDeleteLocation(loc.id, loc.location_name)}
+                            className="inline-flex items-center gap-1 text-red-400 hover:text-red-300 text-sm px-2 py-1 rounded hover:bg-red-900/20"
+                            title="Delete location"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" aria-hidden />
+                            Delete
+                          </button>
+                        </div>
                       )}
                     </div>
                     
@@ -1245,20 +1327,56 @@ export default function SessionDetailFull() {
                 {locations.length > 0 && (
                   <div className="bg-gray-700/50 rounded-lg p-3 border border-gray-600">
                     <p className="text-xs text-gray-400 mb-2">Existing locations:</p>
-                    <div className="space-y-2">
+                    <div className="assign-scroll max-h-48 space-y-2">
                       {locations.map((loc) => (
                         <div
                           key={loc.id}
                           className="flex items-center justify-between gap-2 rounded border border-gray-600 bg-gray-800/60 px-2 py-1.5"
                         >
-                          <span className="text-sm text-gray-200">{loc.location_name}</span>
-                          <button
-                            type="button"
-                            className="text-xs text-red-400 hover:text-red-300"
-                            onClick={() => handleDeleteLocation(loc.id, loc.location_name)}
-                          >
-                            Delete
-                          </button>
+                          {editingLocationId === loc.id ? (
+                            <input
+                              className="form-input py-1 text-sm"
+                              value={editingLocationName}
+                              onChange={(e) => setEditingLocationName(e.target.value)}
+                              aria-label="Location name"
+                              autoFocus
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  saveLocationName(loc);
+                                }
+                              }}
+                            />
+                          ) : (
+                            <span className="text-sm text-gray-200">{loc.location_name}</span>
+                          )}
+                          <div className="flex shrink-0 gap-2">
+                            {editingLocationId === loc.id ? (
+                              <>
+                                <button type="button" className="text-xs text-blue-300" onClick={() => saveLocationName(loc)}>
+                                  Save
+                                </button>
+                                <button type="button" className="text-xs text-gray-400" onClick={() => setEditingLocationId(null)}>
+                                  Cancel
+                                </button>
+                              </>
+                            ) : (
+                              <button
+                                type="button"
+                                className="text-xs text-blue-300 hover:text-blue-200"
+                                onClick={() => startRenameLocation(loc)}
+                              >
+                                Rename
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="text-xs text-red-400 hover:text-red-300"
+                              onClick={() => handleDeleteLocation(loc.id, loc.location_name)}
+                            >
+                              Delete
+                            </button>
+                          </div>
                         </div>
                       ))}
                     </div>
@@ -1299,12 +1417,12 @@ export default function SessionDetailFull() {
             </div>
             <div className="modal-panel-body space-y-3">
               <p className="text-sm text-gray-400">
-                Deleting a location leaves its cabinets unassigned.
+                Rename a location here, or from the cabinet list. Deleting a location leaves its cabinets unassigned.
               </p>
               {locations.length === 0 ? (
                 <p className="py-4 text-center text-sm text-gray-500">No locations yet. Use Add location first.</p>
               ) : (
-                <ul className="space-y-2">
+                <ul className="assign-scroll max-h-[50vh] space-y-2 pr-1">
                   {locations.map((loc) => {
                     const count = cabinets.filter((c) => c.location_id === loc.id).length;
                     return (
@@ -1312,21 +1430,57 @@ export default function SessionDetailFull() {
                         key={loc.id}
                         className="flex items-center justify-between gap-3 rounded-lg border border-[var(--border)] px-3 py-2"
                       >
-                        <div>
-                          <div className="font-medium text-gray-100">{loc.location_name}</div>
-                          <div className="text-xs text-gray-500">
-                            {count} cabinet{count !== 1 ? 's' : ''}
-                            {loc.description ? ` · ${loc.description}` : ''}
-                          </div>
+                        <div className="min-w-0 flex-1">
+                          {editingLocationId === loc.id ? (
+                            <form
+                              className="flex flex-wrap items-center gap-2"
+                              onSubmit={(e) => {
+                                e.preventDefault();
+                                saveLocationName(loc);
+                              }}
+                            >
+                              <input
+                                className="form-input py-1"
+                                value={editingLocationName}
+                                onChange={(e) => setEditingLocationName(e.target.value)}
+                                aria-label="Location name"
+                                autoFocus
+                              />
+                              <button type="submit" className="btn btn-primary btn-sm">Save</button>
+                              <button type="button" className="btn btn-secondary btn-sm" onClick={() => setEditingLocationId(null)}>
+                                Cancel
+                              </button>
+                            </form>
+                          ) : (
+                            <>
+                              <div className="font-medium text-gray-100">{loc.location_name}</div>
+                              <div className="text-xs text-gray-500">
+                                {count} cabinet{count !== 1 ? 's' : ''}
+                                {loc.description ? ` · ${loc.description}` : ''}
+                              </div>
+                            </>
+                          )}
                         </div>
-                        <button
-                          type="button"
-                          className="btn btn-danger btn-sm"
-                          onClick={() => handleDeleteLocation(loc.id, loc.location_name)}
-                        >
-                          <Trash2 className="h-3.5 w-3.5" aria-hidden />
-                          Delete
-                        </button>
+                        {editingLocationId !== loc.id && (
+                          <div className="flex shrink-0 gap-2">
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-sm"
+                              onClick={() => startRenameLocation(loc)}
+                            >
+                              <Pencil className="h-3.5 w-3.5" aria-hidden />
+                              Rename
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-danger btn-sm"
+                              onClick={() => handleDeleteLocation(loc.id, loc.location_name)}
+                            >
+                              <Trash2 className="h-3.5 w-3.5" aria-hidden />
+                              Delete
+                            </button>
+                          </div>
+                        )}
                       </li>
                     );
                   })}
@@ -1377,7 +1531,7 @@ export default function SessionDetailFull() {
               </p>
               <div className="grid grid-cols-1 gap-4 md:grid-cols-[1fr_auto_1fr] md:items-stretch">
                 {/* Left: cabinets */}
-                <div className="flex min-h-[20rem] flex-col rounded-lg border border-[var(--border-strong)] bg-[var(--surface)]">
+                <div className="flex h-[min(58vh,28rem)] min-h-[14rem] flex-col overflow-hidden rounded-lg border border-[var(--border-strong)] bg-[var(--surface)]">
                   <div className="border-b border-[var(--border)] px-3 py-2">
                     <div className="mb-2 flex items-center justify-between gap-2">
                       <h4 className="text-xs font-semibold uppercase tracking-wide text-gray-400">
@@ -1415,7 +1569,7 @@ export default function SessionDetailFull() {
                       onChange={(e) => setBulkAssignCabinetFilter(e.target.value)}
                     />
                   </div>
-                  <ul className="flex-1 overflow-y-auto p-2 space-y-0.5">
+                  <ul className="assign-scroll flex-1 p-2 space-y-0.5">
                     {cabinets
                       .filter((c) => {
                         const q = bulkAssignCabinetFilter.trim().toLowerCase();
@@ -1468,13 +1622,13 @@ export default function SessionDetailFull() {
                 </div>
 
                 {/* Right: locations */}
-                <div className="flex min-h-[20rem] flex-col rounded-lg border border-[var(--border-strong)] bg-[var(--surface)]">
+                <div className="flex h-[min(58vh,28rem)] min-h-[14rem] flex-col overflow-hidden rounded-lg border border-[var(--border-strong)] bg-[var(--surface)]">
                   <div className="border-b border-[var(--border)] px-3 py-2">
                     <h4 className="text-xs font-semibold uppercase tracking-wide text-gray-400">
                       Destination location
                     </h4>
                   </div>
-                  <ul className="flex-1 overflow-y-auto p-2 space-y-1">
+                  <ul className="assign-scroll flex-1 p-2 space-y-1">
                     <li>
                       <label
                         className={`flex cursor-pointer items-center gap-2 rounded px-2 py-2 text-sm hover:bg-[var(--surface-hover)] ${

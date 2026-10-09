@@ -198,7 +198,7 @@ router.post('/api/sessions/:sessionId/ii-header', requireAuth, async (req, res) 
     const now = new Date().toISOString();
     
     // Update the session with header information
-    await db.prepare('UPDATE sessions SET deltav_system_id = ?, ii_location = ?, ii_performed_by = ?, ii_date_performed = ?, ii_customer_name = ?, ii_prepared_for = ?, ii_initials = ?, updated_at = ? WHERE id = ?').run([deltav_system_id, ii_location, ii_performed_by, ii_date_performed, ii_customer_name, ii_prepared_for, ii_initials, now, sessionId]);
+    await db.prepare('UPDATE sessions SET deltav_system_id = ?, ii_location = ?, ii_performed_by = ?, ii_date_performed = ?, ii_customer_name = ?, ii_prepared_for = ?, ii_initials = ?, updated_at = ?, synced = 0 WHERE id = ?').run([deltav_system_id, ii_location, ii_performed_by, ii_date_performed, ii_customer_name, ii_prepared_for, ii_initials, now, sessionId]);
     
     // Get the updated session
     const session = await db.prepare('SELECT * FROM sessions WHERE id = ?').get([sessionId]);

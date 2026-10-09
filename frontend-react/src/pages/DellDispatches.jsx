@@ -5,6 +5,7 @@ import DellSubmitOverlay from '../components/DellSubmitOverlay';
 import DellDispatchDetailModal from '../components/DellDispatchDetailModal';
 import { parseDellSubmitResponse, parseDellRefreshResponse } from '../utils/dellSubmitMessages';
 import { parseDellStatusSummary, getDispatchHeadline } from '../utils/parseDellStatusRaw';
+import { canMarkDispatchComplete } from '../utils/dellDispatchStatus';
 
 const STATUS_CLASS = {
   draft: 'bg-gray-600/40 text-gray-300 border-gray-500/30',
@@ -15,6 +16,7 @@ const STATUS_CLASS = {
   denied: 'bg-red-500/20 text-red-300 border-red-500/30',
   received: 'bg-green-500/20 text-green-300 border-green-500/30',
   installed: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+  completed: 'bg-emerald-600/25 text-emerald-200 border-emerald-500/40',
 };
 
 export default function DellDispatches() {
@@ -258,6 +260,11 @@ export default function DellDispatches() {
 
   const openPreview = (att) => {
     if (!att?.url) return;
+    const isImage = att.is_image || /^image\//i.test(att.mime_type || '');
+    if (!isImage) {
+      window.open(`${att.url}?download=1`, '_blank', 'noopener');
+      return;
+    }
     setPreview({
       url: att.url,
       filename: att.filename || 'attachment',
@@ -346,7 +353,7 @@ export default function DellDispatches() {
           onChange={(e) => setSearch(e.target.value)}
         />
         <div className="flex flex-wrap gap-2">
-        {['all', 'open', 'queued', 'submitted', 'shipped', 'denied', 'received'].map((f) => (
+        {['all', 'open', 'queued', 'submitted', 'shipped', 'denied', 'received', 'completed'].map((f) => (
           <button
             key={f}
             type="button"
@@ -518,6 +525,25 @@ export default function DellDispatches() {
                               : 'Update from Dell'}
                           </button>
                         )}
+                        {canMarkDispatchComplete(d.status) && (
+                          <button
+                            type="button"
+                            className="text-xs text-emerald-400 hover:underline disabled:opacity-40 disabled:no-underline disabled:cursor-not-allowed"
+                            disabled={Boolean(busyAction)}
+                            onClick={() => {
+                              if (
+                                !window.confirm(
+                                  'Mark this dispatch complete on your tablet? Dell may not show a final status yet — use this when the part is done in the field.'
+                                )
+                              ) {
+                                return;
+                              }
+                              markLocal(d.id, 'completed');
+                            }}
+                          >
+                            Mark complete
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -537,6 +563,7 @@ export default function DellDispatches() {
           onRefresh={updateFromDell}
           onMarkLocal={markLocal}
           onDelete={deleteDispatch}
+          onFilesAdded={load}
           busyAction={busyAction}
           submitInFlight={submitInFlight}
         />

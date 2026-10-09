@@ -341,7 +341,7 @@ router.put('/:cabinetId', requireAuth, async (req, res) => {
         network_equipment = ?, controllers = ?, workstations = ?, inspection_data = ?,
         cabinet_type = ?, comments = ?, location_id = ?,
         rack_has_ups = ?, rack_has_hmi = ?, rack_has_kvm = ?, rack_has_monitor = ?,
-        updated_at = CURRENT_TIMESTAMP
+        synced = 0, updated_at = CURRENT_TIMESTAMP
       WHERE id = ?
     `).run([
       updateData.cabinet_name,
@@ -583,7 +583,7 @@ router.put('/:cabinetId/complete', requireAuth, async (req, res) => {
         message: 'This PM session has been completed.'
       });
     }
-    await db.prepare('UPDATE cabinets SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(['completed', cabinetId]);
+    await db.prepare('UPDATE cabinets SET status = ?, synced = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(['completed', cabinetId]);
     res.json({ success: true, message: 'Cabinet marked as completed' });
   } catch (error) {
     console.error('Mark cabinet complete error:', error);
@@ -613,7 +613,7 @@ router.put('/:cabinetId/uncomplete', requireAuth, async (req, res) => {
     if (cabinet.status !== 'completed') {
       return res.json({ success: true, message: 'Cabinet was not completed' });
     }
-    await db.prepare('UPDATE cabinets SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(['active', cabinetId]);
+    await db.prepare('UPDATE cabinets SET status = ?, synced = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(['active', cabinetId]);
     res.json({ success: true, message: 'Cabinet marked as active (uncompleted)' });
   } catch (error) {
     console.error('Uncomplete cabinet error:', error);
@@ -650,12 +650,12 @@ router.delete('/:cabinetId', requireAuth, async (req, res) => {
     const sysTablesWithAssignment = ['sys_controllers', 'sys_charms_io_cards', 'sys_smart_switches', 'sys_workstations'];
     for (const table of sysTablesWithAssignment) {
       try {
-        await db.prepare(`UPDATE ${table} SET assigned_cabinet_id = NULL, assigned_at = NULL WHERE assigned_cabinet_id = ?`).run([cabinetId]);
+        await db.prepare(`UPDATE ${table} SET assigned_cabinet_id = NULL, assigned_at = NULL, updated_at = CURRENT_TIMESTAMP, synced = 0 WHERE assigned_cabinet_id = ?`).run([cabinetId]);
       } catch (e) { /* column may not exist yet, skip */ }
     }
     // Also clear from legacy nodes table
     try {
-      await db.prepare('UPDATE nodes SET assigned_cabinet_id = NULL, assigned_at = NULL WHERE assigned_cabinet_id = ?').run([cabinetId]);
+      await db.prepare('UPDATE nodes SET assigned_cabinet_id = NULL, assigned_at = NULL, updated_at = CURRENT_TIMESTAMP, synced = 0 WHERE assigned_cabinet_id = ?').run([cabinetId]);
     } catch (e) { /* ignore */ }
     
     // Soft-delete cabinet (tombstone for cloud sync)

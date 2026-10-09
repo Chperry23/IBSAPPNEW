@@ -104,10 +104,28 @@ export default function NodeMaintenance({ sessionId, customerId, isCompleted }) 
   const [restorePickController, setRestorePickController] = useState('');
   const [restorePickComputer, setRestorePickComputer] = useState('');
   const [restorePickSwitch, setRestorePickSwitch] = useState('');
+  const latestMaintRef = useRef({});
+  const maintSaveGenRef = useRef(0);
+  const maintSaveChainRef = useRef(Promise.resolve());
+  const maintDirtyRef = useRef(false);
 
   useEffect(() => {
     loadData();
   }, [sessionId, customerId]);
+
+  useEffect(() => {
+    return () => {
+      if (!maintDirtyRef.current || !sessionId) return;
+      const snapshot = latestMaintRef.current;
+      if (!snapshot || !Object.keys(snapshot).length) return;
+      fetch(`/api/sessions/${sessionId}/node-maintenance`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify(snapshot),
+      }).catch(() => {});
+    };
+  }, [sessionId]);
 
   const loadRemovedNodes = async () => {
     try {
@@ -141,6 +159,7 @@ export default function NodeMaintenance({ sessionId, customerId, isCompleted }) 
         } else {
           setMaintenanceData({});
         }
+        if (!maintDirtyRef.current) latestMaintRef.current = maintenanceMap;
       }
 
       // Load nodes (for completed sessions this returns snapshot; if empty, fall back to current nodes so we can show maintenance data)
@@ -180,39 +199,35 @@ export default function NodeMaintenance({ sessionId, customerId, isCompleted }) 
     setTimeout(() => setMessage(null), 3000);
   };
 
-  const autoSave = async (nodeId, field, value, debounce = false) => {
+  const autoSave = (nodeId, field, value, debounce = false) => {
     if (isCompleted) return;
 
-    // Update local state immediately; preserve has_io_errors default (true = Errors column on)
-    const existing = maintenanceData[nodeId] || {};
+    const existing = latestMaintRef.current[nodeId] || maintenanceData[nodeId] || {};
     const updatedNodeData = {
       has_io_errors: true,
       ...existing,
       [field]: value,
     };
     const allMaintenanceData = {
-      ...maintenanceData,
+      ...latestMaintRef.current,
       [nodeId]: updatedNodeData,
     };
+    latestMaintRef.current = allMaintenanceData;
+    maintDirtyRef.current = true;
     setMaintenanceData(allMaintenanceData);
 
-    // If debounce (for text inputs), wait before saving
     if (debounce) {
       if (saveTimeout) clearTimeout(saveTimeout);
-      
-      const timeout = setTimeout(async () => {
-        await performSave(allMaintenanceData);
-      }, 1000); // Wait 1 second after user stops typing
-      
+      const timeout = setTimeout(() => {
+        performSave();
+      }, 400);
       setSaveTimeout(timeout);
       return;
     }
 
-    // For checkboxes, save immediately
-    await performSave(allMaintenanceData);
+    if (saveTimeout) clearTimeout(saveTimeout);
+    performSave();
   };
-
-  const saveTimeoutRef = useRef(null);
 
   /** Attach display names so synced tablets can show controllers without full registry. */
   const enrichMaintenancePayload = (dataToSave) => {
@@ -230,20 +245,21 @@ export default function NodeMaintenance({ sessionId, customerId, isCompleted }) 
     return out;
   };
 
-  const performSave = async (dataToSave) => {
-    if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
-    saveTimeoutRef.current = setTimeout(async () => {
-      saveTimeoutRef.current = null;
+  const performSave = () => {
+    const gen = ++maintSaveGenRef.current;
+    maintSaveChainRef.current = maintSaveChainRef.current.then(async () => {
+      if (gen !== maintSaveGenRef.current) return;
+      const snapshot = latestMaintRef.current;
       setSaving(true);
       try {
         const response = await fetch(`/api/sessions/${sessionId}/node-maintenance`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           credentials: 'include',
-          body: JSON.stringify(enrichMaintenancePayload(dataToSave)),
+          body: JSON.stringify(enrichMaintenancePayload(snapshot)),
         });
         if (response.ok) {
-          // saved
+          if (gen === maintSaveGenRef.current) maintDirtyRef.current = false;
         } else if (response.status === 401) {
           showMessage('Session expired. Please refresh and login again.', 'error');
         } else {
@@ -255,13 +271,26 @@ export default function NodeMaintenance({ sessionId, customerId, isCompleted }) 
       } finally {
         setSaving(false);
       }
-    }, 400);
+    });
+    return maintSaveChainRef.current;
   };
 
-  // Bulk action functions
+  const bulkFieldApplicableControllers = (field) =>
+    filteredControllers.filter(
+      (controller) =>
+        !(field === 'redundancy_checked' && getControllerType(controller).supportsRedundancy === false)
+    );
+
+  const allMaintenanceFieldChecked = (items, field) =>
+    items.length > 0 && items.every((item) => maintenanceData[item.id]?.[field] === true);
+
+  // Bulk action functions (click again to clear all in the filtered table)
   const bulkCheckControllers = async (field) => {
     if (isCompleted) return;
-    
+
+    const targets = bulkFieldApplicableControllers(field);
+    const nextValue = !allMaintenanceFieldChecked(targets, field);
+
     // Create completely new object to force re-render
     const updatedData = {};
     // Copy all existing data
@@ -270,22 +299,16 @@ export default function NodeMaintenance({ sessionId, customerId, isCompleted }) 
     });
     
     // Update all filtered controllers
-    for (const controller of filteredControllers) {
-      if (field === 'redundancy_checked' && getControllerType(controller).supportsRedundancy === false) {
-        continue;
-      }
+    for (const controller of targets) {
       if (!updatedData[controller.id]) {
         updatedData[controller.id] = {};
       }
-      // Mark every controller as having I/O issues (has_io_errors = true)
-      if (field === 'has_io_errors') {
-        updatedData[controller.id][field] = true;
-      } else {
-        updatedData[controller.id][field] = true;
-      }
+      updatedData[controller.id][field] = nextValue;
     }
     
     // Force state update
+    latestMaintRef.current = updatedData;
+    maintDirtyRef.current = true;
     setMaintenanceData(updatedData);
     
     // Save ALL maintenance data to backend (backend expects complete data)
@@ -311,12 +334,19 @@ export default function NodeMaintenance({ sessionId, customerId, isCompleted }) 
     }
     
     soundSystem.playSuccess();
-    showMessage(`All controllers ${field.replace(/_/g, ' ')} checked!`, 'success');
+    showMessage(
+      nextValue
+        ? `All controllers ${field.replace(/_/g, ' ')} checked!`
+        : `All controllers ${field.replace(/_/g, ' ')} cleared.`,
+      'success'
+    );
   };
 
   const bulkCheckComputers = async (field) => {
     if (isCompleted) return;
-    
+
+    const nextValue = !allMaintenanceFieldChecked(filteredComputers, field);
+
     // Create completely new object to force re-render
     const updatedData = {};
     // Copy all existing data
@@ -329,10 +359,12 @@ export default function NodeMaintenance({ sessionId, customerId, isCompleted }) 
       if (!updatedData[computer.id]) {
         updatedData[computer.id] = {};
       }
-      updatedData[computer.id][field] = true;
+      updatedData[computer.id][field] = nextValue;
     }
     
     // Force state update
+    latestMaintRef.current = updatedData;
+    maintDirtyRef.current = true;
     setMaintenanceData(updatedData);
     
     // Save ALL maintenance data to backend (backend expects complete data)
@@ -358,7 +390,34 @@ export default function NodeMaintenance({ sessionId, customerId, isCompleted }) 
     }
     
     soundSystem.playSuccess();
-    showMessage(`All computers ${field.replace(/_/g, ' ')} checked!`, 'success');
+    showMessage(
+      nextValue
+        ? `All computers ${field.replace(/_/g, ' ')} checked!`
+        : `All computers ${field.replace(/_/g, ' ')} cleared.`,
+      'success'
+    );
+  };
+
+  const bulkCheckSwitches = async (field) => {
+    if (isCompleted) return;
+
+    const nextValue = !allMaintenanceFieldChecked(filteredSwitches, field);
+    const updatedData = { ...maintenanceData };
+    for (const switchNode of filteredSwitches) {
+      if (!updatedData[switchNode.id]) updatedData[switchNode.id] = {};
+      updatedData[switchNode.id][field] = nextValue;
+    }
+    latestMaintRef.current = updatedData;
+    maintDirtyRef.current = true;
+    setMaintenanceData(updatedData);
+    await performSave(updatedData);
+    soundSystem.playSuccess();
+    showMessage(
+      nextValue
+        ? `All switches ${field.replace(/_/g, ' ')} checked!`
+        : `All switches ${field.replace(/_/g, ' ')} cleared.`,
+      'success'
+    );
   };
 
   const getControllerType = (node) => {
@@ -1330,32 +1389,14 @@ export default function NodeMaintenance({ sessionId, customerId, isCompleted }) 
                 <h4 className="text-lg font-semibold text-gray-100">Network Switches ({filteredSwitches.length})</h4>
                 <div className="flex gap-2">
                   <button
-                    onClick={async () => {
-                      if (isCompleted) return;
-                      for (const switchNode of filteredSwitches) {
-                        await autoSave(switchNode.id, 'firmware_updated_checked', true);
-                      }
-                      soundSystem.playSuccess();
-                      showMessage('All switches version checked!', 'success');
-                    }}
+                    onClick={() => bulkCheckSwitches('firmware_updated_checked')}
                     disabled={isCompleted}
                     className="btn btn-secondary btn-sm text-xs"
                   >
                     All Version
                   </button>
                   <button
-                    onClick={async () => {
-                      if (isCompleted) return;
-                      const updatedData = { ...maintenanceData };
-                      for (const sw of filteredSwitches) {
-                        if (!updatedData[sw.id]) updatedData[sw.id] = {};
-                        updatedData[sw.id].completed = true;
-                      }
-                      setMaintenanceData(updatedData);
-                      await performSave(updatedData);
-                      soundSystem.playSuccess();
-                      showMessage('All switches marked done!', 'success');
-                    }}
+                    onClick={() => bulkCheckSwitches('completed')}
                     disabled={isCompleted}
                     className="btn btn-success btn-sm text-xs"
                   >

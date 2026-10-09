@@ -17,7 +17,7 @@ if errorlevel 1 (
 node scripts\publish-tablet-update.js --out \\172.16.10.124\CabinetPm\Updates %*
 if errorlevel 1 exit /b %ERRORLEVEL%
 "%SystemRoot%\System32\sc.exe" \\172.16.10.124 stop CabinetPMSyncAPI >nul 2>&1
-timeout /t 5 /nobreak >nul
+"%SystemRoot%\System32\timeout.exe" /t 5 /nobreak >nul
 "%SystemRoot%\System32\sc.exe" \\172.16.10.124 start CabinetPMSyncAPI >nul 2>&1
 echo Sync service restarted on master (HTTP feed active).
 exit /b 0

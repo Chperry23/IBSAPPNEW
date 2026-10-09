@@ -19,6 +19,7 @@ import { useSettings } from '../contexts/SettingsContext';
 import SoundToggle from './SoundToggle';
 import GlobalSearch from './GlobalSearch';
 import AppUpdateBanner from './AppUpdateBanner';
+import { QuitAppButton } from './AppLifetime';
 
 const NAV_LINKS = [
   { to: '/dashboard', label: 'Dashboard', Icon: LayoutDashboard, match: (p) => p === '/dashboard' },
@@ -149,6 +150,7 @@ function TopNavBar({ pathname, user, onLogout, buildInfo, onNavPointerDown }) {
               >
                 <User className="h-4 w-4" aria-hidden />
               </Link>
+              <QuitAppButton className="btn btn-secondary btn-sm !min-h-9 !px-2.5" />
               <button type="button" onClick={onLogout} className="btn btn-secondary btn-sm !min-h-9 !px-2.5">
                 <LogOut className="h-3.5 w-3.5" aria-hidden />
                 <span className="hidden sm:inline">Logout</span>
@@ -373,7 +375,7 @@ export default function Layout({ children }) {
             <Link to="/dashboard" className="block truncate text-lg font-semibold tracking-tight text-white transition-colors hover:text-blue-300">
               Cabinet PM
             </Link>
-            <p className="truncate text-xs text-gray-500">ECI Industrial Solutions</p>
+            <p className="truncate text-xs text-gray-500">Equipment and Controls Inc.</p>
           </div>
         </div>
 
@@ -423,6 +425,7 @@ export default function Layout({ children }) {
                   Settings
                 </Link>
               </div>
+              <QuitAppButton compact className="btn btn-secondary btn-sm shrink-0" />
               <button type="button" onClick={handleLogout} className="btn btn-secondary btn-sm shrink-0" title="Logout">
                 <LogOut className="h-3.5 w-3.5" aria-hidden />
               </button>

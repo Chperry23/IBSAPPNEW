@@ -435,7 +435,7 @@ router.delete('/:sessionId', requireAuth, async (req, res) => {
       for (const cabinet of cabinetIds) {
         for (const table of sysTablesWithAssignment) {
           try {
-            await db.prepare(`UPDATE ${table} SET assigned_cabinet_id = NULL, assigned_at = NULL WHERE assigned_cabinet_id = ?`).run([cabinet.id]);
+            await db.prepare(`UPDATE ${table} SET assigned_cabinet_id = NULL, assigned_at = NULL, updated_at = CURRENT_TIMESTAMP, synced = 0 WHERE assigned_cabinet_id = ?`).run([cabinet.id]);
           } catch (e) { /* column may not exist yet, skip */ }
         }
       }
@@ -1012,29 +1012,37 @@ router.post('/:sessionId/export-pdfs', requireAuth, async (req, res) => {
     }
 
     log('Launching browser...');
+    // page.pdf() uses Chrome's printToPDF command. That call is capped by
+    // protocolTimeout (default 3 minutes), not page.setDefaultTimeout.
+    const pdfTimeoutMs = 15 * 60 * 1000;
     const browser = await pptr.launch({
       executablePath: chromePath,
       headless: 'new',
+      protocolTimeout: pdfTimeoutMs,
       args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-gpu', '--disable-web-security'],
     });
     log('Browser launched');
-    const page = await browser.newPage();
-    const pdfTimeoutMs = 10 * 60 * 1000; // 10 minutes for large session reports
-    page.setDefaultTimeout(pdfTimeoutMs);
-    log('Setting page content (waitUntil: networkidle0, timeout: 10m)...');
-    await page.setContent(fullHtml, { waitUntil: 'networkidle0', timeout: pdfTimeoutMs });
-    log('Page content set');
-    // Wait for Chart.js to render (done in Node, not browser context, so pkg serialization is not an issue)
-    await new Promise(r => setTimeout(r, 800));
-    log('Generating PDF buffer...');
-    const pdfBuffer = await page.pdf({
-      format: 'A4',
-      printBackground: true,
-      margin: { top: '0.5in', right: '0.5in', bottom: '0.5in', left: '0.5in' },
-    });
-    log('PDF generated', { sizeKB: Math.round(pdfBuffer.length / 1024) });
-    await browser.close();
-    log('Browser closed');
+    let pdfBuffer;
+    try {
+      const page = await browser.newPage();
+      page.setDefaultTimeout(pdfTimeoutMs);
+      log('Setting page content (waitUntil: networkidle0, timeout: 15m)...');
+      await page.setContent(fullHtml, { waitUntil: 'networkidle0', timeout: pdfTimeoutMs });
+      log('Page content set');
+      // Wait for Chart.js to render (done in Node, not browser context, so pkg serialization is not an issue)
+      await new Promise(r => setTimeout(r, 800));
+      log('Generating PDF buffer...');
+      pdfBuffer = await page.pdf({
+        format: 'A4',
+        printBackground: true,
+        margin: { top: '0.5in', right: '0.5in', bottom: '0.5in', left: '0.5in' },
+        timeout: pdfTimeoutMs,
+      });
+      log('PDF generated', { sizeKB: Math.round(pdfBuffer.length / 1024) });
+    } finally {
+      await browser.close().catch(() => {});
+      log('Browser closed');
+    }
 
     const safeName = (session.session_name || 'Session').replace(/[^a-zA-Z0-9]/g, '_').substring(0, 50);
     res.setHeader('Content-Type', 'application/pdf');
@@ -1258,7 +1266,7 @@ router.put('/:sessionId/complete', requireAuth, async (req, res) => {
     }
     
     // Mark all cabinets in this session as completed
-    await db.prepare('UPDATE cabinets SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE pm_session_id = ?').run(['completed', sessionId]);
+    await db.prepare('UPDATE cabinets SET status = ?, synced = 0, updated_at = CURRENT_TIMESTAMP WHERE pm_session_id = ?').run(['completed', sessionId]);
     
     // Optionally save metrics to customer history for trend over time
     if (saveHistory && session.customer_id) {
@@ -1660,7 +1668,7 @@ router.post('/:sessionId/duplicate', requireAuth, async (req, res) => {
         // Try the priority table first using the raw (non-offset) ID
         if (nodeCategory && tablePriority[nodeCategory]) {
           try {
-            const r = await db.prepare(`UPDATE ${tablePriority[nodeCategory]} SET assigned_cabinet_id = ?, assigned_at = CURRENT_TIMESTAMP WHERE id = ?`).run([newCabId, rawId]);
+            const r = await db.prepare(`UPDATE ${tablePriority[nodeCategory]} SET assigned_cabinet_id = ?, assigned_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP, synced = 0 WHERE id = ?`).run([newCabId, rawId]);
             if (r.changes > 0) return;
           } catch (e) { /* try others */ }
         }
@@ -1669,14 +1677,14 @@ router.post('/:sessionId/duplicate', requireAuth, async (req, res) => {
         const allTables = ['sys_controllers', 'sys_charms_io_cards', 'sys_smart_switches', 'sys_workstations'];
         for (const table of allTables) {
           try {
-            const r = await db.prepare(`UPDATE ${table} SET assigned_cabinet_id = ?, assigned_at = CURRENT_TIMESTAMP WHERE id = ?`).run([newCabId, rawId]);
+            const r = await db.prepare(`UPDATE ${table} SET assigned_cabinet_id = ?, assigned_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP, synced = 0 WHERE id = ?`).run([newCabId, rawId]);
             if (r.changes > 0) return;
           } catch (e) { /* skip */ }
         }
         
         // Fallback to legacy nodes table (legacy IDs are not offset)
         try {
-          await db.prepare('UPDATE nodes SET assigned_cabinet_id = ?, assigned_at = CURRENT_TIMESTAMP WHERE id = ?').run([newCabId, nodeId]);
+          await db.prepare('UPDATE nodes SET assigned_cabinet_id = ?, assigned_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP, synced = 0 WHERE id = ?').run([newCabId, nodeId]);
         } catch (e) { /* skip */ }
       }
       

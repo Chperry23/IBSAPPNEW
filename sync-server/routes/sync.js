@@ -139,6 +139,7 @@ router.post('/sync/commit/:token', async (req, res) => {
       cursor: result.cursor,
       rows_applied: result.rowsApplied,
       checksums: result.checksums,
+      conflicts: result.conflicts || [],
       already_committed: !!result.alreadyCommitted,
     });
   } catch (err) {

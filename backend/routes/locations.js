@@ -123,6 +123,9 @@ router.put('/locations/:locationId', requireAuth, async (req, res) => {
 
     res.json({ success: true, message: 'Location updated successfully' });
   } catch (error) {
+    if (error.code === 'SQLITE_CONSTRAINT_UNIQUE') {
+      return res.status(400).json({ error: 'Location name already exists in this session' });
+    }
     console.error('Update location error:', error);
     res.status(500).json({ error: 'Database error' });
   }

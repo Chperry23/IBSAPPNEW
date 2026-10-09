@@ -294,6 +294,7 @@ try {
         appRoot:      appBasePath,
         staticPath:   reactBuildPath,
         catchAllPath: null,
+        allowAppExit: true,
     }));
     console.log('  ✅ Express app created');
     stamp('STEP 6', 'Express app created OK');
@@ -309,7 +310,163 @@ console.log('Initialising database...');
 
 const PORT = process.env.PORT || 3000;
 
-initializeDatabase()
+async function revealRunningApp(port) {
+    try {
+        const life = await fetch(`http://127.0.0.1:${port}/api/app/lifetime`, {
+            signal: AbortSignal.timeout(3000),
+        });
+        if (!life.ok) return false;
+        const info = await life.json();
+        if (!info || info.app !== 'cabinet-pm') return false;
+        const show = await fetch(`http://127.0.0.1:${port}/api/app/show`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: '{}',
+            signal: AbortSignal.timeout(15000),
+        });
+        if (!show.ok) return false;
+        try {
+            const { focusAppWindow } = require('./backend/utils/app-window');
+            await focusAppWindow(path.join(dataDir, 'app-browser'));
+        } catch (_) {}
+        return true;
+    } catch (_) {
+        return false;
+    }
+}
+
+async function alreadyRunning(port) {
+    const revealed = await revealRunningApp(port);
+    if (revealed) {
+        console.log('Cabinet PM is already open. Brought the window back.');
+        stamp('ALREADY RUNNING', 'Brought the existing window back');
+        process.exit(0);
+        return;
+    }
+    const text = `Cabinet PM is already running on port ${port}. Close its window, or use Quit in the app, to free the port and the database file.`;
+    console.log(text);
+    stamp('ALREADY RUNNING', text);
+    if (isPackaged && process.platform === 'win32') {
+        try {
+            const { spawn } = require('child_process');
+            const safe = text.replace(/'/g, "''");
+            spawn('powershell.exe', [
+                '-NoProfile',
+                '-WindowStyle', 'Hidden',
+                '-Command',
+                `Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.MessageBox]::Show('${safe}','Cabinet PM')`,
+            ], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+        } catch (_) {}
+    }
+    process.exit(0);
+}
+
+function armAppLifetime(server) {
+    const {
+        createHeartbeatWatch,
+        shutdownServer,
+    } = require('./backend/utils/app-lifetime');
+    const { launchAppWindow, stopAppBrowser, focusAppWindow } = require('./backend/utils/app-window');
+
+    let shuttingDown = false;
+    let browserHandle = null;
+    const profileDir = path.join(dataDir, 'app-browser');
+    const appUrl = `http://localhost:${PORT}`;
+    const watch = createHeartbeatWatch({
+        onQuiet: () => requestAppExit('window closed'),
+    });
+    app.locals.noteHeartbeat = () => watch.note();
+
+    function attachBrowser(launched) {
+        browserHandle = launched;
+        const started = Date.now();
+        launched.child.on('exit', () => {
+            const livedMs = Date.now() - started;
+            if (livedMs < 2000) {
+                if (!watch.sawHeartbeat()) {
+                    const orphan = setTimeout(() => {
+                        if (!watch.sawHeartbeat()) requestAppExit('browser never opened');
+                    }, 3 * 60 * 1000);
+                    if (typeof orphan.unref === 'function') orphan.unref();
+                }
+                return;
+            }
+            if (browserHandle && browserHandle.child !== launched.child) return;
+            requestAppExit('window closed');
+        });
+        launched.child.on('error', (err) => {
+            console.warn('  App window error:', err.message);
+        });
+    }
+
+    app.locals.showAppWindow = async function showAppWindow() {
+        if (await focusAppWindow(profileDir)) return true;
+        const launched = await launchAppWindow({ url: appUrl, profileDir });
+        attachBrowser(launched);
+        console.log('  Opened Cabinet PM window again');
+        return true;
+    };
+
+    function requestAppExit(reason) {
+        if (shuttingDown) return;
+        shuttingDown = true;
+        watch.stop();
+        (async () => {
+            try {
+                if (browserHandle) await stopAppBrowser(browserHandle);
+            } catch (err) {
+                console.warn('Could not close the Cabinet PM window:', err.message);
+            }
+            try {
+                await shutdownServer({ server, db, reason });
+            } catch (err) {
+                console.error('Shutdown error:', err.message);
+            }
+            process.exit(0);
+        })();
+    }
+    app.locals.requestAppExit = requestAppExit;
+
+    const openWindow = process.env.CABINET_PM_NO_BROWSER !== '1'
+        && (isPackaged || process.env.CABINET_PM_EXIT_ON_CLOSE === '1');
+    if (!openWindow) {
+        return;
+    }
+
+    launchAppWindow({ url: appUrl, profileDir })
+        .then((launched) => {
+            attachBrowser(launched);
+            console.log(`  Opened Cabinet PM window (${launched.browserPath})`);
+        })
+        .catch((err) => {
+            console.warn('  Could not open an app window, using the default browser:', err.message);
+            const { exec } = require('child_process');
+            exec(`start http://localhost:${PORT}`, () => {});
+        });
+}
+
+function portInUse(port) {
+    return new Promise((resolve) => {
+        const net = require('net');
+        const socket = net.connect({ port: Number(port), host: '127.0.0.1' }, () => {
+            socket.end();
+            resolve(true);
+        });
+        socket.on('error', () => resolve(false));
+    });
+}
+
+portInUse(PORT)
+    .then(async (open) => {
+        if (!open) return;
+        const revealed = await revealRunningApp(PORT);
+        if (revealed) {
+            console.log('Cabinet PM is already open. Brought the window back.');
+            stamp('ALREADY RUNNING', 'Brought the existing window back');
+            process.exit(0);
+        }
+    })
+    .then(() => initializeDatabase())
     .then(() => {
         stamp('STEP 7', 'Database initialised OK');
         console.log('  ✅ Database ready');
@@ -351,7 +508,7 @@ initializeDatabase()
         // STEP 9 — Start HTTP server
         // ─────────────────────────────────────────────────────────────────────
         stamp('STEP 9', `Starting HTTP server on port ${PORT}`);
-        app.listen(PORT, () => {
+        const server = app.listen(PORT, () => {
             stamp('STARTUP COMPLETE', `Listening on http://localhost:${PORT}`);
 
             // On success, overwrite crash report with a clean success message
@@ -371,19 +528,19 @@ initializeDatabase()
             console.log('='.repeat(60));
             console.log('');
 
-            if (isPackaged) {
-                const { exec } = require('child_process');
-                exec(`start http://localhost:${PORT}`, () => {});
+            if (app.locals.allowAppExit) {
+                armAppLifetime(server);
             }
         }).on('error', (err) => {
             if (err.code === 'EADDRINUSE') {
-                fatal(`Port ${PORT} is already in use`,
-                    new Error(`Another program is using port ${PORT}.\nClose it or set the PORT environment variable to a different number.`)
-                );
+                alreadyRunning(PORT);
             } else {
                 fatal('HTTP server error', err);
             }
         });
+        // Default requestTimeout is 5 minutes. A large PM report can print longer than that.
+        server.requestTimeout = 20 * 60 * 1000;
+        server.headersTimeout = 21 * 60 * 1000;
     })
     .catch((err) => {
         fatal('Database initialisation failed', err);

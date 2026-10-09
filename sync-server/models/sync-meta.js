@@ -30,6 +30,7 @@ const syncSessionSchema = new mongoose.Schema(
     cursor_after: { type: Number },
     error: { type: String },
     checksums: { type: mongoose.Schema.Types.Mixed },
+    conflicts: { type: mongoose.Schema.Types.Mixed },
     started_at: { type: Date, default: Date.now },
     completed_at: { type: Date },
   },

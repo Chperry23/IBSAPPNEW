@@ -6,7 +6,8 @@ const {
   finalizeSessionNodeList,
   normalizeNodeNameKey,
 } = require('../utils/session-node-list');
-const { syncFieldsForInsert } = require('../utils/sync-write-helper');
+const { syncFieldsForInsert, softDeleteSyncRow } = require('../utils/sync-write-helper');
+const { candidateRawIds, resolveRegistryRowId } = require('../utils/node-assign-id');
 
 const ID_WORKSTATION = 1000000;
 const ID_CONTROLLER = 2000000;
@@ -548,6 +549,7 @@ async function mergeCustomNodesForSession(nodes, sessionId) {
     FROM nodes n
     INNER JOIN session_node_maintenance m ON m.node_id = n.id
     WHERE m.session_id = ? AND m.is_custom_node = 1 AND COALESCE(m.deleted, 0) != 1
+      AND COALESCE(n.deleted, 0) = 0
   `).all([sessionId]);
 
   const existingIds = new Set(nodes.map((n) => String(n.id)));
@@ -834,6 +836,7 @@ router.get('/api/customers/:customerId/controller-usage', requireAuth, async (re
       LEFT JOIN cabinets c ON n.assigned_cabinet_id = c.id
       LEFT JOIN sessions s ON c.pm_session_id = s.id
       WHERE n.customer_id = ? 
+      AND COALESCE(n.deleted, 0) = 0
       AND n.node_type IN ('Controller', 'CIOC', 'SZ Controller', 'Charms Smart Logic Solver', 'DeltaV EIOC')
       AND n.node_name NOT LIKE '%-partner'
       ORDER BY n.assigned_cabinet_id IS NULL, n.node_type, n.node_name
@@ -957,7 +960,7 @@ router.post('/api/customers/:customerId/nodes/import', requireAuth, async (req, 
     if (replace) {
       // Clear node assignments first, but only for active sessions
       await db.prepare(`
-        UPDATE nodes SET assigned_cabinet_id = NULL, assigned_at = NULL 
+        UPDATE nodes SET assigned_cabinet_id = NULL, assigned_at = NULL, synced = 0, updated_at = CURRENT_TIMESTAMP
         WHERE customer_id = ? 
         AND (assigned_cabinet_id IS NULL OR assigned_cabinet_id IN (
           SELECT c.id FROM cabinets c 
@@ -966,22 +969,28 @@ router.post('/api/customers/:customerId/nodes/import', requireAuth, async (req, 
         ))
       `).run([customerId]);
       
-      // Delete session node maintenance records, but only for non-completed sessions
-      await db.prepare(`
-        DELETE FROM session_node_maintenance 
-        WHERE node_id IN (SELECT id FROM nodes WHERE customer_id = ?)
+      const openMaint = await db.prepare(`
+        SELECT id FROM session_node_maintenance
+        WHERE node_id IN (SELECT id FROM nodes WHERE customer_id = ? AND COALESCE(deleted, 0) = 0)
         AND session_id IN (SELECT id FROM sessions WHERE status != 'completed')
-      `).run([customerId]);
-      
-      // Delete session node tracker records, but only for non-completed sessions
+        AND COALESCE(deleted, 0) = 0
+      `).all([customerId]);
+      for (const row of openMaint) {
+        await softDeleteSyncRow(db, 'session_node_maintenance', row.id);
+      }
+
       await db.prepare(`
-        DELETE FROM session_node_tracker 
+        DELETE FROM session_node_tracker
         WHERE session_id IN (SELECT id FROM sessions WHERE status != 'completed')
         AND node_id IN (SELECT id FROM nodes WHERE customer_id = ?)
       `).run([customerId]);
-      
-      // Delete all existing nodes
-      await db.prepare('DELETE FROM nodes WHERE customer_id = ?').run([customerId]);
+
+      const existingNodes = await db.prepare(
+        'SELECT id FROM nodes WHERE customer_id = ? AND COALESCE(deleted, 0) = 0'
+      ).all([customerId]);
+      for (const row of existingNodes) {
+        await softDeleteSyncRow(db, 'nodes', row.id);
+      }
     }
     
     // Process nodes: merge (upsert) if merge=true, otherwise just insert
@@ -1010,6 +1019,7 @@ router.post('/api/customers/:customerId/nodes/import', requireAuth, async (req, 
                 os_service_pack = ?,
                 bios_version = ?,
                 oem_type_description = ?,
+                synced = 0,
                 updated_at = CURRENT_TIMESTAMP
               WHERE id = ?
             `).run([
@@ -1109,7 +1119,7 @@ router.delete('/api/customers/:customerId/nodes', requireAuth, async (req, res) 
   try {
     // First clear any node assignments, but only for active sessions
     await db.prepare(`
-      UPDATE nodes SET assigned_cabinet_id = NULL, assigned_at = NULL 
+      UPDATE nodes SET assigned_cabinet_id = NULL, assigned_at = NULL, synced = 0, updated_at = CURRENT_TIMESTAMP
       WHERE customer_id = ? 
       AND (assigned_cabinet_id IS NULL OR assigned_cabinet_id IN (
         SELECT c.id FROM cabinets c 
@@ -1118,27 +1128,34 @@ router.delete('/api/customers/:customerId/nodes', requireAuth, async (req, res) 
       ))
     `).run([customerId]);
     
-    // Delete session node maintenance records, but only for non-completed sessions
-    await db.prepare(`
-      DELETE FROM session_node_maintenance 
-      WHERE node_id IN (SELECT id FROM nodes WHERE customer_id = ?)
+    const openMaint = await db.prepare(`
+      SELECT id FROM session_node_maintenance
+      WHERE node_id IN (SELECT id FROM nodes WHERE customer_id = ? AND COALESCE(deleted, 0) = 0)
       AND session_id IN (SELECT id FROM sessions WHERE status != 'completed')
-    `).run([customerId]);
-    
-    // Delete session node tracker records, but only for non-completed sessions
+      AND COALESCE(deleted, 0) = 0
+    `).all([customerId]);
+    for (const row of openMaint) {
+      await softDeleteSyncRow(db, 'session_node_maintenance', row.id);
+    }
+
     await db.prepare(`
-      DELETE FROM session_node_tracker 
+      DELETE FROM session_node_tracker
       WHERE session_id IN (SELECT id FROM sessions WHERE status != 'completed')
       AND node_id IN (SELECT id FROM nodes WHERE customer_id = ?)
     `).run([customerId]);
-    
-    // Then delete all nodes
-    const result = await db.prepare('DELETE FROM nodes WHERE customer_id = ?').run([customerId]);
-    
-    res.json({ 
-      success: true, 
-      deleted: result.changes,
-      message: `Successfully deleted ${result.changes} nodes`
+
+    const existingNodes = await db.prepare(
+      'SELECT id FROM nodes WHERE customer_id = ? AND COALESCE(deleted, 0) = 0'
+    ).all([customerId]);
+    let deleted = 0;
+    for (const row of existingNodes) {
+      if (await softDeleteSyncRow(db, 'nodes', row.id)) deleted += 1;
+    }
+
+    res.json({
+      success: true,
+      deleted,
+      message: `Successfully deleted ${deleted} nodes`
     });
   } catch (error) {
     console.error('Delete all nodes error:', error);
@@ -1157,71 +1174,59 @@ function getSysTable(nodeCategory) {
   return tableMap[nodeCategory] || null;
 }
 
-// Helper: try to assign in the correct sys_* table, fallback to trying all tables
+const ASSIGN_TABLES = ['sys_controllers', 'sys_charms_io_cards', 'sys_smart_switches', 'sys_workstations', 'nodes'];
+
+function assignmentIds(nodeId, nodeCategory) {
+  return candidateRawIds(nodeId, nodeCategory);
+}
+
+async function writeNodeAssignment(table, rawId, cabinetId) {
+  try {
+    const result = cabinetId
+      ? await db.prepare(
+          `UPDATE ${table} SET assigned_cabinet_id = ?, assigned_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP, synced = 0 WHERE id = ?`
+        ).run([cabinetId, rawId])
+      : await db.prepare(
+          `UPDATE ${table} SET assigned_cabinet_id = NULL, assigned_at = NULL, updated_at = CURRENT_TIMESTAMP, synced = 0 WHERE id = ?`
+        ).run([rawId]);
+    return result.changes > 0;
+  } catch (e) {
+    return false;
+  }
+}
+
+// Helper: try to assign in the correct sys_* table, fallback to trying all tables.
+// Screen ids are offset (+2M for controllers). The row id in sys_* is the raw id.
 async function assignNodeInSysTables(nodeId, cabinetId, nodeCategory) {
-  // If we know the category, update directly
-  if (nodeCategory) {
-    const table = getSysTable(nodeCategory);
-    if (table) {
-      const result = await db.prepare(`
-        UPDATE ${table} SET assigned_cabinet_id = ?, assigned_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?
-      `).run([cabinetId, nodeId]);
-      if (result.changes > 0) return true;
+  const { category } = resolveRegistryRowId(nodeId, nodeCategory);
+  const ids = assignmentIds(nodeId, nodeCategory);
+  const preferred = getSysTable(category || nodeCategory);
+  const tables = preferred
+    ? [preferred, ...ASSIGN_TABLES.filter((table) => table !== preferred)]
+    : ASSIGN_TABLES;
+
+  for (const table of tables) {
+    for (const rawId of ids) {
+      if (await writeNodeAssignment(table, rawId, cabinetId)) return true;
     }
   }
-  
-  // Fallback: try all sys_* tables (handles cases where category wasn't passed)
-  const tables = ['sys_controllers', 'sys_charms_io_cards', 'sys_smart_switches', 'sys_workstations'];
-  for (const table of tables) {
-    try {
-      const result = await db.prepare(`
-        UPDATE ${table} SET assigned_cabinet_id = ?, assigned_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?
-      `).run([cabinetId, nodeId]);
-      if (result.changes > 0) return true;
-    } catch (e) { /* table might not have the column yet, skip */ }
-  }
-  
-  // Also try legacy nodes table
-  try {
-    const result = await db.prepare(`
-      UPDATE nodes SET assigned_cabinet_id = ?, assigned_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?
-    `).run([cabinetId, nodeId]);
-    if (result.changes > 0) return true;
-  } catch (e) { /* ignore */ }
-  
   return false;
 }
 
 // Helper: try to unassign from the correct sys_* table
 async function unassignNodeInSysTables(nodeId, nodeCategory) {
-  if (nodeCategory) {
-    const table = getSysTable(nodeCategory);
-    if (table) {
-      const result = await db.prepare(`
-        UPDATE ${table} SET assigned_cabinet_id = NULL, assigned_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?
-      `).run([nodeId]);
-      if (result.changes > 0) return true;
+  const { category } = resolveRegistryRowId(nodeId, nodeCategory);
+  const ids = assignmentIds(nodeId, nodeCategory);
+  const preferred = getSysTable(category || nodeCategory);
+  const tables = preferred
+    ? [preferred, ...ASSIGN_TABLES.filter((table) => table !== preferred)]
+    : ASSIGN_TABLES;
+
+  for (const table of tables) {
+    for (const rawId of ids) {
+      if (await writeNodeAssignment(table, rawId, null)) return true;
     }
   }
-  
-  const tables = ['sys_controllers', 'sys_charms_io_cards', 'sys_smart_switches', 'sys_workstations'];
-  for (const table of tables) {
-    try {
-      const result = await db.prepare(`
-        UPDATE ${table} SET assigned_cabinet_id = NULL, assigned_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?
-      `).run([nodeId]);
-      if (result.changes > 0) return true;
-    } catch (e) { /* skip */ }
-  }
-  
-  // Also try legacy nodes table
-  try {
-    const result = await db.prepare(`
-      UPDATE nodes SET assigned_cabinet_id = NULL, assigned_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?
-    `).run([nodeId]);
-    if (result.changes > 0) return true;
-  } catch (e) { /* ignore */ }
-  
   return false;
 }
 
@@ -1259,7 +1264,7 @@ router.post('/api/cabinets/:cabinetId/unassign-controllers', requireAuth, async 
     for (const table of tables) {
       try {
         const result = await db.prepare(`
-          UPDATE ${table} SET assigned_cabinet_id = NULL, assigned_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE assigned_cabinet_id = ?
+          UPDATE ${table} SET assigned_cabinet_id = NULL, assigned_at = NULL, updated_at = CURRENT_TIMESTAMP, synced = 0 WHERE assigned_cabinet_id = ?
         `).run([cabinetId]);
         totalChanges += result.changes;
       } catch (e) { /* skip */ }
@@ -1268,7 +1273,7 @@ router.post('/api/cabinets/:cabinetId/unassign-controllers', requireAuth, async 
     // Also try legacy nodes table
     try {
       const result = await db.prepare(`
-        UPDATE nodes SET assigned_cabinet_id = NULL, assigned_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE assigned_cabinet_id = ?
+        UPDATE nodes SET assigned_cabinet_id = NULL, assigned_at = NULL, updated_at = CURRENT_TIMESTAMP, synced = 0 WHERE assigned_cabinet_id = ?
       `).run([cabinetId]);
       totalChanges += result.changes;
     } catch (e) { /* ignore */ }
@@ -1338,6 +1343,7 @@ router.put('/api/nodes/:nodeId', requireAuth, async (req, res) => {
         os_service_pack = ?,
         bios_version = ?,
         oem_type_description = ?,
+        synced = 0,
         updated_at = CURRENT_TIMESTAMP
       WHERE id = ?
     `).run([
@@ -1372,9 +1378,8 @@ router.delete('/api/nodes/:nodeId', requireAuth, async (req, res) => {
   const nodeId = req.params.nodeId;
   
   try {
-    const result = await db.prepare('DELETE FROM nodes WHERE id = ?').run([nodeId]);
-    
-    if (result.changes === 0) {
+    const removed = await softDeleteSyncRow(db, 'nodes', nodeId);
+    if (!removed) {
       return res.status(404).json({ error: 'Node not found' });
     }
     

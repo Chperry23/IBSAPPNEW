@@ -1,4 +1,6 @@
+import { useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
+import { DISPATCH_FILE_ACCEPT, readDispatchFiles } from '../utils/readDispatchFiles';
 import {
   parseDellStatusRaw,
   getDispatchHeadline,
@@ -9,6 +11,8 @@ import {
 import { buildDispatchTimeline } from '../utils/buildDispatchTimeline';
 import DellDispatchStatusTimeline from './DellDispatchStatusTimeline';
 
+import { canMarkDispatchComplete } from '../utils/dellDispatchStatus';
+
 const STATUS_CLASS = {
   draft: 'bg-gray-600/40 text-gray-300 border-gray-500/30',
   queued: 'bg-yellow-500/20 text-yellow-300 border-yellow-500/30',
@@ -18,6 +22,7 @@ const STATUS_CLASS = {
   denied: 'bg-red-500/20 text-red-300 border-red-500/30',
   received: 'bg-green-500/20 text-green-300 border-green-500/30',
   installed: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+  completed: 'bg-emerald-600/25 text-emerald-200 border-emerald-500/40',
 };
 
 function Field({ label, children, mono, multiline }) {
@@ -49,9 +54,38 @@ export default function DellDispatchDetailModal({
   onRefresh,
   onMarkLocal,
   onDelete,
+  onFilesAdded,
   busyAction,
   submitInFlight,
 }) {
+  const fileRef = useRef(null);
+  const [uploading, setUploading] = useState(false);
+  const uploadFiles = async (list) => {
+    const { files, errors } = await readDispatchFiles(list);
+    if (errors.length) window.alert(errors.join('\n'));
+    if (!files.length) return;
+    setUploading(true);
+    try {
+      const res = await fetch(`/api/dell-dispatches/${d.id}/attachments`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ attachments: files }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok || body.success === false) {
+        window.alert(body.error || 'Could not upload the file');
+        return;
+      }
+      await onFilesAdded?.();
+    } catch (err) {
+      window.alert(err.message || 'Could not upload the file');
+    } finally {
+      setUploading(false);
+      if (fileRef.current) fileRef.current.value = '';
+    }
+  };
+
   if (!d) return null;
 
   const wo = d.dps_number || d.work_order;
@@ -235,9 +269,22 @@ export default function DellDispatchDetailModal({
             </Field>
           </Section>
 
-          {(d.attachments || []).length > 0 && (
-            <section>
+          <section>
               <h3 className="text-xs font-semibold uppercase tracking-wide text-gray-400 mb-3">Evidence</h3>
+              <label className="mb-2 block text-xs text-gray-400">
+                Add a photo, log, or TSR zip
+                <input
+                  ref={fileRef}
+                  type="file"
+                  multiple
+                  accept={DISPATCH_FILE_ACCEPT}
+                  disabled={uploading}
+                  className="mt-1 block text-sm text-gray-300"
+                  onChange={(e) => uploadFiles(e.target.files)}
+                />
+              </label>
+              {uploading && <p className="mb-2 text-xs text-blue-300">Uploading…</p>}
+              {(d.attachments || []).length > 0 && (
               <div className="flex flex-wrap gap-2">
                 {d.attachments.map((a) =>
                   a.is_image ? (
@@ -262,8 +309,8 @@ export default function DellDispatchDetailModal({
                   )
                 )}
               </div>
+              )}
             </section>
-          )}
 
           {d.dell_last_error && !dell.deniedReason && (
             <div className="rounded-lg border border-yellow-700/40 bg-yellow-900/15 px-3 py-2 text-sm text-yellow-200">
@@ -310,24 +357,33 @@ export default function DellDispatchDetailModal({
                 {busyAction?.type === 'refresh' && busyAction.id === d.id ? 'Updating…' : 'Update from Dell'}
               </button>
             )}
-            {['submitted', 'issued', 'shipped'].includes(d.status) && (
+            {canMarkDispatchComplete(d.status) && (
+              <button
+                type="button"
+                className="btn btn-primary text-sm disabled:opacity-40"
+                disabled={Boolean(busyAction)}
+                onClick={() => {
+                  if (
+                    !window.confirm(
+                      'Mark complete on this tablet? Use when the dispatch is done in the field — Dell status may still be delayed.'
+                    )
+                  ) {
+                    return;
+                  }
+                  onMarkLocal?.(d.id, 'completed');
+                }}
+              >
+                Mark complete
+              </button>
+            )}
+            {canMarkDispatchComplete(d.status) && (
               <button
                 type="button"
                 className="btn btn-secondary text-sm disabled:opacity-40"
                 disabled={Boolean(busyAction)}
                 onClick={() => onMarkLocal?.(d.id, 'received')}
               >
-                Mark received
-              </button>
-            )}
-            {d.status === 'received' && (
-              <button
-                type="button"
-                className="btn btn-secondary text-sm disabled:opacity-40"
-                disabled={Boolean(busyAction)}
-                onClick={() => onMarkLocal?.(d.id, 'installed')}
-              >
-                Mark installed
+                Mark received only
               </button>
             )}
             <button type="button" className="btn btn-secondary text-sm" onClick={onClose}>

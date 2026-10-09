@@ -20,7 +20,10 @@ const {
 } = require('../utils/dell-dispatch-history');
 
 const ID_WORKSTATION = 1000000;
-const OPEN_STATUSES = new Set(['draft', 'queued', 'submitted', 'issued', 'shipped']);
+/** Still shown in “open” queues / dashboard counts */
+const DISPATCH_OPEN_STATUSES = ['draft', 'queued', 'submitted', 'issued', 'shipped', 'received'];
+/** Local close-out — do not overwrite when refreshing from Dell */
+const LOCAL_TERMINAL_STATUSES = new Set(['completed', 'installed']);
 
 /** Prevent concurrent duplicate POST .../submit for the same dispatch row */
 const submitInFlight = new Set();
@@ -73,7 +76,8 @@ router.get('/api/dell-dispatches', requireAuth, async (req, res) => {
     `;
     const params = [];
     if (status === 'open') {
-      sql += ` AND d.status IN ('draft','queued','submitted','issued','shipped')`;
+      sql += ` AND d.status IN (${DISPATCH_OPEN_STATUSES.map(() => '?').join(',')})`;
+      params.push(...DISPATCH_OPEN_STATUSES);
     } else if (status !== 'all') {
       sql += ` AND d.status = ?`;
       params.push(status);
@@ -121,8 +125,8 @@ router.get('/api/dell-dispatches/status-summary', requireAuth, async (req, res) 
       SELECT COUNT(*) as open_count
       FROM dell_dispatches
       WHERE COALESCE(deleted,0)=0
-        AND status IN ('draft','queued','submitted','issued','shipped')
-    `).get([]);
+        AND status IN (${DISPATCH_OPEN_STATUSES.map(() => '?').join(',')})
+    `).get(DISPATCH_OPEN_STATUSES);
     res.json({ open_count: row?.open_count || 0 });
   } catch (error) {
     console.error('Dell dispatch summary error:', error);
@@ -221,9 +225,9 @@ router.get('/api/customers/:customerId/dell-parts/needed', requireAuth, async (r
           FROM dell_dispatches
           WHERE customer_id = ? AND UPPER(TRIM(service_tag)) = ?
             AND COALESCE(deleted,0)=0
-            AND status IN ('draft','queued','submitted','issued','shipped')
+            AND status IN (${DISPATCH_OPEN_STATUSES.map(() => '?').join(',')})
           ORDER BY updated_at DESC LIMIT 1
-        `).get([customerId, tag]);
+        `).get([customerId, tag, ...DISPATCH_OPEN_STATUSES]);
       }
 
       needed.push({
@@ -692,6 +696,8 @@ async function saveAttachments(dispatchId, files) {
   for (const file of files.slice(0, 8)) {
     if (!file?.filename || !file?.base64) continue;
     const safeName = path.basename(file.filename).replace(/[^\w.\-]+/g, '_');
+    const mime = file.mime_type || file.mimeType
+      || (/\.zip$/i.test(safeName) ? 'application/zip' : 'application/octet-stream');
     const filePath = path.join(dir, `${Date.now()}_${safeName}`);
     fs.writeFileSync(filePath, Buffer.from(file.base64, 'base64'));
     const result = await db.prepare(`
@@ -700,14 +706,14 @@ async function saveAttachments(dispatchId, files) {
     `).run([
       dispatchId,
       safeName,
-      file.mime_type || file.mimeType || 'application/octet-stream',
+      mime,
       filePath,
       file.description || safeName,
     ]);
     saved.push({
       id: result.lastInsertRowid,
       filename: safeName,
-      mime_type: file.mime_type || file.mimeType,
+      mime_type: mime,
       description: file.description || safeName,
       base64: file.base64,
     });
@@ -1180,6 +1186,40 @@ router.post('/api/dell-dispatches/:id/submit', requireAuth, async (req, res) => 
   }
 });
 
+/** POST /api/dell-dispatches/:id/attachments — add photos, logs, or a TSR zip to an existing dispatch */
+router.post('/api/dell-dispatches/:id/attachments', requireAuth, async (req, res) => {
+  try {
+    const dispatchId = req.params.id;
+    const existing = await db
+      .prepare(`SELECT id FROM dell_dispatches WHERE id = ? AND COALESCE(deleted, 0) = 0`)
+      .get([dispatchId]);
+    if (!existing) return res.status(404).json({ error: 'Dispatch not found' });
+
+    const files = Array.isArray(req.body?.attachments) ? req.body.attachments : [];
+    if (!files.length) return res.status(400).json({ error: 'Choose a file to upload' });
+
+    const tooBig = files.find((f) => f?.base64 && f.base64.length > 28 * 1024 * 1024);
+    if (tooBig) {
+      return res.status(400).json({ error: `${tooBig.filename || 'File'} is over 20 MB` });
+    }
+
+    const countRow = await db
+      .prepare(`SELECT COUNT(*) AS c FROM dell_dispatch_attachments WHERE dispatch_id = ?`)
+      .get([dispatchId]);
+    const room = Math.max(0, 8 - (countRow?.c || 0));
+    if (!room) return res.status(400).json({ error: 'This dispatch already has 8 files' });
+
+    const saved = await saveAttachments(dispatchId, files.slice(0, room));
+    res.json({
+      success: true,
+      attachments: saved.map(({ base64, ...rest }) => rest),
+    });
+  } catch (error) {
+    console.error('Add dispatch attachment error:', error);
+    res.status(500).json({ error: error.message || 'Could not save the file' });
+  }
+});
+
 /** GET /api/dell-dispatches/attachments/:attachmentId — preview/download evidence file */
 router.get('/api/dell-dispatches/attachments/:attachmentId', requireAuth, async (req, res) => {
   try {
@@ -1228,6 +1268,9 @@ router.post('/api/dell-dispatches/:id/refresh-status', requireAuth, async (req, 
     const mapped = status.mappedStatus || sdsr.mapDellStatusFromRow(status.raw) || row.status;
     const rawText = serializeDellRaw(status.raw);
     const deniedNote = status.orderDeniedReason || null;
+    const keepLocalClose =
+      LOCAL_TERMINAL_STATUSES.has(row.status) && mapped !== 'denied';
+    const nextStatus = keepLocalClose ? row.status : mapped;
     await db.prepare(`
       UPDATE dell_dispatches SET
         status = ?, dps_number = COALESCE(?, dps_number), work_order = COALESCE(?, work_order),
@@ -1235,7 +1278,7 @@ router.post('/api/dell-dispatches/:id/refresh-status', requireAuth, async (req, 
         last_status_at = CURRENT_TIMESTAMP, synced = 0, updated_at = CURRENT_TIMESTAMP
       WHERE id = ?
     `).run([
-      mapped,
+      nextStatus,
       status.dpsNumber,
       status.dispatchCode,
       rawText,
@@ -1301,15 +1344,26 @@ router.post('/api/dell-dispatches/:id/resubmit', requireAuth, async (req, res) =
   }
 });
 
-/** PATCH /api/dell-dispatches/:id — local status (received/installed) */
+/** PATCH /api/dell-dispatches/:id — local status (received / complete / etc.) */
 router.patch('/api/dell-dispatches/:id', requireAuth, async (req, res) => {
   try {
     const row = await db.prepare('SELECT * FROM dell_dispatches WHERE id = ? AND COALESCE(deleted,0)=0').get([req.params.id]);
     if (!row) return res.status(404).json({ error: 'Not found' });
-    const status = req.body?.status;
-    if (!status || !['received', 'installed', 'draft', 'denied'].includes(status)) {
+    const status = String(req.body?.status || '').trim().toLowerCase();
+    const allowed = new Set(['received', 'installed', 'completed', 'draft', 'denied']);
+    if (!status || !allowed.has(status)) {
       return res.status(400).json({ error: 'Invalid status' });
     }
+    if (LOCAL_TERMINAL_STATUSES.has(row.status) && status !== row.status) {
+      return res.status(400).json({ error: 'Dispatch is already marked complete locally' });
+    }
+    if (['completed', 'installed'].includes(status) && row.status === 'denied') {
+      return res.status(400).json({ error: 'Denied dispatches cannot be marked complete' });
+    }
+    const note =
+      status === 'completed'
+        ? 'Marked complete on this tablet (Dell portal status may still be in progress).'
+        : `Marked “${status}” on this tablet`;
     await db.prepare(`
       UPDATE dell_dispatches SET status = ?, synced = 0, updated_at = CURRENT_TIMESTAMP, last_status_at = CURRENT_TIMESTAMP
       WHERE id = ?
@@ -1318,7 +1372,7 @@ router.patch('/api/dell-dispatches/:id', requireAuth, async (req, res) => {
       source: 'local',
       local_status: status,
       work_order: row.work_order || row.dps_number || null,
-      note: `Marked “${status}” on this tablet`,
+      note,
     });
     await afterSyncableWrite(db, 'dell_dispatches', row.id);
     const saved = await db.prepare('SELECT * FROM dell_dispatches WHERE id = ?').get([row.id]);

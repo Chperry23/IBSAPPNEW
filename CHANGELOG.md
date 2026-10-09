@@ -7,8 +7,62 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [2.0.20] - 2026-10-09
+
+### Fixed
+- Cabinet equipment (power supplies, diodes, controllers, and the other lists) is saved as soon as it is added, and an older save cannot overwrite a newer one.
+- Cabinet name, inspection checks, comments, node maintenance, and PM notes are saved when you leave the page, and a node import update is queued for Upload.
+- Assigning a controller, switch, workstation, or CIOC to a cabinet uses the real equipment id and queues that assignment for Upload. Download still applies the newer row.
+
+## [2.0.19] - 2026-10-09
+
+### Fixed
+- Double-clicking the Cabinet PM shortcut while it is already open brings that window back.
+- Sign-in screen says Equipment and Controls Inc.
+
+## [2.0.18] - 2026-10-09
+
+### Fixed
+- Closing the Cabinet PM window stops the app and releases port 3000 and the database file. Logout only signs out. Quit, on the login screen and in the header, stops the app the same way.
+
+## [2.0.17] - 2026-10-09
+
+### Fixed
+- Saving cabinet readings or marking a cabinet complete now queues that cabinet for Upload. A Download no longer replaces local voltage readings with a blank cloud cabinet.
+- Download keeps a tablet row only when that row is newer than the cloud. A newer cloud row replaces the tablet, including rows that were waiting to upload.
+
 ### Added
-- 
+-
+
+
+## [2.0.16] - 2026-10-08
+
+### Added
+- Dell dispatch can attach a TSR zip (or a log) when creating a request and on an existing request.
+
+### Fixed
+- Large PM session reports no longer fail after 3 minutes while Chrome is still printing the PDF.
+
+
+## [2.0.15] - 2026-10-08
+
+### Fixed
+- Field tablets ship with DELL.env next to the app so Dell dispatch and warranty can sign in.
+
+
+## [2.0.14] - 2026-10-02
+
+### Fixed
+- Sync keeps the newer whole-record edit. An older upload no longer replaces a newer cloud row, and Download does not overwrite a local change that has not been uploaded.
+- Deleting a customer or node marks it deleted so the other tablets receive the delete.
+- Normal sync no longer runs a second legacy Mongo pull after the server cursor pull.
+
+
+## [2.0.13] - 2026-10-01
+
+### Added
+-
+
 
 ## [2.0.12] - 2026-09-28
 
@@ -114,7 +168,7 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 - UUID + soft-delete tombstones for synced tables
 - Customer import bundle (FHX/registry)
 
-[Unreleased]: https://github.com/Chperry23/IBSAPPNEW/compare/v2.0.12...develop
+[Unreleased]: https://github.com/Chperry23/IBSAPPNEW/compare/v2.0.19...develop
 [2.0.0]: https://github.com/Chperry23/IBSAPPNEW/releases/tag/v2.0.0
 [2.0.1]: https://github.com/Chperry23/IBSAPPNEW/compare/v2.0.0...v2.0.1
 [2.0.2]: https://github.com/Chperry23/IBSAPPNEW/compare/v2.0.1...v2.0.2
@@ -128,3 +182,10 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 [2.0.10]: https://github.com/Chperry23/IBSAPPNEW/compare/v2.0.9...v2.0.10
 [2.0.11]: https://github.com/Chperry23/IBSAPPNEW/compare/v2.0.10...v2.0.11
 [2.0.12]: https://github.com/Chperry23/IBSAPPNEW/compare/v2.0.11...v2.0.12
+[2.0.13]: https://github.com/Chperry23/IBSAPPNEW/compare/v2.0.12...v2.0.13
+[2.0.14]: https://github.com/Chperry23/IBSAPPNEW/compare/v2.0.13...v2.0.14
+[2.0.15]: https://github.com/Chperry23/IBSAPPNEW/compare/v2.0.14...v2.0.15
+[2.0.16]: https://github.com/Chperry23/IBSAPPNEW/compare/v2.0.15...v2.0.16
+[2.0.19]: https://github.com/Chperry23/IBSAPPNEW/compare/v2.0.18...v2.0.19
+[2.0.18]: https://github.com/Chperry23/IBSAPPNEW/compare/v2.0.17...v2.0.18
+[2.0.17]: https://github.com/Chperry23/IBSAPPNEW/compare/v2.0.16...v2.0.17

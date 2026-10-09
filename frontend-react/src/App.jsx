@@ -18,10 +18,12 @@ import Sync from './pages/Sync';
 import CSVTracking from './pages/CSVTracking';
 import DellDispatches from './pages/DellDispatches';
 import Analytics from './pages/Analytics';
+import { AppHeartbeat } from './components/AppLifetime';
 
 function App() {
   return (
     <BrowserRouter>
+      <AppHeartbeat />
       <SettingsProvider>
         <AuthProvider>
           <Routes>

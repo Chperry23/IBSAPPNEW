@@ -2,6 +2,7 @@ import { useState, useEffect, useRef } from 'react';
 import { useAuth } from '../contexts/AuthContext';
 import DellSubmitOverlay from './DellSubmitOverlay';
 import { parseDellSubmitResponse } from '../utils/dellSubmitMessages';
+import { DISPATCH_FILE_ACCEPT, readDispatchFiles } from '../utils/readDispatchFiles';
 
 /**
  * Submit wizard for one Dell service-tag dispatch (HDD / parts).
@@ -132,27 +133,11 @@ export default function DellDispatchWizard({
   };
 
   const onPickFiles = async (e) => {
-    const files = Array.from(e.target.files || []).slice(0, 8);
-    const next = [];
-    for (const file of files) {
-      const base64 = await new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => {
-          const result = String(reader.result || '');
-          const comma = result.indexOf(',');
-          resolve(comma >= 0 ? result.slice(comma + 1) : result);
-        };
-        reader.onerror = reject;
-        reader.readAsDataURL(file);
-      });
-      next.push({
-        filename: file.name,
-        mime_type: file.type || 'application/octet-stream',
-        description: file.name,
-        base64,
-      });
+    const { files, errors } = await readDispatchFiles(e.target.files);
+    if (errors.length) {
+      notify({ type: 'error', title: 'File skipped', message: errors.join(' ') });
     }
-    setAttachments((prev) => [...prev, ...next].slice(0, 8));
+    setAttachments((prev) => [...prev, ...files].slice(0, 8));
     if (fileRef.current) fileRef.current.value = '';
   };
 
@@ -492,8 +477,8 @@ export default function DellDispatchWizard({
           </div>
 
           <div>
-            <label className="form-label">Evidence files (photos / logs)</label>
-            <input ref={fileRef} type="file" multiple accept="image/*,.pdf,.txt,.log,.xlsx,.xls" onChange={onPickFiles} className="text-sm text-gray-300" />
+            <label className="form-label">Evidence files (photos, logs, or a TSR zip)</label>
+            <input ref={fileRef} type="file" multiple accept={DISPATCH_FILE_ACCEPT} onChange={onPickFiles} className="text-sm text-gray-300" />
             {attachments.length > 0 && (
               <ul className="mt-2 text-xs text-gray-400 space-y-1">
                 {attachments.map((a, i) => (

@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import api from '../services/api';
 import soundSystem from '../utils/sounds';
 
@@ -11,6 +11,10 @@ export default function PMNotes({ sessionId, isCompleted }) {
   });
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState(null);
+  const notesRef = useRef(notes);
+  const notesDirtyRef = useRef(false);
+  const skipNotesSaveRef = useRef(true);
+  const notesTimerRef = useRef(null);
 
   // Single PM checklist: Backups + cleaning (stored in common_tasks)
   const checklistTasks = [
@@ -33,12 +37,44 @@ export default function PMNotes({ sessionId, isCompleted }) {
     loadNotes();
   }, [sessionId]);
 
+  useEffect(() => {
+    notesRef.current = notes;
+    if (skipNotesSaveRef.current) {
+      skipNotesSaveRef.current = false;
+      return;
+    }
+    if (isCompleted) return;
+    notesDirtyRef.current = true;
+    if (notesTimerRef.current) clearTimeout(notesTimerRef.current);
+    notesTimerRef.current = setTimeout(() => {
+      notesTimerRef.current = null;
+      autoSaveNotes(notesRef.current);
+    }, 400);
+  }, [notes]);
+
+  useEffect(() => {
+    return () => {
+      if (notesTimerRef.current) {
+        clearTimeout(notesTimerRef.current);
+        notesTimerRef.current = null;
+      }
+      if (!notesDirtyRef.current || !sessionId || isCompleted) return;
+      fetch(`/api/sessions/${sessionId}/pm-notes`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify(notesRef.current),
+      }).catch(() => {});
+    };
+  }, [sessionId, isCompleted]);
+
   const loadNotes = async () => {
     try {
       const response = await fetch(`/api/sessions/${sessionId}/pm-notes`);
       if (response.ok) {
         const data = await response.json();
         if (data && data.id) {
+          skipNotesSaveRef.current = true;
           setNotes({
             common_tasks: Array.isArray(data.common_tasks) 
               ? data.common_tasks 
@@ -99,8 +135,9 @@ export default function PMNotes({ sessionId, isCompleted }) {
     try {
       await api.request(`/api/sessions/${sessionId}/pm-notes`, {
         method: 'POST',
-        body: JSON.stringify(notesToSave),
+        body: JSON.stringify(notesToSave || notesRef.current),
       });
+      notesDirtyRef.current = false;
     } catch (error) {
       console.error('Auto-save error:', error);
     }
@@ -169,7 +206,7 @@ export default function PMNotes({ sessionId, isCompleted }) {
           <textarea
             value={notes.additional_work_notes}
             onChange={(e) => setNotes({ ...notes, additional_work_notes: e.target.value })}
-            onBlur={() => autoSaveNotes(notes)}
+            onBlur={() => autoSaveNotes(notesRef.current)}
             rows="6"
             disabled={isCompleted}
             className="form-textarea"
@@ -187,7 +224,7 @@ export default function PMNotes({ sessionId, isCompleted }) {
           <textarea
             value={notes.troubleshooting_notes}
             onChange={(e) => setNotes({ ...notes, troubleshooting_notes: e.target.value })}
-            onBlur={() => autoSaveNotes(notes)}
+            onBlur={() => autoSaveNotes(notesRef.current)}
             rows="6"
             disabled={isCompleted}
             className="form-textarea"
@@ -205,7 +242,7 @@ export default function PMNotes({ sessionId, isCompleted }) {
           <textarea
             value={notes.recommendations_notes}
             onChange={(e) => setNotes({ ...notes, recommendations_notes: e.target.value })}
-            onBlur={() => autoSaveNotes(notes)}
+            onBlur={() => autoSaveNotes(notesRef.current)}
             rows="6"
             disabled={isCompleted}
             className="form-textarea"
