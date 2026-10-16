@@ -6,6 +6,7 @@ const sqlite3 = require('sqlite3');
 const {
   isLoopbackRequest,
   browserExitShouldStop,
+  shouldQuitWhenHeartbeatStops,
   createHeartbeatWatch,
   closeDatabase,
 } = require('./app-lifetime');
@@ -19,6 +20,9 @@ assert.strictEqual(isLoopbackRequest({ socket: { remoteAddress: '192.168.1.20' }
 assert.strictEqual(browserExitShouldStop({ livedMs: 400, sawHeartbeat: false }), false);
 assert.strictEqual(browserExitShouldStop({ livedMs: 400, sawHeartbeat: true }), true);
 assert.strictEqual(browserExitShouldStop({ livedMs: 5000, sawHeartbeat: false }), true);
+assert.strictEqual(shouldQuitWhenHeartbeatStops(true), false);
+assert.strictEqual(shouldQuitWhenHeartbeatStops(null), false);
+assert.strictEqual(shouldQuitWhenHeartbeatStops(false), true);
 
 const args = appWindowArgs('http://localhost:3000', 'C:\\CabinetPM\\app-browser');
 assert.ok(args.some((a) => a.startsWith('--app=http://localhost:3000')));
@@ -48,7 +52,10 @@ async function testWatchStaysQuietWhileBeating() {
 async function testWatchStopsAfterMiss() {
   let quiet = 0;
   const watch = createHeartbeatWatch({
-    onQuiet: () => { quiet += 1; },
+    onQuiet: () => {
+      quiet += 1;
+      watch.stop();
+    },
     missMs: 60,
     confirmMs: 40,
     checkMs: 20,

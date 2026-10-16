@@ -3,6 +3,7 @@ import { useParams, useNavigate, Link } from 'react-router-dom';
 import Layout from '../components/Layout';
 import api from '../services/api';
 import soundSystem from '../utils/sounds';
+import ReportLoadingModal from '../components/ReportLoadingModal';
 
 export default function CabinetInspectionFull() {
   const { id } = useParams();
@@ -13,6 +14,8 @@ export default function CabinetInspectionFull() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState(null);
+  const [reportOpen, setReportOpen] = useState(false);
+  const [reportError, setReportError] = useState('');
   const autoSaveTimeoutRef = useRef(null);
   const latestFormRef = useRef(null);
   const saveGenRef = useRef(0);
@@ -584,7 +587,20 @@ export default function CabinetInspectionFull() {
     const selectedWS = availableWorkstations.find((w) => w.id === selectedWorkstationId);
     if (!selectedWS) return;
 
-    const updated = [...formData.workstations];
+    const base = latestFormRef.current || formData;
+    const previous = (base.workstations || [])[currentWorkstationIndex];
+    if (previous?.node_id && String(previous.node_id) !== String(selectedWS.id)) {
+      try {
+        await api.request(`/api/nodes/${previous.node_id}/unassign`, {
+          method: 'POST',
+          body: JSON.stringify({ node_category: previous.node_category || 'workstation' }),
+        });
+      } catch (error) {
+        console.error('Error unassigning workstation:', error);
+      }
+    }
+
+    const updated = [...(base.workstations || [])];
     updated[currentWorkstationIndex] = {
       ...updated[currentWorkstationIndex],
       node_id: selectedWS.id,
@@ -594,8 +610,8 @@ export default function CabinetInspectionFull() {
       node_type: selectedWS.node_type,
       node_category: selectedWS.node_category,
     };
-    
-    const newFormData = { ...formData, workstations: updated };
+
+    const newFormData = { ...base, workstations: updated };
     setFormData(newFormData);
     setShowWorkstationModal(false);
     setCurrentWorkstationIndex(null);
@@ -659,8 +675,19 @@ export default function CabinetInspectionFull() {
     autoSaveCabinet(next);
   };
 
-  const removeNetworkEquipment = (index) => {
+  const removeNetworkEquipment = async (index) => {
     const base = latestFormRef.current || formData;
+    const equipment = (base.network_equipment || [])[index];
+    if (equipment?.node_id) {
+      try {
+        await api.request(`/api/nodes/${equipment.node_id}/unassign`, {
+          method: 'POST',
+          body: JSON.stringify({ node_category: equipment.node_category || 'switch' }),
+        });
+      } catch (error) {
+        console.error('Error unassigning switch:', error);
+      }
+    }
     const next = {
       ...base,
       network_equipment: (base.network_equipment || []).filter((_, i) => i !== index),
@@ -745,13 +772,26 @@ export default function CabinetInspectionFull() {
     await fetchAvailableNodes();
   };
 
-  const selectControllerFromModal = () => {
+  const selectControllerFromModal = async () => {
     if (selectedControllerId === null || currentControllerIndex === null) return;
 
     const selectedController = availableControllers.find((c) => c.id === selectedControllerId);
     if (!selectedController) return;
 
-    const updated = [...formData.controllers];
+    const base = latestFormRef.current || formData;
+    const previous = (base.controllers || [])[currentControllerIndex];
+    if (previous?.node_id && String(previous.node_id) !== String(selectedController.id)) {
+      try {
+        await api.request(`/api/nodes/${previous.node_id}/unassign`, {
+          method: 'POST',
+          body: JSON.stringify({ node_category: previous.node_category || 'controller' }),
+        });
+      } catch (error) {
+        console.error('Error unassigning controller:', error);
+      }
+    }
+
+    const updated = [...(base.controllers || [])];
     updated[currentControllerIndex] = {
       ...updated[currentControllerIndex],
       node_id: selectedController.id,
@@ -762,10 +802,12 @@ export default function CabinetInspectionFull() {
       serial: selectedController.serial,
       firmware: selectedController.firmware,
     };
-    setFormData({ ...formData, controllers: updated });
+    const newFormData = { ...base, controllers: updated };
+    setFormData(newFormData);
     setShowControllerModal(false);
     setCurrentControllerIndex(null);
     setSelectedControllerId(null);
+    await autoSaveCabinet(newFormData);
   };
 
   const openSwitchModal = (index) => {
@@ -781,7 +823,20 @@ export default function CabinetInspectionFull() {
     const selectedSwitch = availableSwitches.find((s) => s.id === selectedSwitchId);
     if (!selectedSwitch) return;
 
-    const updated = [...formData.network_equipment];
+    const base = latestFormRef.current || formData;
+    const previous = (base.network_equipment || [])[currentSwitchIndex];
+    if (previous?.node_id && String(previous.node_id) !== String(selectedSwitch.id)) {
+      try {
+        await api.request(`/api/nodes/${previous.node_id}/unassign`, {
+          method: 'POST',
+          body: JSON.stringify({ node_category: previous.node_category || 'switch' }),
+        });
+      } catch (error) {
+        console.error('Error unassigning switch:', error);
+      }
+    }
+
+    const updated = [...(base.network_equipment || [])];
     updated[currentSwitchIndex] = {
       ...updated[currentSwitchIndex],
       node_id: selectedSwitch.id,
@@ -794,8 +849,8 @@ export default function CabinetInspectionFull() {
       port_count: '', // Leave blank for user to fill
       condition: 'good', // Default to good
     };
-    
-    const newFormData = { ...formData, network_equipment: updated };
+
+    const newFormData = { ...base, network_equipment: updated };
     setFormData(newFormData);
     setShowSwitchModal(false);
     setCurrentSwitchIndex(null);
@@ -1041,13 +1096,12 @@ export default function CabinetInspectionFull() {
   };
 
   const handleGeneratePDF = async () => {
+    if (reportOpen && !reportError) return;
+    setReportError('');
+    setReportOpen(true);
     try {
-      showMessage('🔄 Generating PDF... Please wait', 'info');
-      
-      // First save current data
       await handleSave();
-      
-      // Then generate PDF
+
       const response = await fetch(`/api/cabinets/${id}/pdf`, {
         method: 'POST',
       });
@@ -1066,14 +1120,15 @@ export default function CabinetInspectionFull() {
         window.URL.revokeObjectURL(url);
         document.body.removeChild(a);
         soundSystem.playSuccess();
-        showMessage('✅ PDF generated and downloaded successfully!', 'success');
+        showMessage('PDF generated and downloaded successfully', 'success');
+        setReportOpen(false);
       } else {
         soundSystem.playError();
-        showMessage('Error generating PDF', 'error');
+        setReportError('Could not generate the cabinet report');
       }
     } catch (error) {
       soundSystem.playError();
-      showMessage('Error generating PDF: ' + error.message, 'error');
+      setReportError(error.message || 'Could not generate the cabinet report');
     }
   };
 
@@ -1317,6 +1372,16 @@ export default function CabinetInspectionFull() {
 
   return (
     <Layout>
+      <ReportLoadingModal
+        open={reportOpen}
+        title="Generating cabinet report"
+        detail="Saving this cabinet, then building the PDF."
+        error={reportError}
+        onClose={() => {
+          setReportOpen(false);
+          setReportError('');
+        }}
+      />
       {/* Breadcrumb */}
       <div className="mb-6 text-sm text-gray-400">
         {customer && (
@@ -1382,6 +1447,7 @@ export default function CabinetInspectionFull() {
           <button
             onClick={handleGeneratePDF}
             className="btn btn-warning"
+            disabled={reportOpen && !reportError}
           >
             📄 PDF
           </button>
@@ -1574,14 +1640,24 @@ export default function CabinetInspectionFull() {
                                     } catch (error) {
                                       console.error('Error unassigning controller:', error);
                                     }
-                                    const updated = [...formData.controllers];
-                                    updated[index].node_id = '';
-                                    updated[index].node_name = '';
-                                    updated[index].model = '';
-                                    updated[index].serial = '';
-                                    updated[index].firmware = '';
-                                    updated[index].node_category = '';
-                                    setFormData({ ...formData, controllers: updated });
+                                    const base = latestFormRef.current || formData;
+                                    const updated = (base.controllers || []).map((item, itemIndex) => (
+                                      itemIndex === index
+                                        ? {
+                                          ...item,
+                                          node_id: '',
+                                          node_name: '',
+                                          model: '',
+                                          serial: '',
+                                          firmware: '',
+                                          node_category: '',
+                                        }
+                                        : item
+                                    ));
+                                    const next = { ...base, controllers: updated };
+                                    latestFormRef.current = next;
+                                    setFormData(next);
+                                    await autoSaveCabinet(next);
                                   }}
                                   className="btn btn-secondary"
                                 >
@@ -2503,11 +2579,21 @@ export default function CabinetInspectionFull() {
                                     } catch (error) {
                                       console.error('Error unassigning switch:', error);
                                     }
-                                    const updated = [...formData.network_equipment];
-                                    updated[index].node_id = '';
-                                    updated[index].node_name = '';
-                                    updated[index].node_category = '';
-                                    setFormData({ ...formData, network_equipment: updated });
+                                    const base = latestFormRef.current || formData;
+                                    const updated = (base.network_equipment || []).map((item, itemIndex) => (
+                                      itemIndex === index
+                                        ? {
+                                          ...item,
+                                          node_id: '',
+                                          node_name: '',
+                                          node_category: '',
+                                        }
+                                        : item
+                                    ));
+                                    const next = { ...base, network_equipment: updated };
+                                    latestFormRef.current = next;
+                                    setFormData(next);
+                                    await autoSaveCabinet(next);
                                   }}
                                   disabled={isViewOnly}
                                   className="btn btn-danger"
@@ -2877,6 +2963,7 @@ export default function CabinetInspectionFull() {
         <button
           onClick={handleGeneratePDF}
           className="btn btn-warning shadow-2xl"
+          disabled={reportOpen && !reportError}
         >
           📄 Generate PDF
         </button>

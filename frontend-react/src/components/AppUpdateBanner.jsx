@@ -52,7 +52,7 @@ export default function AppUpdateBanner() {
       setBusy(false);
     } catch (e) {
       if (targetVersion) {
-        finishSuccess('Update is installing. Reopen Cabinet PM from the desktop shortcut when setup finishes.');
+        finishSuccess('Update is installing. Cabinet PM will close, then open again when setup finishes.');
         return;
       }
       setPhase('error');
@@ -78,8 +78,7 @@ export default function AppUpdateBanner() {
               ✓ {detail}
               {exitCountdown != null && exitCountdown > 0 && (
                 <span className="block text-amber-200/95 font-normal mt-1">
-                  Reloading in {exitCountdown}… Reopen Cabinet PM from the desktop shortcut after
-                  setup.
+                  Cabinet PM will close and open again when the update finishes. Reloading in {exitCountdown}…
                 </span>
               )}
             </div>

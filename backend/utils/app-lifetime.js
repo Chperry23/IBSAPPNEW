@@ -22,6 +22,11 @@ function browserExitShouldStop({ livedMs, sawHeartbeat, handoffMs = HANDOFF_MS }
   return true;
 }
 
+/** A missed heartbeat means the window was closed only when that window is gone. */
+function shouldQuitWhenHeartbeatStops(windowStillOpen) {
+  return windowStillOpen === false;
+}
+
 function createHeartbeatWatch({
   onQuiet,
   missMs = 20000,
@@ -123,6 +128,7 @@ module.exports = {
   HANDOFF_MS,
   isLoopbackRequest,
   browserExitShouldStop,
+  shouldQuitWhenHeartbeatStops,
   createHeartbeatWatch,
   closeDatabase,
   shutdownServer,

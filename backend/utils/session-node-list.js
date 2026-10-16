@@ -58,11 +58,19 @@ function dedupeRegistryOverCustomNodes(nodes) {
   });
 }
 
+function namesAreExact(a, b) {
+  const left = String(a || '').trim().toLowerCase();
+  const right = String(b || '').trim().toLowerCase();
+  return left !== '' && left === right;
+}
+
 function filterSessionExcludedNodes(nodes, excludedIds, excludedNameKeys = null) {
   if (!excludedIds?.size && !excludedNameKeys?.size) return nodes;
   return nodes.filter((n) => {
     if (excludedIds?.has(String(n.id))) return false;
-    if (excludedNameKeys?.size) {
+    // A registry row is hidden only when that exact id was removed.
+    // UTIL-OS3 must stay when UTIL_OS3 was the one removed.
+    if (excludedNameKeys?.size && !isRegistrySyntheticId(n.id)) {
       const key = normalizeNodeNameKey(n.node_name);
       if (key && excludedNameKeys.has(key)) return false;
     }
@@ -89,6 +97,7 @@ module.exports = {
   ID_WORKSTATION,
   ID_CONTROLLER,
   normalizeNodeNameKey,
+  namesAreExact,
   normalizeWorkstationNodeTypes,
   dedupeRegistryOverCustomNodes,
   filterSessionExcludedNodes,

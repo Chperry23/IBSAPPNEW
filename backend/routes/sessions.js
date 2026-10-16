@@ -11,6 +11,7 @@ const { generateRiskAssessment } = require('../utils/risk-assessment');
 const { getDefaultPerformanceType } = require('../utils/controllerType');
 const {
   finalizeNodesForReport,
+  namesAreExact,
   normalizeNodeNameKey,
 } = require('../utils/session-node-list');
 const { syncFieldsForInsert, softDeleteSyncRow } = require('../utils/sync-write-helper');
@@ -199,7 +200,6 @@ async function excludeNodeAndNameSiblings(sessionId, nodeId, hint = {}) {
 
   if (nodeName && String(nodeName).trim()) {
     const name = String(nodeName).trim();
-    const nameKey = normalizeNodeNameKey(name);
 
     // Soft-delete any other maintenance rows with the same normalized name
     const activeRows = await db.prepare(
@@ -208,7 +208,7 @@ async function excludeNodeAndNameSiblings(sessionId, nodeId, hint = {}) {
     ).all([sessionId]);
     for (const row of activeRows) {
       if (Number(row.node_id) === Number(nodeId)) continue;
-      if (normalizeNodeNameKey(row.node_name) === nameKey) {
+      if (namesAreExact(row.node_name, name)) {
         await touch(
           row.node_id,
           row.node_name || name,
@@ -226,29 +226,29 @@ async function excludeNodeAndNameSiblings(sessionId, nodeId, hint = {}) {
       const ws = await db.prepare(
         `SELECT id, name FROM sys_workstations WHERE customer_id = ? AND COALESCE(deleted,0)!=1`
       ).all([customerId]);
-      ws.filter((r) => normalizeNodeNameKey(r.name) === nameKey)
+      ws.filter((r) => namesAreExact(r.name, name))
         .forEach((r) => siblingIds.add(ID_WORKSTATION + r.id));
       const ctrl = await db.prepare(
         `SELECT id, name FROM sys_controllers WHERE customer_id = ? AND COALESCE(deleted,0)!=1`
       ).all([customerId]);
-      ctrl.filter((r) => normalizeNodeNameKey(r.name) === nameKey)
+      ctrl.filter((r) => namesAreExact(r.name, name))
         .forEach((r) => siblingIds.add(ID_CONTROLLER_BASE + r.id));
       const sw = await db.prepare(
         `SELECT id, name FROM sys_smart_switches WHERE customer_id = ? AND COALESCE(deleted,0)!=1`
       ).all([customerId]);
-      sw.filter((r) => normalizeNodeNameKey(r.name) === nameKey)
+      sw.filter((r) => namesAreExact(r.name, name))
         .forEach((r) => siblingIds.add(ID_SWITCH_BASE + r.id));
       const cioc = await db.prepare(
         `SELECT id, name FROM sys_charms_io_cards WHERE customer_id = ? AND COALESCE(deleted,0)!=1`
       ).all([customerId]);
-      cioc.filter((r) => normalizeNodeNameKey(r.name) === nameKey)
+      cioc.filter((r) => namesAreExact(r.name, name))
         .forEach((r) => siblingIds.add(ID_CIOC_BASE + r.id));
     }
     const customs = await db.prepare(
       `SELECT id, node_name FROM nodes WHERE COALESCE(deleted,0)!=1`
     ).all();
     customs
-      .filter((r) => normalizeNodeNameKey(r.node_name) === nameKey)
+      .filter((r) => namesAreExact(r.node_name, name))
       .forEach((r) => siblingIds.add(r.id));
 
     for (const sid of siblingIds) {
@@ -1924,14 +1924,13 @@ router.post('/:sessionId/session-node/:nodeId/restore', requireAuth, async (req,
 
     // Restore this node and any same-named tombstones (custom ↔ registry twins)
     if (nodeName && String(nodeName).trim()) {
-      const nameKey = normalizeNodeNameKey(nodeName);
       const tombstones = await db.prepare(`
         SELECT node_id, node_name FROM session_node_maintenance
         WHERE session_id = ? AND COALESCE(deleted, 0) = 1
       `).all([sessionId]);
       for (const row of tombstones) {
         const matchId = Number(row.node_id) === nid;
-        const matchName = normalizeNodeNameKey(row.node_name) === nameKey;
+        const matchName = namesAreExact(row.node_name, nodeName);
         if (!matchId && !matchName) continue;
         await db.prepare(`
           UPDATE session_node_maintenance

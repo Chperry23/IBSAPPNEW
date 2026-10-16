@@ -7,6 +7,29 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- 
+
+## [2.0.22] - 2026-10-16
+
+### Fixed
+- Completing a session, or setting it back to active, no longer clears the PM checklist, additional work, troubleshooting, or recommendations.
+- Uploading a system registry replaces that customer's current equipment. A machine already on file is updated when the name matches, including when the only difference is a hyphen or underscore, so its id and cabinet assignment stay. A machine that is not in the new file is removed from the live registry. New machines are added. Completed session snapshots are left as they are.
+- Switching to another program, such as a browser, no longer stops Cabinet PM. The app stops when the Cabinet PM window is closed.
+- Removing one computer from a session no longer removes a different computer whose name only differs by a hyphen or underscore.
+- After an update installs, Cabinet PM opens again on its own. The app still closes while setup replaces the program files.
+- Removing a controller, switch, workstation, or CIOC from a cabinet also clears that assignment.
+
+
+## [2.0.21] - 2026-10-13
+
+### Added
+- A completed cabinet on the session page can be marked uncomplete, which queues it for Upload.
+
+### Fixed
+- Generating a session, cabinet, or I&I report shows a loading window until the PDF is ready.
+
+
 ## [2.0.20] - 2026-10-09
 
 ### Fixed
@@ -168,7 +191,7 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 - UUID + soft-delete tombstones for synced tables
 - Customer import bundle (FHX/registry)
 
-[Unreleased]: https://github.com/Chperry23/IBSAPPNEW/compare/v2.0.19...develop
+[Unreleased]: https://github.com/Chperry23/IBSAPPNEW/compare/v2.0.22...develop
 [2.0.0]: https://github.com/Chperry23/IBSAPPNEW/releases/tag/v2.0.0
 [2.0.1]: https://github.com/Chperry23/IBSAPPNEW/compare/v2.0.0...v2.0.1
 [2.0.2]: https://github.com/Chperry23/IBSAPPNEW/compare/v2.0.1...v2.0.2
@@ -189,3 +212,5 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 [2.0.19]: https://github.com/Chperry23/IBSAPPNEW/compare/v2.0.18...v2.0.19
 [2.0.18]: https://github.com/Chperry23/IBSAPPNEW/compare/v2.0.17...v2.0.18
 [2.0.17]: https://github.com/Chperry23/IBSAPPNEW/compare/v2.0.16...v2.0.17
+[2.0.21]: https://github.com/Chperry23/IBSAPPNEW/compare/v2.0.20...v2.0.21
+[2.0.22]: https://github.com/Chperry23/IBSAPPNEW/compare/v2.0.21...v2.0.22

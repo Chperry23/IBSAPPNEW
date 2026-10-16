@@ -1230,6 +1230,52 @@ async function unassignNodeInSysTables(nodeId, nodeCategory) {
   return false;
 }
 
+/**
+ * The cabinet's saved controller, switch, and workstation lists are the assignment.
+ * Anything still marked assigned to this cabinet but missing from those lists is cleared.
+ * A missing list is left alone. An empty list clears that kind of equipment.
+ */
+async function syncCabinetAssignments(cabinetId, lists = {}) {
+  const specs = [
+    { list: lists.controllers, tables: ['sys_controllers', 'sys_charms_io_cards'] },
+    { list: lists.workstations, tables: ['sys_workstations'] },
+    { list: lists.network_equipment, tables: ['sys_smart_switches'] },
+  ];
+  let cleared = 0;
+  for (const spec of specs) {
+    if (!Array.isArray(spec.list)) continue;
+    const keep = new Set();
+    for (const item of spec.list) {
+      if (!item?.node_id) continue;
+      const category = item.node_category || null;
+      await assignNodeInSysTables(item.node_id, cabinetId, category);
+      const { category: resolved } = resolveRegistryRowId(item.node_id, category);
+      const table = getSysTable(resolved || category);
+      const rawIds = assignmentIds(item.node_id, category);
+      if (table && spec.tables.includes(table)) {
+        for (const rawId of rawIds) keep.add(`${table}:${rawId}`);
+      } else {
+        for (const specTable of spec.tables) {
+          for (const rawId of rawIds) keep.add(`${specTable}:${rawId}`);
+        }
+      }
+    }
+    for (const table of spec.tables) {
+      const rows = await db.prepare(
+        `SELECT id FROM ${table} WHERE assigned_cabinet_id = ?`
+      ).all([cabinetId]);
+      for (const row of rows) {
+        if (keep.has(`${table}:${row.id}`)) continue;
+        if (await writeNodeAssignment(table, row.id, null)) cleared += 1;
+      }
+    }
+  }
+  if (cleared) {
+    console.log(`[CABINETS] Cleared ${cleared} equipment assignment(s) no longer on cabinet ${cabinetId}`);
+  }
+  return cleared;
+}
+
 // Assign node to cabinet
 router.post('/api/nodes/:nodeId/assign', requireAuth, async (req, res) => {
   const nodeId = req.params.nodeId;
@@ -1391,4 +1437,5 @@ router.delete('/api/nodes/:nodeId', requireAuth, async (req, res) => {
 });
 
 module.exports = router;
+module.exports.syncCabinetAssignments = syncCabinetAssignments;
 

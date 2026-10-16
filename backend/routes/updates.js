@@ -243,6 +243,51 @@ router.get('/api/updates/check', requireAuth, async (req, res) => {
 });
 
 /**
+ * The installer has to replace CabinetPM.exe, so this process must exit.
+ * This helper is detached and starts the installed app after setup exits.
+ */
+function scheduleRelaunchAfterInstaller(installerPid) {
+  if (process.platform !== 'win32') return;
+  const pid = Number(installerPid);
+  if (!Number.isInteger(pid) || pid <= 0) return;
+  const root = process.env.SystemRoot || 'C:\\Windows';
+  const ps = path.join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const tmpDir = path.join(require('os').tmpdir(), 'CabinetPM-updates');
+  fs.mkdirSync(tmpDir, { recursive: true });
+  const scriptPath = path.join(tmpDir, `relaunch-${pid}.ps1`);
+  const script = `
+$ErrorActionPreference = 'SilentlyContinue'
+Wait-Process -Id ${pid} -Timeout 900
+$deadline = (Get-Date).AddMinutes(15)
+do {
+  $busy = Get-Process | Where-Object { $_.ProcessName -like 'CabinetPM-Setup*' }
+  if (-not $busy) { break }
+  Start-Sleep -Seconds 2
+} while ((Get-Date) -lt $deadline)
+Start-Sleep -Seconds 3
+$vbs = Join-Path $env:LOCALAPPDATA 'Programs\\CabinetPM\\Launch-CabinetPM.vbs'
+$exe = Join-Path $env:LOCALAPPDATA 'Programs\\CabinetPM\\CabinetPM.exe'
+if (Test-Path -LiteralPath $vbs) {
+  Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\\wscript.exe') -ArgumentList $vbs
+} elseif (Test-Path -LiteralPath $exe) {
+  Start-Process -FilePath $exe
+}
+`;
+  fs.writeFileSync(scriptPath, script, 'utf8');
+  const helper = spawn(ps, [
+    '-NoProfile',
+    '-WindowStyle', 'Hidden',
+    '-ExecutionPolicy', 'Bypass',
+    '-File', scriptPath,
+  ], {
+    detached: true,
+    stdio: 'ignore',
+    windowsHide: true,
+  });
+  helper.unref();
+}
+
+/**
  * POST /api/updates/apply — download installer to temp and launch quiet upgrade.
  * Body: { installerUrl?: string }
  * Does not modify AppData DB.
@@ -288,24 +333,34 @@ router.post('/api/updates/apply', requireAuth, async (req, res) => {
       fs.writeFileSync(dest, Buffer.from(await r.arrayBuffer()));
     }
 
-    // Inno Setup quiet upgrade flags — DB stays in AppData
+    // Inno Setup quiet upgrade flags — DB stays in AppData.
+    // /NORESTART means do not reboot Windows. Cabinet PM still has to close so
+    // the new exe can be copied, then a detached helper opens it again.
     const child = spawn(dest, ['/VERYSILENT', '/NORESTART', '/SUPPRESSMSGBOXES'], {
       detached: true,
       stdio: 'ignore',
       windowsHide: true,
     });
     child.unref();
+    scheduleRelaunchAfterInstaller(child.pid);
 
     const payload = {
       ok: true,
       version: feed.feed?.version || null,
       message:
-        'Update downloaded successfully. The installer is starting now. Cabinet PM will close in a few seconds — when setup finishes, reopen it from the desktop shortcut.',
+        'Update downloaded. Cabinet PM will close to install it, then open again when setup finishes.',
       installer: dest,
     };
     res.json(payload);
     // Let the tablet receive JSON before exit (Inno needs this process to release files).
-    setTimeout(() => process.exit(0), 6000);
+    setTimeout(() => {
+      const requestAppExit = req.app?.locals?.requestAppExit;
+      if (typeof requestAppExit === 'function') {
+        requestAppExit('update');
+        return;
+      }
+      process.exit(0);
+    }, 6000);
   } catch (e) {
     res.status(500).json({ ok: false, error: e.message });
   }

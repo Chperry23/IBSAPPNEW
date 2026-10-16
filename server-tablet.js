@@ -365,15 +365,26 @@ function armAppLifetime(server) {
     const {
         createHeartbeatWatch,
         shutdownServer,
+        shouldQuitWhenHeartbeatStops,
     } = require('./backend/utils/app-lifetime');
-    const { launchAppWindow, stopAppBrowser, focusAppWindow } = require('./backend/utils/app-window');
+    const { launchAppWindow, stopAppBrowser, focusAppWindow, appWindowIsOpen } = require('./backend/utils/app-window');
 
     let shuttingDown = false;
     let browserHandle = null;
     const profileDir = path.join(dataDir, 'app-browser');
     const appUrl = `http://localhost:${PORT}`;
     const watch = createHeartbeatWatch({
-        onQuiet: () => requestAppExit('window closed'),
+        onQuiet: () => {
+            appWindowIsOpen().then((open) => {
+                if (!shouldQuitWhenHeartbeatStops(open)) {
+                    watch.note();
+                    return;
+                }
+                requestAppExit('window closed');
+            }).catch(() => {
+                watch.note();
+            });
+        },
     });
     app.locals.noteHeartbeat = () => watch.note();
 
@@ -392,7 +403,10 @@ function armAppLifetime(server) {
                 return;
             }
             if (browserHandle && browserHandle.child !== launched.child) return;
-            requestAppExit('window closed');
+            appWindowIsOpen().then((open) => {
+                if (!shouldQuitWhenHeartbeatStops(open)) return;
+                requestAppExit('window closed');
+            }).catch(() => {});
         });
         launched.child.on('error', (err) => {
             console.warn('  App window error:', err.message);

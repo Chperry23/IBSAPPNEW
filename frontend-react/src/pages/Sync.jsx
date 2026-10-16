@@ -465,7 +465,7 @@ export default function Sync() {
       setUpdateInstallPhase('success');
       setUpdateInstallDetail(
         message ||
-          'Update downloaded. The installer is running — this window will close shortly. Reopen Cabinet PM from the desktop shortcut when setup finishes.'
+          'Update downloaded. Cabinet PM will close to install it, then open again when setup finishes.'
       );
       soundSystem.playSuccess();
     };
@@ -484,7 +484,7 @@ export default function Sync() {
       // Server often exits right after responding; connection drop can still mean success.
       if (targetVersion) {
         finishSuccess(
-          'Update is installing. If Cabinet PM closes, reopen it from the desktop shortcut when setup finishes.'
+          'Update is installing. Cabinet PM will close, then open again when setup finishes.'
         );
         return;
       }

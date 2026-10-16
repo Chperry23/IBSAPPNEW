@@ -5,6 +5,7 @@ const requireAuth = require('../middleware/auth');
 const xml2js = require('xml2js');
 const { randomUUID } = require('crypto');
 const { resolveRegistryImportName } = require('../utils/registry-name');
+const { pickRegistryRow, idsToRetire } = require('../utils/registry-replace');
 const { bumpRegistryVersion, markCustomerRegistryForSync } = require('../utils/registry-version');
 const { recordChangeForRow } = require('../utils/change-journal');
 const { softDeleteSyncRow } = require('../utils/sync-write-helper');
@@ -360,31 +361,92 @@ async function performSystemRegistryImport(customerId, xmlData) {
       return Array.isArray(v) ? v : [v];
     };
     
-    // Helper: upsert that preserves assigned_cabinet_id and assigned_at
-    async function upsertPreservingAssignment(table, customerId, name, dataFields, dataValues) {
-      const existing = await db.prepare(
-        `SELECT * FROM ${table} WHERE customer_id = ? AND name = ? AND COALESCE(deleted, 0) != 1`
-      ).get([customerId, name]);
+    const REGISTRY_SCREEN_BASE = {
+      sys_workstations: 1000000,
+      sys_controllers: 2000000,
+      sys_smart_switches: 3000000,
+      sys_charms_io_cards: 4000000,
+    };
+
+    async function openReplaceBook(table) {
+      const rows = await db.prepare(
+        `SELECT id, name, assigned_cabinet_id FROM ${table}
+         WHERE customer_id = ? AND COALESCE(deleted, 0) != 1`
+      ).all([customerId]);
+      return { table, rows, claimed: new Set(), kept: new Set(), used: false };
+    }
+
+    async function renameOpenMaintenance(table, rawId, newName) {
+      const base = REGISTRY_SCREEN_BASE[table];
+      if (!base || rawId == null) return;
+      await db.prepare(
+        `UPDATE session_node_maintenance
+         SET node_name = ?, synced = 0, updated_at = CURRENT_TIMESTAMP
+         WHERE node_id = ?
+           AND COALESCE(deleted, 0) != 1
+           AND session_id IN (SELECT id FROM sessions WHERE customer_id = ?)`
+      ).run([newName, base + Number(rawId), customerId]);
+    }
+
+    // Upsert by exact name, or by the same name with different punctuation.
+    // Rows left out of the file are soft-deleted after the section is imported.
+    // Completed-session snapshots live in session_node_snapshots and are not changed.
+    async function upsertPreservingAssignment(book, name, dataFields, dataValues) {
+      book.used = true;
+      const existing = pickRegistryRow(book.rows, name, book.claimed);
 
       if (existing) {
-        const setClauses = dataFields.map((f) => `${f} = ?`).join(', ');
+        const previousName = existing.name;
+        book.claimed.add(String(existing.id));
+        book.kept.add(String(existing.id));
+        const setClauses = ['name = ?', ...dataFields.map((f) => `${f} = ?`)].join(', ');
         await db.prepare(
-          `UPDATE ${table} SET ${setClauses}, synced = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?`
-        ).run([...dataValues, existing.id]);
+          `UPDATE ${book.table} SET ${setClauses}, synced = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?`
+        ).run([name, ...dataValues, existing.id]);
+        existing.name = name;
+        if (String(previousName) !== String(name)) {
+          await renameOpenMaintenance(book.table, existing.id, name);
+        }
         return 'updated';
       }
 
       const uuid = randomUUID();
       const allFields = ['customer_id', 'name', ...dataFields, 'uuid', 'synced', 'deleted'];
       const placeholders = allFields.map(() => '?').join(', ');
-      await db.prepare(
-        `INSERT INTO ${table} (${allFields.join(', ')}, updated_at) VALUES (${placeholders}, CURRENT_TIMESTAMP)`
+      const inserted = await db.prepare(
+        `INSERT INTO ${book.table} (${allFields.join(', ')}, updated_at) VALUES (${placeholders}, CURRENT_TIMESTAMP)`
       ).run([customerId, name, ...dataValues, uuid, 0, 0]);
+      const id = inserted.lastInsertRowid;
+      book.rows.push({ id, name, assigned_cabinet_id: null });
+      book.claimed.add(String(id));
+      book.kept.add(String(id));
       return 'created';
+    }
+
+    async function retireMissing(book) {
+      if (!book?.used) return 0;
+      const staleIds = idsToRetire(book.rows, book.kept);
+      let removed = 0;
+      for (const id of staleIds) {
+        const ok = await softDeleteSyncRow(db, book.table, id);
+        if (ok) removed += 1;
+      }
+      if (removed > 0) {
+        console.log(
+          `🧹 [SYSTEM REGISTRY] Removed ${removed} ${book.table} row(s) that were not in this file. Session snapshots were not changed.`
+        );
+      }
+      return removed;
     }
 
     let newCount = 0;
     let updatedCount = 0;
+    let removedCount = 0;
+
+    const workstationBook = await openReplaceBook('sys_workstations');
+    const switchBook = await openReplaceBook('sys_smart_switches');
+    const controllerBook = await openReplaceBook('sys_controllers');
+    const ciocBook = await openReplaceBook('sys_charms_io_cards');
 
     // Parse Workstation table
     if (root.Workstation) {
@@ -403,7 +465,7 @@ async function performSystemRegistryImport(customerId, xmlData) {
             continue;
           }
 
-          const result = await upsertPreservingAssignment('sys_workstations', customerId, wsName,
+          const result = await upsertPreservingAssignment(workstationBook, wsName,
             ['model', 'type', 'redundant', 'software_revision', 'dv_hotfixes', 'os_name', 'ms_office_installed', 'terminal_server', 'domain_controller', 'iddc', 'dell_service_tag_number', 'computer_model', 'bios_version', 'memory'],
             [getField(ws, 'Model'), getField(ws, 'Type'), getField(ws, 'Redundant'), getField(ws, 'SoftwareRevision'), getField(ws, 'DVHotFixes'), getField(ws, 'OSName'), getField(ws, 'MSOfficeInstalled'), getField(ws, 'TerminalServer'), getField(ws, 'DomainController'), getField(ws, 'IDDC'), getField(ws, 'DellServiceTagNumber'), getField(ws, 'ComputerModel'), getField(ws, 'BIOSVersion'), getField(ws, 'Memory')]
           );
@@ -414,6 +476,7 @@ async function performSystemRegistryImport(customerId, xmlData) {
         }
       }
     }
+    removedCount += await retireMissing(workstationBook);
     
     // Parse SmartSwitch table
     if (root.SmartSwitch) {
@@ -432,7 +495,7 @@ async function performSystemRegistryImport(customerId, xmlData) {
             continue;
           }
 
-          const result = await upsertPreservingAssignment('sys_smart_switches', customerId, swName,
+          const result = await upsertPreservingAssignment(switchBook, swName,
             ['model', 'software_revision', 'hardware_revision', 'serial_number'],
             [getField(sw, 'Model'), getField(sw, 'SoftwareRevision'), getField(sw, 'HardwareRevision'), getField(sw, 'SerialNumber')]
           );
@@ -443,6 +506,7 @@ async function performSystemRegistryImport(customerId, xmlData) {
         }
       }
     }
+    removedCount += await retireMissing(switchBook);
     
     // Parse IODevice table
     if (root.IODevice) {
@@ -550,7 +614,7 @@ async function performSystemRegistryImport(customerId, xmlData) {
             continue;
           }
 
-          const result = await upsertPreservingAssignment('sys_controllers', customerId, ctrlName,
+          const result = await upsertPreservingAssignment(controllerBook, ctrlName,
             ['model', 'software_revision', 'hardware_revision', 'serial_number', 'controller_free_memory', 'redundant', 'partner_model', 'partner_software_revision', 'partner_hardware_revision', 'partner_serial_number'],
             [getField(ctrl, 'Model'), getField(ctrl, 'SoftwareRevision'), getField(ctrl, 'HardwareRevision'), getField(ctrl, 'SerialNumber'), getField(ctrl, 'ControllerFreeMemory'), getField(ctrl, 'Redundant'), getField(ctrl, 'PartnerModel'), getField(ctrl, 'PartnerSoftwareRevision'), getField(ctrl, 'PartnerHardwareRevision'), getField(ctrl, 'PartnerSerialNumber')]
           );
@@ -588,8 +652,7 @@ async function performSystemRegistryImport(customerId, xmlData) {
             continue;
           }
           const result = await upsertPreservingAssignment(
-            'sys_controllers',
-            customerId,
+            controllerBook,
             ctrlName,
             [
               'model', 'software_revision', 'hardware_revision', 'serial_number',
@@ -630,6 +693,7 @@ async function performSystemRegistryImport(customerId, xmlData) {
       'localSafetyNetworkBridges',
       'Local Safety Network bridges'
     );
+    removedCount += await retireMissing(controllerBook);
     
     // Charms I/O cards + CHARMs Smart Logic Solvers (SIS) — same table + nested Charm import
     const charmsCardSources = [
@@ -676,7 +740,7 @@ async function performSystemRegistryImport(customerId, xmlData) {
             continue;
           }
 
-          const result = await upsertPreservingAssignment('sys_charms_io_cards', customerId, ciocName,
+          const result = await upsertPreservingAssignment(ciocBook, ciocName,
             ['model', 'software_revision', 'hardware_revision', 'serial_number', 'redundant', 'partner_model', 'partner_software_revision', 'partner_hardware_revision', 'partner_serial_number'],
             [getField(card, 'Model'), getField(card, 'SoftwareRevision'), getField(card, 'HardwareRevision'), getField(card, 'SerialNumber'), getField(card, 'Redundant'), getField(card, 'PartnerModel'), getField(card, 'PartnerSoftwareRevision'), getField(card, 'PartnerHardwareRevision'), getField(card, 'PartnerSerialNumber')]
           );
@@ -779,6 +843,7 @@ async function performSystemRegistryImport(customerId, xmlData) {
         }
       }
     }
+    removedCount += await retireMissing(ciocBook);
     
     // After all CIOC/Charm inserts: repair any NULL ids caused by the TEXT column
     // migration removing AUTOINCREMENT. Assign ROWID so every record has a stable id.
@@ -852,7 +917,7 @@ async function performSystemRegistryImport(customerId, xmlData) {
 
     console.log('✅ [SYSTEM REGISTRY] Import completed successfully');
     console.log('✅ [SYSTEM REGISTRY] Stats:', JSON.stringify(stats, null, 2));
-    console.log(`✅ [SYSTEM REGISTRY] New: ${newCount}, Updated: ${updatedCount}`);
+    console.log(`✅ [SYSTEM REGISTRY] New: ${newCount}, Updated: ${updatedCount}, Removed: ${removedCount}`);
     console.log('💡 [SYSTEM REGISTRY] PM Sessions will now read directly from System Registry tables');
 
     await bumpRegistryVersion(db, customerId);
@@ -869,6 +934,7 @@ async function performSystemRegistryImport(customerId, xmlData) {
         stats,
         newCount,
         updatedCount,
+        removedCount,
       },
     };
   } catch (error) {

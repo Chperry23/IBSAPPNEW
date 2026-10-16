@@ -9,6 +9,7 @@ const { generatePDFHtml } = require('../services/pdf/cabinetReport');
 
 const logger = new Logger('Cabinets');
 const { syncFieldsForInsert, softDeleteSyncRow } = require('../utils/sync-write-helper');
+const { syncCabinetAssignments } = require('./nodes');
 
 // Helper function to check if session is completed
 async function isSessionCompleted(sessionId) {
@@ -368,6 +369,12 @@ router.put('/:cabinetId', requireAuth, async (req, res) => {
     if (result.changes === 0) {
       return res.status(404).json({ error: 'Cabinet not found' });
     }
+
+    await syncCabinetAssignments(cabinetId, {
+      controllers: updateData.controllers,
+      workstations: updateData.workstations,
+      network_equipment: updateData.network_equipment,
+    });
     
     res.json({ success: true, message: 'Cabinet data saved successfully' });
   } catch (error) {

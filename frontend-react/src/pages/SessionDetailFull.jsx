@@ -23,6 +23,7 @@ import PMNotes from '../components/PMNotes';
 import NodeMaintenance from '../components/NodeMaintenance';
 import DiagnosticsAdvanced from '../components/DiagnosticsAdvanced';
 import SessionLaborTimer from '../components/SessionLaborTimer';
+import ReportLoadingModal from '../components/ReportLoadingModal';
 
 export default function SessionDetailFull() {
   const { id } = useParams();
@@ -38,6 +39,8 @@ export default function SessionDetailFull() {
   const [showAddRackModal, setShowAddRackModal] = useState(false);
   const [isRackType, setIsRackType] = useState(false);
   const [message, setMessage] = useState(null);
+  const [reportOpen, setReportOpen] = useState(false);
+  const [reportError, setReportError] = useState('');
   const [searchTerm, setSearchTerm] = useState('');
   const [sortBy, setSortBy] = useState('location');
   const [locations, setLocations] = useState([]);
@@ -218,36 +221,42 @@ export default function SessionDetailFull() {
   };
 
   const handleGeneratePDF = async () => {
+    if (reportOpen && !reportError) return;
+    setReportError('');
+    setReportOpen(true);
     try {
-      showMessage('Generating PDF report...', 'info');
       const result = await api.generateSessionPDF(id);
       if (result.success) {
         soundSystem.playSuccess();
         showMessage('PDF downloaded successfully!', 'success');
+        setReportOpen(false);
       } else {
         soundSystem.playError();
-        showMessage(result.error || 'Error generating PDF', 'error');
+        setReportError(result.error || 'Could not generate the report');
       }
     } catch (error) {
       soundSystem.playError();
-      showMessage('Error generating PDF', 'error');
+      setReportError('Could not generate the report');
     }
   };
 
   const handleExportAllPDFs = async () => {
+    if (reportOpen && !reportError) return;
+    setReportError('');
+    setReportOpen(true);
     try {
-      showMessage('Generating full session report (cabinets + diagnostics + notes)...', 'info');
       const result = await api.generateSessionPDF(id);
       if (result.success) {
         soundSystem.playSuccess();
         showMessage('Full session PDF downloaded!', 'success');
+        setReportOpen(false);
       } else {
         soundSystem.playError();
-        showMessage(result.error || 'Failed to generate PDF', 'error');
+        setReportError(result.error || 'Could not generate the report');
       }
     } catch (error) {
       soundSystem.playError();
-      showMessage('Error generating PDF', 'error');
+      setReportError('Could not generate the report');
     }
   };
 
@@ -579,6 +588,16 @@ export default function SessionDetailFull() {
 
   return (
     <Layout>
+      <ReportLoadingModal
+        open={reportOpen}
+        title="Generating session report"
+        detail="Cabinets, diagnostics, and notes. A large session can take a minute."
+        error={reportError}
+        onClose={() => {
+          setReportOpen(false);
+          setReportError('');
+        }}
+      />
       <div className="breadcrumb">
         {customer && (
           <>
@@ -638,6 +657,7 @@ export default function SessionDetailFull() {
               onClick={handleExportAllPDFs}
               className="btn btn-secondary"
               title="Download full session report"
+              disabled={reportOpen && !reportError}
             >
               <FileText className="h-4 w-4" aria-hidden />
               Report PDF
@@ -1111,7 +1131,10 @@ export default function SessionDetailFull() {
                                       <button
                                         onClick={async () => {
                                           try {
-                                            await api.markCabinetComplete(cabinet.id);
+                                            const result = await api.markCabinetComplete(cabinet.id);
+                                            if (result && result.success === false) {
+                                              throw new Error(result.error || 'Failed to mark cabinet complete');
+                                            }
                                             soundSystem.playSuccess();
                                             showMessage('Cabinet marked complete', 'success');
                                             loadSessionData();
@@ -1124,6 +1147,28 @@ export default function SessionDetailFull() {
                                         title="Mark this cabinet as completed"
                                       >
                                         ✓ Complete
+                                      </button>
+                                    )}
+                                    {session.status !== 'completed' && cabinet.status === 'completed' && (
+                                      <button
+                                        onClick={async () => {
+                                          try {
+                                            const result = await api.uncompleteCabinet(cabinet.id);
+                                            if (result && result.success === false) {
+                                              throw new Error(result.error || 'Failed to uncomplete cabinet');
+                                            }
+                                            soundSystem.playSuccess();
+                                            showMessage('Cabinet uncompleted', 'success');
+                                            loadSessionData();
+                                          } catch (err) {
+                                            soundSystem.playError();
+                                            showMessage(err?.error || err?.message || 'Failed to uncomplete cabinet', 'error');
+                                          }
+                                        }}
+                                        className="flex-1 btn btn-secondary text-sm py-2"
+                                        title="Clear the checkmark and queue it for Upload"
+                                      >
+                                        Uncomplete
                                       </button>
                                     )}
                                   </div>

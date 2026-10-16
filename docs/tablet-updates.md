@@ -40,7 +40,7 @@ CABINET_PM_UPDATE_URL=https://raw.githubusercontent.com/ORG/REPO/main/updates
 
 ## What the tablet does
 
-When the tablet is online it checks the feed on startup (banner) and again on the Sync page (including after a successful cloud sync). If a newer version is listed, **Install update** downloads the setup exe and runs Inno Setup quietly (`/VERYSILENT`). Cabinet PM closes so the installer can replace files. Reopen the app when the installer finishes. The AppData database is not replaced.
+When the tablet is online it checks the feed on startup (banner) and again on the Sync page (including after a successful cloud sync). If a newer version is listed, **Install update** downloads the setup exe and runs Inno Setup quietly (`/VERYSILENT`). Cabinet PM closes so the installer can replace files, then opens again when setup finishes. The AppData database is not replaced.
 
 Offline or a missing feed is a quiet skip — work continues.
 

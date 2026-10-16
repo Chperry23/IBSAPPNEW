@@ -3,6 +3,7 @@ import { useParams, useNavigate, Link } from 'react-router-dom';
 import Layout from '../components/Layout';
 import api from '../services/api';
 import soundSystem from '../utils/sounds';
+import ReportLoadingModal from '../components/ReportLoadingModal';
 
 export default function IISession() {
   const { id } = useParams();
@@ -15,6 +16,8 @@ export default function IISession() {
   const [showNewDocumentModal, setShowNewDocumentModal] = useState(false);
   const [showHeaderModal, setShowHeaderModal] = useState(false);
   const [applyingInitials, setApplyingInitials] = useState(false);
+  const [reportOpen, setReportOpen] = useState(false);
+  const [reportError, setReportError] = useState('');
 
   useEffect(() => {
     loadSessionData();
@@ -136,9 +139,10 @@ export default function IISession() {
   };
 
   const handleExportPDF = async () => {
+    if (reportOpen && !reportError) return;
+    setReportError('');
+    setReportOpen(true);
     try {
-      showMessage('Generating I&I PDF reports for all cabinets...', 'info');
-      
       const response = await fetch(`/api/sessions/${id}/export-all-ii-pdfs`, {
         method: 'POST',
       });
@@ -155,14 +159,15 @@ export default function IISession() {
         window.URL.revokeObjectURL(url);
         document.body.removeChild(a);
         soundSystem.playSuccess();
-        showMessage('✅ I&I PDF generated and downloaded successfully!', 'success');
+        showMessage('I&I PDF generated and downloaded successfully', 'success');
+        setReportOpen(false);
       } else {
         soundSystem.playError();
-        showMessage('Error generating PDF', 'error');
+        setReportError('Could not generate the I&I report');
       }
     } catch (error) {
       soundSystem.playError();
-      showMessage('Error generating PDF: ' + error.message, 'error');
+      setReportError(error.message || 'Could not generate the I&I report');
     }
   };
 
@@ -191,6 +196,16 @@ export default function IISession() {
 
   return (
     <Layout>
+      <ReportLoadingModal
+        open={reportOpen}
+        title="Generating I&I report"
+        detail="Building the I&I PDF for the cabinets in this session."
+        error={reportError}
+        onClose={() => {
+          setReportOpen(false);
+          setReportError('');
+        }}
+      />
       {/* Breadcrumb */}
       <div className="mb-6 text-sm text-gray-400">
         <Link to="/customers" className="hover:text-gray-200">Customers</Link>
@@ -241,7 +256,7 @@ export default function IISession() {
           <button
             onClick={handleExportPDF}
             className="btn btn-warning"
-            disabled={documents.length === 0}
+            disabled={documents.length === 0 || (reportOpen && !reportError)}
           >
             📄 Export PDF Report
           </button>

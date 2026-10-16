@@ -37,6 +37,26 @@ function assertAppProfile(profileDir) {
   return norm;
 }
 
+function appWindowIsOpen() {
+  if (process.platform !== 'win32') return Promise.resolve(false);
+  const command = `
+$wins = Get-Process chrome, msedge -ErrorAction SilentlyContinue |
+  Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -eq 'Cabinet PM' }
+if ($wins) { 'open' }
+`;
+  return new Promise((resolve) => {
+    execFile(
+      systemExe('powershell.exe'),
+      ['-NoProfile', '-Command', command],
+      { timeout: 15000, windowsHide: true },
+      (err, stdout) => {
+        if (err) return resolve(null);
+        resolve(String(stdout || '').includes('open'));
+      }
+    );
+  });
+}
+
 function focusAppWindow(profileDir) {
   if (process.platform !== 'win32') return Promise.resolve(false);
   assertAppProfile(profileDir);
@@ -158,6 +178,7 @@ async function stopAppBrowser({ child, profileDir } = {}) {
 module.exports = {
   appWindowArgs,
   assertAppProfile,
+  appWindowIsOpen,
   focusAppWindow,
   launchAppWindow,
   listProfilePids,
