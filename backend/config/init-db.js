@@ -1584,6 +1584,7 @@ function initializeDatabase() {
       console.log('✅ Database tables initialized successfully');
 
       installChangeLogTriggers()
+        .then(() => installSyncLookupIndexes())
         .then(() => migrateSessionNodeMaintenanceHasIoErrors())
         .then(() => migrateCabinetNamesIntoLocations())
         .then(() => backfillMissingSyncUuids())
@@ -1636,6 +1637,38 @@ async function migrateCabinetNamesIntoLocations() {
   }
 }
 
+/**
+ * Every downloaded change is looked up by uuid. Without these, each lookup scans
+ * the whole table (about 60 ms per row on a 120k-row sys_charms).
+ * Not UNIQUE: older databases can hold duplicate uuids.
+ */
+function installSyncLookupIndexes() {
+  const { SYNC_TABLES } = require('../services/sync-tables');
+  const indexes = SYNC_TABLES.map((table) => [`idx_${table}_uuid`, table, '(uuid)']);
+  indexes.push(
+    ['idx_session_node_maintenance_session_node', 'session_node_maintenance', '(session_id, node_id)'],
+    ['idx_session_diagnostics_session_card', 'session_diagnostics', '(session_id, controller_name, card_number)'],
+    ['idx_cabinets_pm_session_id', 'cabinets', '(pm_session_id)'],
+    ['idx_sessions_customer_id', 'sessions', '(customer_id)']
+  );
+  return new Promise((resolve) => {
+    const started = Date.now();
+    db.serialize(() => {
+      for (const [indexName, table, cols] of indexes) {
+        db.run(`CREATE INDEX IF NOT EXISTS ${indexName} ON ${table}${cols}`, (err) => {
+          if (err && !/no such table|no such column/i.test(err.message)) {
+            console.error(`❌ Error creating ${indexName}:`, err.message);
+          }
+        });
+      }
+      db.run('SELECT 1', () => {
+        console.log(`✅ Sync lookup indexes ready (${Date.now() - started}ms)`);
+        resolve();
+      });
+    });
+  });
+}
+
 /** SQLite triggers for change_log — must run after all synced tables exist */
 function installChangeLogTriggers() {
   const changeLogTables = [
@@ -1654,7 +1687,7 @@ function installChangeLogTriggers() {
         db.run(`DROP TRIGGER IF EXISTS trg_${tbl}_change_log_upd`);
         db.run(
           `CREATE TRIGGER IF NOT EXISTS trg_${tbl}_change_log_ins AFTER INSERT ON ${tbl}
-           WHEN NEW.uuid IS NOT NULL AND TRIM(NEW.uuid) != ''
+           WHEN NEW.uuid IS NOT NULL AND TRIM(NEW.uuid) != '' AND COALESCE(NEW.synced, 0) = 0
            BEGIN
              INSERT INTO change_log (table_name, row_uuid, operation, created_at)
              VALUES ('${tbl}', NEW.uuid, 'upsert', CURRENT_TIMESTAMP);

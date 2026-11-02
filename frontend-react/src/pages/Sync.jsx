@@ -4,35 +4,12 @@ import api from '../services/api';
 import soundSystem from '../utils/sounds';
 import { applyAppUpdate, checkAppUpdate, markPendingUpdateVersion } from '../utils/appUpdates';
 import { usePostUpdateExitCountdown } from '../utils/usePostUpdateExitCountdown';
-
-function describeSyncProgress(p) {
-  if (!p || p.phase === 'waiting' || p.phase === 'starting') return 'Starting…';
-  if (p.phase === 'prepare') return 'Preparing local changes to upload…';
-  if (p.phase === 'upload') return `Uploading chunk ${p.chunk || 1} of ${p.total || '?'}…`;
-  if (p.phase === 'commit') {
-    if (p.marked != null) {
-      return `Cloud save finished. Marking ${Number(p.marked).toLocaleString()} of ${Number(p.total || p.marked).toLocaleString()} local rows…`;
-    }
-    return 'Cloud save finished. Updating this tablet…';
-  }
-  if (p.phase === 'fetch') {
-    const saved = Number(p.pulled || 0).toLocaleString();
-    return Number(p.pulled || 0) > 0
-      ? `${saved} saved on this tablet. Asking the cloud for the next batch…`
-      : 'Connected. Asking the cloud for the first batch…';
-  }
-  if (p.phase === 'pull') {
-    const saved = Number(p.pulled || 0).toLocaleString();
-    if (p.batchTotal) {
-      return `Saving this batch… ${Number(p.batchSaved || 0).toLocaleString()} of ${Number(p.batchTotal).toLocaleString()} (${saved} total)`;
-    }
-    return `Downloading changes… ${saved} saved on this tablet`;
-  }
-  if (p.phase === 'registry') {
-    return `Downloading ${p.table || 'equipment'} (${p.tableIndex || 1}/${p.tableTotal || '?'})… ${Number(p.fetched || 0).toLocaleString()} rows`;
-  }
-  return 'Working…';
-}
+import {
+  describeSyncProgress,
+  describeSyncResult,
+  getActiveSync,
+  waitForActiveSync,
+} from '../utils/syncProgress';
 
 export default function Sync() {
   const [deviceInfo, setDeviceInfo] = useState(null);
@@ -41,6 +18,8 @@ export default function Sync() {
   const [syncing, setSyncing] = useState(false);
   const [syncProgressText, setSyncProgressText] = useState('');
   const [syncElapsed, setSyncElapsed] = useState(0);
+  const [syncStartedAt, setSyncStartedAt] = useState(null);
+  const [syncWindowHidden, setSyncWindowHidden] = useState(false);
   const [message, setMessage] = useState(null);
   const [loading, setLoading] = useState(false);
   const [syncMode, setSyncMode] = useState(null);
@@ -62,19 +41,55 @@ export default function Sync() {
   useEffect(() => {
     loadAllData();
     checkForUpdates({ quiet: true });
+    resumeRunningSync();
   }, []);
 
   useEffect(() => {
     if (!syncing) {
       setSyncElapsed(0);
+      setSyncStartedAt(null);
+      setSyncWindowHidden(false);
       return undefined;
     }
-    const started = Date.now();
-    const timer = setInterval(() => {
-      setSyncElapsed(Math.floor((Date.now() - started) / 1000));
-    }, 1000);
+    const started = syncStartedAt || Date.now();
+    const tick = () => setSyncElapsed(Math.max(0, Math.floor((Date.now() - started) / 1000)));
+    tick();
+    const timer = setInterval(tick, 1000);
     return () => clearInterval(timer);
-  }, [syncing]);
+  }, [syncing, syncStartedAt]);
+
+  /** A sync started earlier (on this page or before leaving it) keeps running; show it again. */
+  const followRunningSync = async () => {
+    const job = await waitForActiveSync((snapshot) => {
+      if (snapshot.startedAt && snapshot.now) {
+        setSyncStartedAt(Date.now() - (snapshot.now - snapshot.startedAt));
+      }
+      if (snapshot.running) setSyncProgressText(describeSyncProgress(snapshot.progress));
+    });
+    return job;
+  };
+
+  const resumeRunningSync = async () => {
+    let job;
+    try {
+      job = await getActiveSync();
+    } catch (_) {
+      return;
+    }
+    if (!job?.running) return;
+    setSyncing(true);
+    try {
+      const finished = await followRunningSync();
+      const summary = describeSyncResult(finished?.kind, finished?.result);
+      if (summary.ok) soundSystem.playSuccess();
+      else soundSystem.playError();
+      showMessage(summary.text, summary.ok ? 'success' : 'error');
+      await refreshStatus();
+    } finally {
+      setSyncing(false);
+      setSyncProgressText('');
+    }
+  };
 
   const loadAllData = async () => {
     loadDeviceInfo();
@@ -202,10 +217,17 @@ export default function Sync() {
       }
     }, 800);
     try {
-      return await api.request(endpoint, {
+      const result = await api.request(endpoint, {
         method: 'POST',
         body: JSON.stringify({ progressId }),
       });
+      if (result?.busy) {
+        clearInterval(timer);
+        showMessage('A sync is already running. Showing its progress...', 'info');
+        const job = await followRunningSync();
+        return job?.result || { success: false, error: 'The running sync did not report a result.' };
+      }
+      return result;
     } finally {
       clearInterval(timer);
     }
@@ -609,7 +631,22 @@ export default function Sync() {
         </div>
       )}
 
-      {syncing && (
+      {syncing && syncWindowHidden && (
+        <div className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-blue-700/50 bg-blue-950/60 px-4 py-3 text-sm text-blue-100">
+          <span>
+            Syncing in the background… {syncProgressText || 'Please wait...'} ({syncElapsed}s)
+          </span>
+          <button
+            type="button"
+            className="rounded-lg bg-blue-600 px-3 py-1.5 text-white hover:bg-blue-500"
+            onClick={() => setSyncWindowHidden(false)}
+          >
+            Show progress
+          </button>
+        </div>
+      )}
+
+      {syncing && !syncWindowHidden && (
         <div
           className="modal-backdrop modal-backdrop-priority"
           aria-modal="true"
@@ -623,7 +660,16 @@ export default function Sync() {
               {syncProgressText || message?.text || 'Please wait...'}
             </p>
             <p className="text-sm text-blue-300 mb-4">{syncElapsed}s elapsed</p>
-            <p className="text-sm text-gray-500">Do not leave this page until sync is complete.</p>
+            <p className="text-sm text-gray-500 mb-5">
+              You can minimize Cabinet PM or use other pages. Sync keeps running.
+            </p>
+            <button
+              type="button"
+              className="rounded-lg bg-gray-700 px-4 py-2 text-white hover:bg-gray-600"
+              onClick={() => setSyncWindowHidden(true)}
+            >
+              Keep working while it syncs
+            </button>
           </div>
         </div>
       )}

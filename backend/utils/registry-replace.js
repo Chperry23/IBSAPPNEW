@@ -40,8 +40,44 @@ function idsToRetire(rows, keptIds) {
     .map((row) => row.id);
 }
 
+function registryText(value) {
+  return value == null ? '' : String(value);
+}
+
+/** Blank and missing are the same; anything else must match exactly. */
+function registryValueUnchanged(stored, incoming) {
+  return registryText(stored) === registryText(incoming);
+}
+
+/**
+ * Pair incoming rows with stored rows that have exactly the same values.
+ * Matched stored rows are left alone (same uuid, nothing to upload).
+ * Duplicates are paired one for one.
+ */
+function matchRowsByValues(storedRows, incomingRows, fields) {
+  const keyOf = (row) => JSON.stringify(fields.map((f) => registryText(row[f])));
+  const pool = new Map();
+  for (const row of storedRows) {
+    const key = keyOf(row);
+    if (!pool.has(key)) pool.set(key, []);
+    pool.get(key).push(row);
+  }
+  const matched = [];
+  const toInsert = [];
+  for (const row of incomingRows) {
+    const bucket = pool.get(keyOf(row));
+    if (bucket && bucket.length) matched.push(bucket.shift());
+    else toInsert.push(row);
+  }
+  const toRetire = [];
+  for (const bucket of pool.values()) toRetire.push(...bucket);
+  return { matched, toInsert, toRetire };
+}
+
 module.exports = {
   normalizeRegistryNameKey,
   pickRegistryRow,
   idsToRetire,
+  registryValueUnchanged,
+  matchRowsByValues,
 };

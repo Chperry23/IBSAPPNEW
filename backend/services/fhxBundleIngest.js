@@ -3,8 +3,19 @@
 const XLSX = require('xlsx');
 const fs = require('fs');
 const path = require('path');
-const { randomUUID } = require('crypto');
 const { markCustomerRegistryForSync } = require('../utils/registry-version');
+const { replaceCustomerRows } = require('../utils/registry-rows');
+
+const FHX_IO_FIELDS = [
+  'bus_type', 'device_type', 'node', 'card', 'device_name', 'channel',
+  'fhx_description', 'fhx_enabled',
+];
+const FHX_CHARM_FIELDS = [
+  'charms_io_card_name', 'name', 'model', 'software_revision', 'hardware_revision', 'serial_number',
+  'fhx_dst', 'fhx_slot', 'fhx_channel', 'fhx_charm_definition', 'fhx_io_subsystem',
+  'fhx_charm_description', 'fhx_controller_assignment', 'fhx_redundant',
+  'fhx_channel_definition', 'fhx_channel_description', 'fhx_enabled',
+];
 
 function str(v) {
   if (v == null || v === '') return null;
@@ -83,56 +94,27 @@ async function ingestFhxBundleWorkbook(db, customerId, xlsxPath) {
     await db.prepare('DELETE FROM dv_di_modules WHERE customer_id = ?').run([customerId]);
     await db.prepare('DELETE FROM dv_do_modules WHERE customer_id = ?').run([customerId]);
 
-    await db.prepare('DELETE FROM sys_io_devices WHERE customer_id = ?').run([customerId]);
-    await db.prepare('DELETE FROM sys_charms WHERE customer_id = ?').run([customerId]);
-
-    const insIo = db.prepare(`
-      INSERT INTO sys_io_devices (
-        customer_id, bus_type, device_type, node, card, device_name, channel,
-        fhx_description, fhx_enabled,
-        uuid, synced, deleted, updated_at
-      ) VALUES (
-        ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, CURRENT_TIMESTAMP
-      )
-    `);
-
+    const ioRows = [];
     for (const r of sheetRows(wb, 'SIMPLE_IO')) {
       const dst = str(r.DST);
       const nodeName = str(r.Node);
       const descr = str(r.Description);
       if (!dst && !nodeName && !descr) continue;
-      await insIo.run([
-        customerId,
-        str(r.Type),
-        nodeName || '',
-        str(r['Card Slot']) != null ? String(r['Card Slot']) : '',
-        dst || descr || 'UNKNOWN',
-        str(r.Channel) != null ? String(r.Channel) : '',
-        descr,
-        str(r.Enabled),
-        randomUUID(),
-      ]);
+      ioRows.push({
+        bus_type: null,
+        device_type: str(r.Type),
+        node: nodeName || '',
+        card: str(r['Card Slot']) != null ? String(r['Card Slot']) : '',
+        device_name: dst || descr || 'UNKNOWN',
+        channel: str(r.Channel) != null ? String(r.Channel) : '',
+        fhx_description: descr,
+        fhx_enabled: str(r.Enabled),
+      });
       counts.simple_io++;
     }
+    await replaceCustomerRows(db, customerId, 'sys_io_devices', FHX_IO_FIELDS, ioRows);
 
-    const insCharm = db.prepare(`
-      INSERT INTO sys_charms (
-        customer_id, charms_io_card_name, name, model,
-        software_revision, hardware_revision, serial_number,
-        fhx_dst, fhx_slot, fhx_channel, fhx_charm_definition,
-        fhx_io_subsystem, fhx_charm_description, fhx_controller_assignment,
-        fhx_redundant, fhx_channel_definition, fhx_channel_description, fhx_enabled,
-        uuid, synced, deleted, updated_at
-      ) VALUES (
-        ?, ?, ?, ?,
-        NULL, NULL, NULL,
-        ?, ?, ?, ?,
-        ?, ?, ?,
-        ?, ?, ?, ?,
-        ?, 0, 0, CURRENT_TIMESTAMP
-      )
-    `);
-
+    const charmRows = [];
     for (const r of sheetRows(wb, 'CHARMS')) {
       const cioc = firstCharmStr(r, ['CIOC']);
       const dst = firstCharmStr(r, ['DST']);
@@ -154,26 +136,28 @@ async function ingestFhxBundleWorkbook(db, customerId, xlsxPath) {
       const name =
         dst || chDef || [cioc, slot, chan].filter(Boolean).join('/') || 'FHX_CHARM';
 
-      await insCharm.run([
-        customerId,
-        cioc,
+      charmRows.push({
+        charms_io_card_name: cioc,
         name,
-        chDef,
-        dst,
-        slot,
-        chan,
-        chDef,
-        ioSub,
-        chDesc,
-        ctrlAsg,
-        redundant,
-        chDefDefn,
-        chDefDescr,
-        enabled,
-        randomUUID(),
-      ]);
+        model: chDef,
+        software_revision: null,
+        hardware_revision: null,
+        serial_number: null,
+        fhx_dst: dst,
+        fhx_slot: slot,
+        fhx_channel: chan,
+        fhx_charm_definition: chDef,
+        fhx_io_subsystem: ioSub,
+        fhx_charm_description: chDesc,
+        fhx_controller_assignment: ctrlAsg,
+        fhx_redundant: redundant,
+        fhx_channel_definition: chDefDefn,
+        fhx_channel_description: chDefDescr,
+        fhx_enabled: enabled,
+      });
       counts.charms++;
     }
+    await replaceCustomerRows(db, customerId, 'sys_charms', FHX_CHARM_FIELDS, charmRows);
 
     const insMod = db.prepare(`
       INSERT INTO dv_modules (customer_id, module, area, description, assigned_controller, primary_control_display, faceplace_display, detail, type, module_type)

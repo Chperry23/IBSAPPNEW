@@ -4,7 +4,7 @@
  */
 const zlib = require('zlib');
 const { promisify } = require('util');
-const { SYNC_TABLES, REGISTRY_TABLES, PUSH_SKIP_TABLES } = require('./sync-tables');
+const { SYNC_TABLES, REGISTRY_TABLES, PUSH_SKIP_TABLES, STRING_ID_TABLES } = require('./sync-tables');
 const { localIsNewer } = require('../../sync-server/services/lww');
 const {
   markChangesSynced,
@@ -15,6 +15,7 @@ const {
 } = require('../utils/change-journal');
 const { backfillTableUuids, backfillStringIdTableUuids, backfillMissingSessionUuids } = require('../utils/ensure-row-uuid');
 const { markCustomerRegistryForSync } = require('../utils/registry-version');
+const { latestChangesOnly, payloadMatchesLocal } = require('../utils/sync-pull');
 const { repairEmptyRegistryNames } = require('../utils/registry-name');
 const {
   migrateCabinetNamesIntoLocations,
@@ -87,27 +88,34 @@ function logChunkUpload(chunkIndex, totalChunks, chunk) {
   console.log(`   📦 chunk ${chunkIndex + 1}/${totalChunks} (~${Math.round(bytes / 1024)} KB): ${parts || 'empty'}`);
 }
 
+/**
+ * Split rows into upload chunks of at most maxBytes of JSON.
+ * Sizes are added up per row; re-serializing the whole chunk for every row was quadratic.
+ */
 function chunkObject(obj, maxBytes) {
   const tables = { ...obj };
   const chunks = [];
   let current = {};
-
-  const sizeOf = (o) => Buffer.byteLength(JSON.stringify(o), 'utf8');
+  let currentBytes = 2; // {}
 
   for (const [table, rows] of Object.entries(tables)) {
     if (!rows?.length) continue;
-    let batch = [];
+    const keyBytes = Buffer.byteLength(JSON.stringify(table), 'utf8') + 4; // "t":[],
     for (const row of rows) {
-      const tryBatch = [...batch, row];
-      const tryTables = { ...current, [table]: tryBatch };
-      if (sizeOf(tryTables) > maxBytes && batch.length > 0) {
-        chunks.push({ ...current });
-        current = { [table]: [row] };
-        batch = [row];
-      } else {
-        batch = tryBatch;
-        current[table] = batch;
+      const rowBytes = Buffer.byteLength(JSON.stringify(row), 'utf8') + 1; // trailing comma
+      const startsTable = !current[table];
+      const addBytes = rowBytes + (startsTable ? keyBytes : 0);
+      if (currentBytes + addBytes > maxBytes && Object.keys(current).length > 0) {
+        chunks.push(current);
+        current = {};
+        currentBytes = 2;
       }
+      if (!current[table]) {
+        current[table] = [];
+        currentBytes += keyBytes;
+      }
+      current[table].push(row);
+      currentBytes += rowBytes;
     }
   }
   if (Object.keys(current).length > 0) chunks.push(current);
@@ -124,6 +132,16 @@ class SyncClient {
 
   isEnabled() {
     return !!this.baseUrl;
+  }
+
+  async tableColumns(tableName) {
+    if (this.legacy?.getTableColumnNames) return this.legacy.getTableColumnNames(tableName);
+    if (!this._columnCache) this._columnCache = new Map();
+    if (!this._columnCache.has(tableName)) {
+      const cols = await this.localDb.prepare(`PRAGMA table_info(${tableName})`).all([]);
+      this._columnCache.set(tableName, cols.map((c) => c.name));
+    }
+    return this._columnCache.get(tableName);
   }
 
   async getDeviceId() {
@@ -212,7 +230,10 @@ class SyncClient {
     return { tables, journalIds };
   }
 
-  /** Fix registry rows imported before sync-marking (missing uuid / still synced=1). */
+  /**
+   * Registry rows without a uuid were never uploaded: give them one and queue them.
+   * Rows that already have a uuid are left alone, so unchanged machines are not resent.
+   */
   async repairRegistryBeforePush() {
     const customerIds = new Set();
 
@@ -220,26 +241,11 @@ class SyncClient {
       const rows = await this.localDb
         .prepare(
           `SELECT DISTINCT customer_id as id FROM ${table}
-           WHERE COALESCE(deleted, 0) != 1 AND (uuid IS NULL OR TRIM(uuid) = '')`
+           WHERE customer_id IS NOT NULL AND (uuid IS NULL OR TRIM(uuid) = '')`
         )
         .all([]);
       rows.forEach((r) => customerIds.add(r.id));
     }
-
-    const registrySyncedClause = REGISTRY_TABLES.map(
-      (t) =>
-        `EXISTS (SELECT 1 FROM ${t} r WHERE r.customer_id = c.id AND r.synced = 1 AND COALESCE(r.deleted, 0) != 1)`
-    ).join(' OR ');
-
-    const stale = await this.localDb
-      .prepare(
-        `SELECT DISTINCT c.id
-         FROM customers c
-         WHERE c.synced = 0 AND COALESCE(c.registry_version, 0) > 0
-           AND (${registrySyncedClause})`
-      )
-      .all([]);
-    stale.forEach((r) => customerIds.add(r.id));
 
     for (const id of customerIds) {
       await markCustomerRegistryForSync(this.localDb, id);
@@ -278,9 +284,6 @@ class SyncClient {
     for (const tableName of ['customers', 'nodes', 'customer_metric_history']) {
       const n = await backfillTableUuids(this.localDb, tableName);
       if (n > 0) console.log(`🔧 Backfilled uuid on ${n} ${tableName} row(s) before upload`);
-    }
-    for (const tableName of REGISTRY_TABLES) {
-      await backfillTableUuids(this.localDb, tableName);
     }
     const repaired = await this.repairRegistryBeforePush();
     if (repaired > 0) {
@@ -397,11 +400,20 @@ class SyncClient {
     if (!payload && !uuid) return { action: 'skipped' };
     if (!SYNC_TABLES.includes(table_name)) return { action: 'skipped' };
 
-    const row = payload || {};
+    let row = payload || {};
+    let existing = null;
     if (uuid) {
-      const existing = await this.localDb
-        .prepare(`SELECT updated_at FROM ${table_name} WHERE uuid = ?`)
+      existing = await this.localDb
+        .prepare(`SELECT rowid AS _rowid, * FROM ${table_name} WHERE uuid = ?`)
         .get([uuid]);
+      if (
+        existing &&
+        operation !== 'delete' &&
+        Number(existing.synced) === 1 &&
+        payloadMatchesLocal(existing, row)
+      ) {
+        return { action: 'unchanged' };
+      }
       if (existing && localIsNewer(existing.updated_at, row.updated_at)) {
         await this.localDb
           .prepare(`UPDATE ${table_name} SET synced = 0 WHERE uuid = ?`)
@@ -440,15 +452,16 @@ class SyncClient {
       return { action: 'deleted' };
     }
 
+    if (uuid && !STRING_ID_TABLES.has(table_name)) {
+      row = { ...row, id: await this.localIdForIncoming(table_name, uuid, existing, row.id) };
+    }
+
     if (this.legacy?.mergeRecordFromMaster) {
       const mongoRecord = { ...row, _id: row.id ?? row._id, uuid };
       const result = await this.legacy.mergeRecordFromMaster(table_name, mongoRecord, { bootstrap: false });
       return result;
     }
 
-    const existing = await this.localDb
-      .prepare(`SELECT id FROM ${table_name} WHERE uuid = ?`)
-      .get([uuid]);
     const cols = Object.keys(row).filter((k) => k !== 'id');
     if (existing) {
       const sets = cols.map((c) => `${c} = ?`).join(', ');
@@ -469,6 +482,46 @@ class SyncClient {
       )
       .run(insertCols.map((c) => row[c]));
     return { action: 'inserted' };
+  }
+
+  /**
+   * Numeric ids are local to each tablet, so the id in a cloud payload can belong to a
+   * different row here. Writing by that id replaced the unrelated row. Use the row that
+   * has this uuid; for a new row keep the cloud id only when it is free.
+   */
+  async localIdForIncoming(tableName, uuid, existing, incomingId) {
+    if (existing) {
+      if (existing.id != null) return existing.id;
+      await this.localDb
+        .prepare(`UPDATE ${tableName} SET id = ? WHERE rowid = ?`)
+        .run([existing._rowid, existing._rowid]);
+      return existing._rowid;
+    }
+    if (incomingId != null && String(incomingId).trim() !== '') {
+      const owner = await this.localDb
+        .prepare(`SELECT uuid FROM ${tableName} WHERE id = ?`)
+        .get([incomingId]);
+      if (!owner) return incomingId;
+    }
+    return this.nextFreeId(tableName);
+  }
+
+  /** null lets SQLite assign the id; older TEXT-id tables need an explicit one. */
+  async nextFreeId(tableName) {
+    if (!this._integerPkTables) this._integerPkTables = new Map();
+    if (!this._integerPkTables.has(tableName)) {
+      const cols = await this.localDb.prepare(`PRAGMA table_info(${tableName})`).all([]);
+      const idCol = cols.find((c) => c.name === 'id');
+      this._integerPkTables.set(
+        tableName,
+        !!idCol && Number(idCol.pk) === 1 && String(idCol.type).toUpperCase() === 'INTEGER'
+      );
+    }
+    if (this._integerPkTables.get(tableName)) return null;
+    const row = await this.localDb
+      .prepare(`SELECT MAX(CAST(id AS INTEGER)) AS m, MAX(rowid) AS r FROM ${tableName}`)
+      .get([]);
+    return Math.max(Number(row?.m) || 0, Number(row?.r) || 0) + 1;
   }
 
   async applyRegistryManifestVersions(manifest) {
@@ -626,12 +679,20 @@ class SyncClient {
 
       const snapRes = await this.fetchJson(`/sync/registry/${entry.customer_id}?gzip=1`);
       const snapshot = snapRes.snapshot || snapRes;
+      const counts = { written: 0, unchanged: 0, keptLocal: 0, removed: 0 };
 
       for (const table of REGISTRY_TABLES) {
         const rows = snapshot.tables?.[table] || [];
-        await this.localDb
-          .prepare(`UPDATE ${table} SET deleted = 1, synced = 1 WHERE customer_id = ?`)
-          .run([local.id]);
+        const columns = new Set(await this.tableColumns(table));
+        const localRows = await this.localDb
+          .prepare(`SELECT rowid AS row_key, * FROM ${table} WHERE customer_id = ?`)
+          .all([local.id]);
+        const localByUuid = new Map();
+        for (const row of localRows) {
+          if (row.uuid && !localByUuid.has(row.uuid)) localByUuid.set(row.uuid, row);
+        }
+        const seen = new Set();
+
         for (const mongoRow of rows) {
           const sqliteRow = this.legacy
             ? this.legacy.convertMongoToSQLite(mongoRow)
@@ -639,24 +700,51 @@ class SyncClient {
           sqliteRow.customer_id = local.id;
           sqliteRow.deleted = 0;
           sqliteRow.synced = 1;
-          const existing = await this.localDb
-            .prepare(`SELECT id FROM ${table} WHERE uuid = ?`)
-            .get([sqliteRow.uuid]);
+          if (sqliteRow.uuid) seen.add(sqliteRow.uuid);
+          const existing = sqliteRow.uuid ? localByUuid.get(sqliteRow.uuid) : null;
+          const cols = Object.keys(sqliteRow).filter((k) => k !== 'id' && columns.has(k));
+
           if (existing) {
-            const cols = Object.keys(sqliteRow).filter((k) => k !== 'id');
+            if (Number(existing.synced) === 0 && localIsNewer(existing.updated_at, sqliteRow.updated_at)) {
+              counts.keptLocal += 1;
+              continue;
+            }
+            if (Number(existing.deleted || 0) !== 1 && payloadMatchesLocal(existing, sqliteRow)) {
+              counts.unchanged += 1;
+              continue;
+            }
             const sets = cols.map((c) => `${c} = ?`).join(', ');
             await this.localDb
               .prepare(`UPDATE ${table} SET ${sets} WHERE uuid = ?`)
               .run([...cols.map((c) => sqliteRow[c]), sqliteRow.uuid]);
           } else {
-            const cols = Object.keys(sqliteRow).filter((k) => k !== 'id');
             const ph = cols.map(() => '?').join(', ');
             await this.localDb
               .prepare(`INSERT INTO ${table} (${cols.join(', ')}) VALUES (${ph})`)
               .run(cols.map((c) => sqliteRow[c]));
           }
+          counts.written += 1;
         }
+
+        // Not in the cloud registry anymore. Rows still waiting to upload are left alone.
+        const gone = localRows
+          .filter((row) => Number(row.deleted || 0) !== 1 && Number(row.synced) !== 0)
+          .filter((row) => !row.uuid || !seen.has(row.uuid))
+          .map((row) => row.row_key);
+        for (let i = 0; i < gone.length; i += 500) {
+          const slice = gone.slice(i, i + 500);
+          await this.localDb
+            .prepare(
+              `UPDATE ${table} SET deleted = 1, synced = 1 WHERE rowid IN (${slice.map(() => '?').join(',')})`
+            )
+            .run(slice);
+        }
+        counts.removed += gone.length;
       }
+      console.log(
+        `📥 Registry refresh customer ${local.id}: ${counts.written} saved, ${counts.unchanged} unchanged, ` +
+          `${counts.removed} removed, ${counts.keptLocal} newer here`
+      );
       await this.localDb
         .prepare(`UPDATE customers SET registry_version = ?, synced = 1 WHERE id = ?`)
         .run([remoteVer, local.id]);
@@ -736,9 +824,13 @@ class SyncClient {
     const since = await getSyncCursor(this.localDb);
     let totalPulled = 0;
     let totalConflicts = 0;
+    let totalUnchanged = 0;
+    let totalDuplicates = 0;
     let cursor = since;
     let hasMore = true;
     let lastResult = null;
+    const pullStarted = Date.now();
+    if (this.legacy?.beginPullRun) this.legacy.beginPullRun();
 
     while (hasMore) {
       if (onProgress) {
@@ -749,18 +841,30 @@ class SyncClient {
         });
       }
       console.log(`📥 Asking cloud for changes after cursor ${cursor}…`);
+      const fetchStarted = Date.now();
       const result = await this.fetchJson(`/sync/changes?since=${cursor}&gzip=1`);
+      const fetchMs = Date.now() - fetchStarted;
       lastResult = result;
-      const changes = result.changes || [];
+      const allChanges = result.changes || [];
       hasMore = !!result.hasMore;
-      console.log(`📥 Cloud sent ${changes.length} change(s) (hasMore=${hasMore}). Saving them locally…`);
+      const { kept: changes, skipped } = latestChangesOnly(allChanges);
+      totalDuplicates += skipped;
+      console.log(
+        `📥 Cloud sent ${allChanges.length} change(s) in ${fetchMs}ms (hasMore=${hasMore}).` +
+          (skipped ? ` ${skipped} were older copies of the same row.` : '') +
+          ' Saving them locally…'
+      );
 
+      const applyStarted = Date.now();
+      let pageUnchanged = 0;
       for (let i = 0; i < changes.length; i++) {
         const change = changes[i];
         const applied = await this.applyChange(change);
         if (applied?.action === 'conflict') totalConflicts += 1;
-        else totalPulled += 1;
-        cursor = Math.max(cursor, change.server_version);
+        else if (applied?.action === 'unchanged') {
+          totalUnchanged += 1;
+          pageUnchanged += 1;
+        } else totalPulled += 1;
         if (onProgress && (i === 0 || (i + 1) % 25 === 0 || i === changes.length - 1)) {
           onProgress({
             phase: 'pull',
@@ -771,13 +875,37 @@ class SyncClient {
           });
         }
       }
+      for (const change of allChanges) {
+        cursor = Math.max(cursor, Number(change.server_version) || 0);
+      }
+      // Resume here if a later page fails.
+      if (allChanges.length) await setSyncCursor(this.localDb, cursor);
+      const applyMs = Date.now() - applyStarted;
+      const rate = applyMs > 0 ? Math.round((changes.length * 1000) / applyMs) : changes.length;
+      console.log(
+        `📥 Saved page in ${applyMs}ms (${rate} rows/s, ${pageUnchanged} already up to date), cursor → ${cursor}`
+      );
 
-      if (changes.length === 0) hasMore = false;
+      if (allChanges.length === 0) hasMore = false;
     }
 
+    const registryStarted = Date.now();
     const registry = await this.pullRegistrySnapshots(lastResult?.registry_manifest);
-    const newCursor = lastResult?.current ?? cursor;
+    if (registry.updated) {
+      console.log(
+        `📥 Registry refresh for ${registry.updated} customer(s) in ${Date.now() - registryStarted}ms`
+      );
+    }
+    // Never move past the last change actually received. A commit reserves its
+    // version numbers before all of its rows are written, so the cloud's
+    // current number can be ahead of rows this tablet has not seen yet.
+    const newCursor = cursor;
     await setSyncCursor(this.localDb, newCursor);
+    console.log(
+      `📥 Download finished in ${Math.round((Date.now() - pullStarted) / 1000)}s: ` +
+        `${totalPulled} saved, ${totalUnchanged} already up to date, ` +
+        `${totalDuplicates} older copies skipped, ${totalConflicts} kept local`
+    );
 
     await this.fetchJson('/sync/ack', {
       method: 'POST',
@@ -802,17 +930,19 @@ class SyncClient {
       }
     }
 
+    const upToDateNote = totalUnchanged > 0 ? `, ${totalUnchanged} already up to date` : '';
     return {
       success: true,
       totalPulled,
       totalConflicts,
+      totalUnchanged,
       cursor: newCursor,
       mode: 'sync-api',
       registryUpdated: registry.updated,
       legacyReconciled,
       message: legacyReconciled > 0
         ? `Pulled ${totalPulled} records (sync API + ${legacyReconciled} from Mongo, cursor ${newCursor})`
-        : `Pulled ${totalPulled} changes (cursor ${newCursor})`,
+        : `Pulled ${totalPulled} changes${upToDateNote} (cursor ${newCursor})`,
     };
   }
 
@@ -871,3 +1001,4 @@ class SyncClient {
 }
 
 module.exports = SyncClient;
+module.exports.chunkObject = chunkObject;

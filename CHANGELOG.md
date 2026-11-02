@@ -8,7 +8,16 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
-- 
+- Cabinet PM sets its own process to High priority each time it starts, so sync keeps more of the CPU without a manual command.
+
+## [2.0.23] - 2026-11-02
+
+### Fixed
+- Download is much faster. Each downloaded row is found by an index instead of reading the whole table, rows the tablet already has are skipped, and a failed download continues where it stopped.
+- A downloaded row no longer replaces a different local row that happens to have the same number. This could make equipment rows disappear or swap.
+- Uploading a system registry or FHX workbook only sends machines, I/O devices, and CHARMs that changed. Unchanged rows keep their ids, and removed ones are deleted in the cloud too.
+- Download no longer waits on the cloud database for every row when that connection is blocked.
+
 
 ## [2.0.22] - 2026-10-16
 
@@ -191,7 +200,7 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 - UUID + soft-delete tombstones for synced tables
 - Customer import bundle (FHX/registry)
 
-[Unreleased]: https://github.com/Chperry23/IBSAPPNEW/compare/v2.0.22...develop
+[Unreleased]: https://github.com/Chperry23/IBSAPPNEW/compare/v2.0.23...develop
 [2.0.0]: https://github.com/Chperry23/IBSAPPNEW/releases/tag/v2.0.0
 [2.0.1]: https://github.com/Chperry23/IBSAPPNEW/compare/v2.0.0...v2.0.1
 [2.0.2]: https://github.com/Chperry23/IBSAPPNEW/compare/v2.0.1...v2.0.2
@@ -214,3 +223,4 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 [2.0.17]: https://github.com/Chperry23/IBSAPPNEW/compare/v2.0.16...v2.0.17
 [2.0.21]: https://github.com/Chperry23/IBSAPPNEW/compare/v2.0.20...v2.0.21
 [2.0.22]: https://github.com/Chperry23/IBSAPPNEW/compare/v2.0.21...v2.0.22
+[2.0.23]: https://github.com/Chperry23/IBSAPPNEW/compare/v2.0.22...v2.0.23

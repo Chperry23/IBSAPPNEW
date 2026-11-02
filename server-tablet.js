@@ -118,6 +118,16 @@ function fatal(label, err) {
 process.on('uncaughtException',  (err)    => fatal('Uncaught exception',     err));
 process.on('unhandledRejection', (reason) => fatal('Unhandled promise rejection', reason));
 
+const { raiseProcessPriority } = require('./backend/utils/app-priority');
+const raised = raiseProcessPriority();
+if (raised.ok) {
+  stamp('STEP 0b', 'Process priority set to High');
+  console.log('  Process priority: High');
+} else {
+  stamp('STEP 0b', `Process priority unchanged — ${raised.reason}`);
+  console.warn(`  Process priority unchanged: ${raised.reason}`);
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // STEP 1 — Environment diagnostics
 // ─────────────────────────────────────────────────────────────────────────────
@@ -421,8 +431,24 @@ function armAppLifetime(server) {
         return true;
     };
 
+    let exitAfterSyncTimer = null;
     function requestAppExit(reason) {
         if (shuttingDown) return;
+        const syncRunning = typeof app.locals.isSyncRunning === 'function' && app.locals.isSyncRunning();
+        if (reason === 'window closed' && syncRunning) {
+            if (exitAfterSyncTimer) return;
+            console.log('  Window closed during a sync. Finishing the sync, then stopping.');
+            exitAfterSyncTimer = setInterval(() => {
+                if (app.locals.isSyncRunning()) return;
+                clearInterval(exitAfterSyncTimer);
+                exitAfterSyncTimer = null;
+                appWindowIsOpen().then((open) => {
+                    if (!shouldQuitWhenHeartbeatStops(open)) return;
+                    requestAppExit('window closed after sync');
+                }).catch(() => {});
+            }, 2000);
+            return;
+        }
         shuttingDown = true;
         watch.stop();
         (async () => {

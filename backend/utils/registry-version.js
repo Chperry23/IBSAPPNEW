@@ -1,8 +1,8 @@
 /**
  * Bump per-customer registry_version when sys_* data changes (import or manual add).
  */
+const { v4: uuidv4 } = require('uuid');
 const { REGISTRY_TABLES } = require('../services/sync-tables');
-const { ensureRowUuid, backfillTableUuids } = require('./ensure-row-uuid');
 const { recordChangeForRow } = require('./change-journal');
 
 async function bumpRegistryVersion(db, customerId) {
@@ -21,44 +21,38 @@ async function bumpRegistryVersion(db, customerId) {
 }
 
 /**
- * After registry import/update: assign UUIDs, mark unsynced, journal rows for sync API push.
+ * After a registry import/update: make sure every row for the customer can upload.
+ * Rows the import changed are already synced = 0. A row without a uuid was never
+ * uploaded, so it gets one and is queued. Unchanged rows stay as they are, so an
+ * import does not resend the whole registry to every tablet.
+ * @returns {{ tables: number, rows: number }} rows waiting to upload for this customer
  */
 async function markCustomerRegistryForSync(db, customerId) {
   if (customerId == null) return { tables: 0, rows: 0 };
 
   let rowCount = 0;
   for (const table of REGISTRY_TABLES) {
-    await backfillTableUuids(db, table);
-
-    const activeRows = await db
+    const missing = await db
       .prepare(
-        `SELECT * FROM ${table} WHERE customer_id = ? AND COALESCE(deleted, 0) != 1`
+        `SELECT rowid AS row_key FROM ${table}
+         WHERE customer_id = ? AND (uuid IS NULL OR TRIM(uuid) = '')`
       )
       .all([customerId]);
-
-    for (const row of activeRows) {
-      const uuid = await ensureRowUuid(db, table, row);
-      row.uuid = uuid;
+    for (const row of missing) {
       await db
         .prepare(
-          `UPDATE ${table} SET synced = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?`
+          `UPDATE ${table} SET uuid = ?, synced = 0, updated_at = CURRENT_TIMESTAMP WHERE rowid = ?`
         )
-        .run([row.id]);
-      await recordChangeForRow(db, table, row, 'upsert');
-      rowCount += 1;
+        .run([uuidv4(), row.row_key]);
     }
 
-    const pendingDeletes = await db
+    const pending = await db
       .prepare(
-        `SELECT * FROM ${table} WHERE customer_id = ? AND deleted = 1 AND synced = 0`
+        `SELECT COUNT(*) AS c FROM ${table}
+         WHERE customer_id = ? AND synced = 0 AND uuid IS NOT NULL AND TRIM(uuid) != ''`
       )
-      .all([customerId]);
-
-    for (const row of pendingDeletes) {
-      if (!row.uuid) continue;
-      await recordChangeForRow(db, table, row, 'delete');
-      rowCount += 1;
-    }
+      .get([customerId]);
+    rowCount += pending?.c || 0;
   }
 
   return { tables: REGISTRY_TABLES.length, rows: rowCount };

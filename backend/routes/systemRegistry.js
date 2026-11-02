@@ -5,7 +5,12 @@ const requireAuth = require('../middleware/auth');
 const xml2js = require('xml2js');
 const { randomUUID } = require('crypto');
 const { resolveRegistryImportName } = require('../utils/registry-name');
-const { pickRegistryRow, idsToRetire } = require('../utils/registry-replace');
+const {
+  pickRegistryRow,
+  idsToRetire,
+  registryValueUnchanged,
+} = require('../utils/registry-replace');
+const { replaceCustomerRows } = require('../utils/registry-rows');
 const { bumpRegistryVersion, markCustomerRegistryForSync } = require('../utils/registry-version');
 const { recordChangeForRow } = require('../utils/change-journal');
 const { softDeleteSyncRow } = require('../utils/sync-write-helper');
@@ -370,7 +375,7 @@ async function performSystemRegistryImport(customerId, xmlData) {
 
     async function openReplaceBook(table) {
       const rows = await db.prepare(
-        `SELECT id, name, assigned_cabinet_id FROM ${table}
+        `SELECT * FROM ${table}
          WHERE customer_id = ? AND COALESCE(deleted, 0) != 1`
       ).all([customerId]);
       return { table, rows, claimed: new Set(), kept: new Set(), used: false };
@@ -399,11 +404,19 @@ async function performSystemRegistryImport(customerId, xmlData) {
         const previousName = existing.name;
         book.claimed.add(String(existing.id));
         book.kept.add(String(existing.id));
+        // An unchanged machine is not rewritten, so it is not uploaded again.
+        if (
+          String(previousName) === String(name) &&
+          dataFields.every((f, i) => registryValueUnchanged(existing[f], dataValues[i]))
+        ) {
+          return 'unchanged';
+        }
         const setClauses = ['name = ?', ...dataFields.map((f) => `${f} = ?`)].join(', ');
         await db.prepare(
           `UPDATE ${book.table} SET ${setClauses}, synced = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?`
         ).run([name, ...dataValues, existing.id]);
         existing.name = name;
+        dataFields.forEach((f, i) => { existing[f] = dataValues[i]; });
         if (String(previousName) !== String(name)) {
           await renameOpenMaintenance(book.table, existing.id, name);
         }
@@ -442,6 +455,18 @@ async function performSystemRegistryImport(customerId, xmlData) {
     let newCount = 0;
     let updatedCount = 0;
     let removedCount = 0;
+    let unchangedCount = 0;
+
+    const IO_DEVICE_FIELDS = ['bus_type', 'device_type', 'node', 'card', 'device_name', 'channel'];
+    const CHARM_FIELDS = [
+      'charms_io_card_name', 'name', 'model', 'software_revision', 'hardware_revision', 'serial_number',
+    ];
+
+    function countUpsert(result) {
+      if (result === 'created') newCount++;
+      else if (result === 'unchanged') unchangedCount++;
+      else updatedCount++;
+    }
 
     const workstationBook = await openReplaceBook('sys_workstations');
     const switchBook = await openReplaceBook('sys_smart_switches');
@@ -470,7 +495,7 @@ async function performSystemRegistryImport(customerId, xmlData) {
             [getField(ws, 'Model'), getField(ws, 'Type'), getField(ws, 'Redundant'), getField(ws, 'SoftwareRevision'), getField(ws, 'DVHotFixes'), getField(ws, 'OSName'), getField(ws, 'MSOfficeInstalled'), getField(ws, 'TerminalServer'), getField(ws, 'DomainController'), getField(ws, 'IDDC'), getField(ws, 'DellServiceTagNumber'), getField(ws, 'ComputerModel'), getField(ws, 'BIOSVersion'), getField(ws, 'Memory')]
           );
           stats.workstations++;
-          if (result === 'created') newCount++; else updatedCount++;
+          countUpsert(result);
         } catch (err) {
           console.error('Error inserting workstation:', err);
         }
@@ -500,7 +525,7 @@ async function performSystemRegistryImport(customerId, xmlData) {
             [getField(sw, 'Model'), getField(sw, 'SoftwareRevision'), getField(sw, 'HardwareRevision'), getField(sw, 'SerialNumber')]
           );
           stats.smartSwitches++;
-          if (result === 'created') newCount++; else updatedCount++;
+          countUpsert(result);
         } catch (err) {
           console.error('Error inserting smart switch:', err);
         }
@@ -512,39 +537,26 @@ async function performSystemRegistryImport(customerId, xmlData) {
     if (root.IODevice) {
       const devices = Array.isArray(root.IODevice) ? root.IODevice : [root.IODevice];
       console.log('🔵 [SYSTEM REGISTRY] Processing', devices.length, 'I/O devices');
-      
-      // Soft-delete existing IO devices so removals sync to cloud (replaced on next import)
-      await db.prepare(
-        `UPDATE sys_io_devices SET deleted = 1, synced = 0, updated_at = CURRENT_TIMESTAMP
-         WHERE customer_id = ? AND COALESCE(deleted, 0) != 1`
-      ).run([customerId]);
-      
-      for (const dev of devices) {
-        try {
-          const getField = (obj, fieldName) => {
-            return obj[fieldName] || obj[fieldName.toUpperCase()] || obj[fieldName.toLowerCase()] || null;
-          };
-          
-          await db.prepare(`
-            INSERT INTO sys_io_devices (
-              customer_id, bus_type, device_type, node, card,
-              device_name, channel, uuid, synced, deleted, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, CURRENT_TIMESTAMP)
-          `).run([
-            customerId,
-            getField(dev, 'BusType'),
-            getField(dev, 'DeviceType'),
-            getField(dev, 'Node'),
-            getField(dev, 'Card'),
-            getField(dev, 'DeviceName'),
-            getField(dev, 'Channel'),
-            randomUUID(),
-          ]);
-          stats.ioDevices++;
-        } catch (err) {
-          console.error('Error inserting IO device:', err);
-        }
-      }
+
+      const getField = (obj, fieldName) => {
+        return obj[fieldName] || obj[fieldName.toUpperCase()] || obj[fieldName.toLowerCase()] || null;
+      };
+      const incoming = devices.map((dev) => ({
+        bus_type: getField(dev, 'BusType'),
+        device_type: getField(dev, 'DeviceType'),
+        node: getField(dev, 'Node'),
+        card: getField(dev, 'Card'),
+        device_name: getField(dev, 'DeviceName'),
+        channel: getField(dev, 'Channel'),
+      }));
+      const io = await replaceCustomerRows(db, customerId, 'sys_io_devices', IO_DEVICE_FIELDS, incoming);
+      newCount += io.inserted;
+      removedCount += io.removed;
+      unchangedCount += io.unchanged;
+      stats.ioDevices += incoming.length;
+      console.log(
+        `🔵 [SYSTEM REGISTRY] I/O devices: ${io.unchanged} unchanged, ${io.inserted} new, ${io.removed} removed`
+      );
     }
     
     // Helper to extract channel count from a card model string e.g. "AI Card, 8 Ch." → 8
@@ -619,7 +631,7 @@ async function performSystemRegistryImport(customerId, xmlData) {
             [getField(ctrl, 'Model'), getField(ctrl, 'SoftwareRevision'), getField(ctrl, 'HardwareRevision'), getField(ctrl, 'SerialNumber'), getField(ctrl, 'ControllerFreeMemory'), getField(ctrl, 'Redundant'), getField(ctrl, 'PartnerModel'), getField(ctrl, 'PartnerSoftwareRevision'), getField(ctrl, 'PartnerHardwareRevision'), getField(ctrl, 'PartnerSerialNumber')]
           );
           stats.controllers++;
-          if (result === 'created') newCount++; else updatedCount++;
+          countUpsert(result);
 
           // Extract nested Card elements from this controller
           const nestedCards = ctrl.Card || ctrl.CARD || ctrl.card;
@@ -669,8 +681,7 @@ async function performSystemRegistryImport(customerId, xmlData) {
           );
           stats[statKey]++;
           stats.controllers++;
-          if (result === 'created') newCount++;
-          else updatedCount++;
+          countUpsert(result);
 
           // Extract nested Card elements from this controller-like node
           const nestedCards = ctrl.Card || ctrl.CARD || ctrl.card;
@@ -700,6 +711,7 @@ async function performSystemRegistryImport(customerId, xmlData) {
       ...asArray(root.CharmsIOCard).map((c) => ({ card: c, kind: 'cioc' })),
       ...asArray(root.CharmsSmartLogicSolver).map((c) => ({ card: c, kind: 'sisSolver' }))
     ];
+    const incomingCharms = [];
 
     if (charmsCardSources.length > 0) {
       const cards = charmsCardSources.map((x) => x.card);
@@ -724,10 +736,6 @@ async function performSystemRegistryImport(customerId, xmlData) {
         return NA(model) && NA(swRev) && NA(hwRev) && NA(serial);
       };
 
-      // Clear existing Charms for this customer before importing (to avoid duplicates from schema changes)
-      await db.prepare('DELETE FROM sys_charms WHERE customer_id = ?').run([customerId]);
-      console.log('🔵 [SYSTEM REGISTRY] Cleared existing Charms for fresh import');
-      
       for (const { card, kind } of charmsCardSources) {
         try {
           const getField = (obj, fieldName) => {
@@ -746,14 +754,13 @@ async function performSystemRegistryImport(customerId, xmlData) {
           );
           if (kind === 'sisSolver') stats.charmsSmartLogicSolvers++;
           else stats.charmsIOCards++;
-          if (result === 'created') newCount++; else updatedCount++;
+          countUpsert(result);
           
           // Extract nested Charm elements from within this CharmsIOCard (check case variations)
           const nestedCharms = card.Charm || card.CHARM || card.charm;
           if (nestedCharms) {
             const charms = Array.isArray(nestedCharms) ? nestedCharms : [nestedCharms];
-            const ciocNameForCharms = ciocName;
-            console.log('🔵 [SYSTEM REGISTRY] Found', charms.length, 'nested Charms in', ciocNameForCharms);
+            console.log('🔵 [SYSTEM REGISTRY] Found', charms.length, 'nested Charms in', ciocName);
             
             for (const charm of charms) {
               const model   = getField(charm, 'Model');
@@ -764,23 +771,14 @@ async function performSystemRegistryImport(customerId, xmlData) {
               // Skip placeholder charms that carry no useful hardware data
               if (isCharmEmpty(model, swRev, hwRev, serial)) continue;
 
-              try {
-                await db.prepare(`
-                  INSERT INTO sys_charms (
-                    customer_id, charms_io_card_name, name, model, software_revision, 
-                    hardware_revision, serial_number, uuid, synced, deleted, updated_at
-                  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, CURRENT_TIMESTAMP)
-                `).run([
-                  customerId,
-                  ciocName,
-                  getField(charm, 'Name') || '',
-                  model, swRev, hwRev, serial,
-                  randomUUID(),
-                ]);
-                stats.charms++;
-              } catch (err) {
-                console.error('Error inserting nested charm:', err);
-              }
+              incomingCharms.push({
+                charms_io_card_name: ciocName,
+                name: getField(charm, 'Name') || '',
+                model,
+                software_revision: swRev,
+                hardware_revision: hwRev,
+                serial_number: serial,
+              });
             }
           }
         } catch (err) {
@@ -825,25 +823,33 @@ async function performSystemRegistryImport(customerId, xmlData) {
           // Skip placeholder charms with no useful hardware data
           if (_isCharmEmpty(model, swRev, hwRev, serial)) continue;
 
-          await db.prepare(`
-            INSERT INTO sys_charms (
-              customer_id, charms_io_card_name, name, model, software_revision, 
-              hardware_revision, serial_number, uuid, synced, deleted, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, CURRENT_TIMESTAMP)
-          `).run([
-            customerId,
-            null,
-            getField(charm, 'Name') || '',
-            model, swRev, hwRev, serial,
-            randomUUID(),
-          ]);
-          stats.charms++;
+          incomingCharms.push({
+            charms_io_card_name: null,
+            name: getField(charm, 'Name') || '',
+            model,
+            software_revision: swRev,
+            hardware_revision: hwRev,
+            serial_number: serial,
+          });
         } catch (err) {
-          console.error('Error inserting charm:', err);
+          console.error('Error reading charm:', err);
         }
       }
     }
     removedCount += await retireMissing(ciocBook);
+
+    // CHARMs: keep rows that did not change (same uuid, nothing to upload),
+    // add new ones, and soft-delete ones that are no longer in the file.
+    if (charmsCardSources.length > 0 || root.Charm) {
+      const charmResult = await replaceCustomerRows(db, customerId, 'sys_charms', CHARM_FIELDS, incomingCharms);
+      newCount += charmResult.inserted;
+      removedCount += charmResult.removed;
+      unchangedCount += charmResult.unchanged;
+      stats.charms += incomingCharms.length;
+      console.log(
+        `🔵 [SYSTEM REGISTRY] CHARMs: ${charmResult.unchanged} unchanged, ${charmResult.inserted} new, ${charmResult.removed} removed`
+      );
+    }
     
     // After all CIOC/Charm inserts: repair any NULL ids caused by the TEXT column
     // migration removing AUTOINCREMENT. Assign ROWID so every record has a stable id.
@@ -867,9 +873,16 @@ async function performSystemRegistryImport(customerId, xmlData) {
         };
         
         // AMS doesn't have assignment tracking, safe to use INSERT OR REPLACE
-        const existingAms = await db.prepare('SELECT id FROM sys_ams_systems WHERE customer_id = ?').get([customerId]);
-        if (existingAms) {
-          await db.prepare(`UPDATE sys_ams_systems SET software_revision = ?, synced = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?`).run([getField(ams, 'SoftwareRevision'), existingAms.id]);
+        const existingAms = await db.prepare('SELECT id, software_revision, deleted FROM sys_ams_systems WHERE customer_id = ?').get([customerId]);
+        const amsRevision = getField(ams, 'SoftwareRevision');
+        if (
+          existingAms &&
+          Number(existingAms.deleted || 0) !== 1 &&
+          registryValueUnchanged(existingAms.software_revision, amsRevision)
+        ) {
+          unchangedCount++;
+        } else if (existingAms) {
+          await db.prepare(`UPDATE sys_ams_systems SET software_revision = ?, deleted = 0, synced = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?`).run([amsRevision, existingAms.id]);
           updatedCount++;
         } else {
           await db.prepare(
@@ -917,13 +930,19 @@ async function performSystemRegistryImport(customerId, xmlData) {
 
     console.log('✅ [SYSTEM REGISTRY] Import completed successfully');
     console.log('✅ [SYSTEM REGISTRY] Stats:', JSON.stringify(stats, null, 2));
-    console.log(`✅ [SYSTEM REGISTRY] New: ${newCount}, Updated: ${updatedCount}, Removed: ${removedCount}`);
+    console.log(
+      `✅ [SYSTEM REGISTRY] New: ${newCount}, Updated: ${updatedCount}, Removed: ${removedCount}, Unchanged: ${unchangedCount}`
+    );
     console.log('💡 [SYSTEM REGISTRY] PM Sessions will now read directly from System Registry tables');
 
-    await bumpRegistryVersion(db, customerId);
+    // Other tablets refresh this customer's whole registry when the version moves,
+    // so only move it when something in the registry actually changed.
+    if (newCount + updatedCount + removedCount > 0) {
+      await bumpRegistryVersion(db, customerId);
+    }
     const syncMarked = await markCustomerRegistryForSync(db, customerId);
     console.log(
-      `✅ [SYSTEM REGISTRY] Marked ${syncMarked.rows} registry row(s) for cloud sync (customer ${customerId})`
+      `✅ [SYSTEM REGISTRY] ${syncMarked.rows} registry row(s) waiting to upload (customer ${customerId})`
     );
     
     return {
@@ -935,6 +954,7 @@ async function performSystemRegistryImport(customerId, xmlData) {
         newCount,
         updatedCount,
         removedCount,
+        unchangedCount,
       },
     };
   } catch (error) {

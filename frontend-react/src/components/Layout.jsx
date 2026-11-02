@@ -20,6 +20,7 @@ import SoundToggle from './SoundToggle';
 import GlobalSearch from './GlobalSearch';
 import AppUpdateBanner from './AppUpdateBanner';
 import { QuitAppButton } from './AppLifetime';
+import SyncStatusPill from './SyncStatusPill';
 
 const NAV_LINKS = [
   { to: '/dashboard', label: 'Dashboard', Icon: LayoutDashboard, match: (p) => p === '/dashboard' },
@@ -125,6 +126,7 @@ function TopNavBar({ pathname, user, onLogout, buildInfo, onNavPointerDown }) {
         </div>
 
         <div className="ml-auto flex shrink-0 items-center gap-1.5 sm:gap-2">
+          <SyncStatusPill />
           <GlobalSearch />
           <SoundToggle compact />
           {buildInfo && (
@@ -436,6 +438,7 @@ export default function Layout({ children }) {
 
       <div className="flex min-h-screen flex-col pl-64">
         <header className="sticky top-0 z-30 flex h-14 shrink-0 items-center justify-end gap-4 border-b border-[var(--border-subtle)] bg-[var(--app-bg)]/95 px-6 backdrop-blur-md">
+          <SyncStatusPill />
           <GlobalSearch />
           {buildInfo && (
             <span
