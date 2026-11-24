@@ -13,7 +13,7 @@
 const express = require('express');
 const router = express.Router();
 const requireAuth = require('../middleware/auth');
-const { findChrome, getPuppeteer } = require('../utils/chrome');
+const { findChrome, getPuppeteer, PDF_BROWSER_ARGS, setOfflinePdfContent } = require('../utils/chrome');
 const {
   getSharedStyles,
   generateSingleCabinetHtml,
@@ -557,7 +557,6 @@ async function renderPdf(res, session, cabinets, nodeMaintenanceData, diagnostic
     <head>
       <meta charset="UTF-8">
       <title>${session.session_name}</title>
-      <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
       <style>
         body { font-family: Arial, sans-serif; font-size: 12px; line-height: 1.4; margin: 0; padding: 20px; color: #333; }
         .page-break { page-break-before: always; }
@@ -583,12 +582,12 @@ async function renderPdf(res, session, cabinets, nodeMaintenanceData, diagnostic
   const browser = await pptr.launch({
     executablePath: chromePath,
     headless: 'new',
-    args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-gpu', '--disable-web-security']
+    args: PDF_BROWSER_ARGS,
   });
 
   const page = await browser.newPage();
   page.setDefaultTimeout(120000);
-  await page.setContent(fullHtml, { waitUntil: 'networkidle0', timeout: 120000 });
+  await setOfflinePdfContent(page, fullHtml, 60000);
   await new Promise(r => setTimeout(r, 800));
 
   const pdfBuffer = await page.pdf({

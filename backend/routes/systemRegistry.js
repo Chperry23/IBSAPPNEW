@@ -6,7 +6,7 @@ const xml2js = require('xml2js');
 const { randomUUID } = require('crypto');
 const { resolveRegistryImportName } = require('../utils/registry-name');
 const {
-  pickRegistryRow,
+  pickReplacementRow,
   idsToRetire,
   registryValueUnchanged,
 } = require('../utils/registry-replace');
@@ -15,6 +15,7 @@ const { bumpRegistryVersion, markCustomerRegistryForSync } = require('../utils/r
 const { recordChangeForRow } = require('../utils/change-journal');
 const { softDeleteSyncRow } = require('../utils/sync-write-helper');
 const { REGISTRY_TABLES } = require('../services/sync-tables');
+const { stampBlankMaintenanceNames } = require('../utils/stamp-node-names');
 
 const MANUAL_REGISTRY_TABLES = {
   workstation: {
@@ -375,10 +376,15 @@ async function performSystemRegistryImport(customerId, xmlData) {
 
     async function openReplaceBook(table) {
       const rows = await db.prepare(
-        `SELECT * FROM ${table}
-         WHERE customer_id = ? AND COALESCE(deleted, 0) != 1`
+        `SELECT * FROM ${table} WHERE customer_id = ?`
       ).all([customerId]);
-      return { table, rows, claimed: new Set(), kept: new Set(), used: false };
+      const live = [];
+      const retired = [];
+      for (const row of rows) {
+        if (Number(row.deleted || 0) === 1) retired.push(row);
+        else live.push(row);
+      }
+      return { table, rows: live, retired, claimed: new Set(), kept: new Set(), used: false };
     }
 
     async function renameOpenMaintenance(table, rawId, newName) {
@@ -389,7 +395,10 @@ async function performSystemRegistryImport(customerId, xmlData) {
          SET node_name = ?, synced = 0, updated_at = CURRENT_TIMESTAMP
          WHERE node_id = ?
            AND COALESCE(deleted, 0) != 1
-           AND session_id IN (SELECT id FROM sessions WHERE customer_id = ?)`
+           AND session_id IN (
+             SELECT id FROM sessions
+             WHERE customer_id = ? AND COALESCE(status, '') != 'completed'
+           )`
       ).run([newName, base + Number(rawId), customerId]);
     }
 
@@ -398,14 +407,18 @@ async function performSystemRegistryImport(customerId, xmlData) {
     // Completed-session snapshots live in session_node_snapshots and are not changed.
     async function upsertPreservingAssignment(book, name, dataFields, dataValues) {
       book.used = true;
-      const existing = pickRegistryRow(book.rows, name, book.claimed);
+      const picked = pickReplacementRow(book.rows, book.retired, name, book.claimed);
 
-      if (existing) {
+      if (picked) {
+        const existing = picked.row;
         const previousName = existing.name;
         book.claimed.add(String(existing.id));
         book.kept.add(String(existing.id));
-        // An unchanged machine is not rewritten, so it is not uploaded again.
+        if (picked.revived) book.rows.push(existing);
+        // An unchanged live machine is not rewritten, so it is not uploaded again.
+        // A soft-deleted machine is always brought back.
         if (
+          !picked.revived &&
           String(previousName) === String(name) &&
           dataFields.every((f, i) => registryValueUnchanged(existing[f], dataValues[i]))
         ) {
@@ -413,8 +426,9 @@ async function performSystemRegistryImport(customerId, xmlData) {
         }
         const setClauses = ['name = ?', ...dataFields.map((f) => `${f} = ?`)].join(', ');
         await db.prepare(
-          `UPDATE ${book.table} SET ${setClauses}, synced = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?`
+          `UPDATE ${book.table} SET ${setClauses}, deleted = 0, synced = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?`
         ).run([name, ...dataValues, existing.id]);
+        existing.deleted = 0;
         existing.name = name;
         dataFields.forEach((f, i) => { existing[f] = dataValues[i]; });
         if (String(previousName) !== String(name)) {
@@ -467,6 +481,10 @@ async function performSystemRegistryImport(customerId, xmlData) {
       else if (result === 'unchanged') unchangedCount++;
       else updatedCount++;
     }
+
+    // Completed sessions keep the equipment name they were saved with. Fill a blank
+    // name from the current registry before this import retires or renumbers rows.
+    await stampBlankMaintenanceNames(db, customerId);
 
     const workstationBook = await openReplaceBook('sys_workstations');
     const switchBook = await openReplaceBook('sys_smart_switches');

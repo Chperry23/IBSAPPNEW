@@ -1,10 +1,10 @@
 {
-  "version": "2.0.23",
-  "buildId": "2.0.23-20261102.0937-4a8199",
-  "buildDate": "2026-11-02T14:37:58.876Z",
-  "buildDateHuman": "Nov 2, 2026, 9:37 AM",
+  "version": "2.0.30",
+  "buildId": "2.0.30-20261111.1646-6d7b48",
+  "buildDate": "2026-11-11T21:46:16.809Z",
+  "buildDateHuman": "Nov 11, 2026, 4:46 PM",
   "git": {
-    "commit": "39d0c87",
+    "commit": "e5b0bd5",
     "branch": "feature/tablet-installer-updates",
     "dirty": true
   }

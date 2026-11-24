@@ -34,6 +34,18 @@ function pickRegistryRow(rows, incomingName, claimedIds) {
   return candidates[0];
 }
 
+/**
+ * Prefer a live row. A soft-deleted row with the same name is reused so a
+ * re-import after "delete registry" does not hit the unique name constraint.
+ */
+function pickReplacementRow(liveRows, retiredRows, incomingName, claimedIds) {
+  const live = pickRegistryRow(liveRows, incomingName, claimedIds);
+  if (live) return { row: live, revived: false };
+  const retired = pickRegistryRow(retiredRows || [], incomingName, claimedIds);
+  if (retired) return { row: retired, revived: true };
+  return null;
+}
+
 function idsToRetire(rows, keptIds) {
   return rows
     .filter((row) => !keptIds.has(String(row.id)))
@@ -77,6 +89,7 @@ function matchRowsByValues(storedRows, incomingRows, fields) {
 module.exports = {
   normalizeRegistryNameKey,
   pickRegistryRow,
+  pickReplacementRow,
   idsToRetire,
   registryValueUnchanged,
   matchRowsByValues,

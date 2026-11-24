@@ -1,5 +1,5 @@
 const assert = require('assert');
-const { pickRegistryRow, idsToRetire, normalizeRegistryNameKey } = require('./registry-replace');
+const { pickRegistryRow, pickReplacementRow, idsToRetire, normalizeRegistryNameKey } = require('./registry-replace');
 const { filterSessionExcludedNodes } = require('./session-node-list');
 
 assert.strictEqual(normalizeRegistryNameKey('UTIL_OS3'), normalizeRegistryNameKey('UTIL-OS3'));
@@ -24,6 +24,24 @@ assert.strictEqual(renamed.id, 126);
 
 const fresh = pickRegistryRow(rows, 'UTIL-NEW', claimed);
 assert.strictEqual(fresh, null);
+
+const revived = pickReplacementRow(
+  [],
+  [{ id: 9, name: 'UTIL-OS3', assigned_cabinet_id: null, deleted: 1 }],
+  'UTIL-OS3',
+  new Set()
+);
+assert.strictEqual(revived.revived, true);
+assert.strictEqual(revived.row.id, 9);
+
+const liveWins = pickReplacementRow(
+  [{ id: 3, name: 'UTIL-OS3', assigned_cabinet_id: null }],
+  [{ id: 9, name: 'UTIL-OS3', assigned_cabinet_id: 'old', deleted: 1 }],
+  'UTIL-OS3',
+  new Set()
+);
+assert.strictEqual(liveWins.revived, false);
+assert.strictEqual(liveWins.row.id, 3);
 
 const kept = new Set(['936']);
 assert.deepStrictEqual(idsToRetire(rows, kept).sort((a, b) => a - b), [50, 126]);

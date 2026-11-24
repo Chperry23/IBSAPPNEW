@@ -10,6 +10,44 @@ const { syncFieldsForInsert, softDeleteSyncRow } = require('../utils/sync-write-
 const { candidateRawIds, resolveRegistryRowId } = require('../utils/node-assign-id');
 
 const ID_WORKSTATION = 1000000;
+
+function hasStoredNodeName(name) {
+  const text = String(name || '').trim();
+  return Boolean(text) && !/^Node \d+$/i.test(text);
+}
+
+/** Raw registry id for this customer. Ambiguous ids (same number in two tables) return null. */
+async function lookupCustomerRawNode(customerId, rawId, categoryHint) {
+  const specs = [
+    { category: 'controller', table: 'sys_controllers', nodeType: 'Controller' },
+    { category: 'cioc', table: 'sys_charms_io_cards', nodeType: 'CIOC' },
+    { category: 'switch', table: 'sys_smart_switches', nodeType: 'Smart Network Devices' },
+    { category: 'workstation', table: 'sys_workstations', nodeType: null },
+  ];
+  const hint = String(categoryHint || '').toLowerCase();
+  const hits = [];
+  for (const spec of specs) {
+    const row = spec.nodeType
+      ? await db.prepare(
+          `SELECT name FROM ${spec.table} WHERE id = ? AND customer_id = ? AND COALESCE(deleted, 0) = 0`
+        ).get([rawId, customerId])
+      : await db.prepare(
+          `SELECT name, type FROM ${spec.table} WHERE id = ? AND customer_id = ? AND COALESCE(deleted, 0) = 0`
+        ).get([rawId, customerId]);
+    if (!row || !hasStoredNodeName(row.name)) continue;
+    hits.push({
+      node_name: row.name,
+      node_type: spec.nodeType || row.type || 'Workstation',
+      node_category: spec.category,
+    });
+  }
+  if (!hits.length) return null;
+  const preferred = hits.find((hit) =>
+    hint && (hit.node_category === hint || String(hit.node_type).toLowerCase() === hint)
+  );
+  if (preferred) return preferred;
+  return hits.length === 1 ? hits[0] : null;
+}
 const ID_CONTROLLER = 2000000;
 const ID_CONTROLLER_PARTNER = 2100000;
 const ID_SWITCH = 3000000;
@@ -169,7 +207,7 @@ async function resolveRegistryNodeById(nodeId, customerId, hints = {}) {
     }
   }
 
-  if (hints.node_name && String(hints.node_name).trim()) {
+  if (hasStoredNodeName(hints.node_name)) {
     return {
       id,
       node_name: String(hints.node_name).trim(),
@@ -180,8 +218,28 @@ async function resolveRegistryNodeById(nodeId, customerId, hints = {}) {
       version: null,
       status: 'active',
       customer_id: customerId,
-      node_category: 'maintenance',
+      node_category: hints.node_category || 'maintenance',
     };
+  }
+
+  // Older sessions stored the registry row number (47) instead of the screen id (2000047).
+  // Only a row that belongs to this customer can supply the name.
+  if (id > 0 && id < ID_WORKSTATION) {
+    const raw = await lookupCustomerRawNode(customerId, id, hints.node_category || hints.node_type);
+    if (raw) {
+      return {
+        id,
+        node_name: raw.node_name,
+        node_type: raw.node_type,
+        model: null,
+        serial: null,
+        firmware: null,
+        version: null,
+        status: 'active',
+        customer_id: customerId,
+        node_category: raw.node_category,
+      };
+    }
   }
 
   const snap = await db.prepare(
@@ -192,7 +250,7 @@ async function resolveRegistryNodeById(nodeId, customerId, hints = {}) {
      ORDER BY sns.created_at DESC
      LIMIT 1`
   ).get([id, customerId]);
-  if (snap?.node_name && String(snap.node_name).trim()) {
+  if (snap?.node_name && String(snap.node_name).trim() && !String(snap.node_name).trim().startsWith('Node ')) {
     return {
       id,
       node_name: String(snap.node_name).trim(),
@@ -207,18 +265,8 @@ async function resolveRegistryNodeById(nodeId, customerId, hints = {}) {
     };
   }
 
-  return {
-    id,
-    node_name: `Node ${id}`,
-    node_type: 'Controller',
-    model: null,
-    serial: null,
-    firmware: null,
-    version: null,
-    status: 'active',
-    customer_id: customerId,
-    node_category: 'maintenance',
-  };
+  // No registry row, stored name, or snapshot. Do not invent "Node 2000509".
+  return null;
 }
 
 async function backfillMaintenanceNodeNames(sessionId, customerId) {
@@ -370,6 +418,32 @@ async function collectSessionNodeIds(customerId, sessionId) {
   return ids;
 }
 
+async function loadCabinetNodeHints(sessionId) {
+  const map = new Map();
+  const cabinets = await db.prepare(
+    `SELECT controllers, workstations, network_equipment FROM cabinets
+     WHERE pm_session_id = ? AND COALESCE(deleted, 0) != 1`
+  ).all([sessionId]);
+  for (const cab of cabinets) {
+    for (const key of ['controllers', 'workstations', 'network_equipment']) {
+      let parsed = [];
+      try { parsed = JSON.parse(cab[key] || '[]'); } catch (_) { parsed = []; }
+      const list = Array.isArray(parsed) ? parsed : (parsed?.switches || []);
+      for (const item of list) {
+        if (item?.node_id == null || !hasStoredNodeName(item.node_name)) continue;
+        const id = String(item.node_id);
+        if (map.has(id)) continue;
+        map.set(id, {
+          node_name: String(item.node_name).trim(),
+          node_type: item.controller_type || item.node_type || null,
+          node_category: item.node_category || null,
+        });
+      }
+    }
+  }
+  return map;
+}
+
 async function buildSessionScopedNodeList(customerId, sessionId) {
   await backfillMaintenanceNodeNames(sessionId, customerId);
 
@@ -378,17 +452,21 @@ async function buildSessionScopedNodeList(customerId, sessionId) {
      WHERE session_id = ? AND node_id IS NOT NULL AND COALESCE(deleted, 0) != 1`
   ).all([sessionId]);
   const maintByNodeId = new Map(maintRows.map((r) => [String(r.node_id), r]));
+  const cabinetHints = await loadCabinetNodeHints(sessionId);
 
   const nodeIds = await collectSessionNodeIds(customerId, sessionId);
   const nodes = [];
 
   for (const idStr of nodeIds) {
     const hints = maintByNodeId.get(idStr) || {};
+    const cabinet = cabinetHints.get(idStr) || {};
+    const storedName = hasStoredNodeName(hints.node_name) ? hints.node_name : cabinet.node_name;
     const resolved = await resolveRegistryNodeById(Number(idStr), customerId, {
-      node_name: hints.node_name,
-      node_type: hints.node_type,
+      node_name: storedName,
+      node_type: hints.node_type || cabinet.node_type,
+      node_category: cabinet.node_category,
     });
-    if (resolved) nodes.push(resolved);
+    if (resolved && hasStoredNodeName(resolved.node_name)) nodes.push(resolved);
   }
 
   nodes.sort((a, b) => String(a.node_name || '').localeCompare(String(b.node_name || '')));
@@ -500,6 +578,30 @@ async function getSessionExcludedNameKeys(sessionId) {
   return keys;
 }
 
+const MAINTENANCE_DATA_COLUMNS = [
+  'dv_checked', 'os_checked', 'macafee_checked', 'free_time', 'redundancy_checked',
+  'cold_restart_checked', 'hdd_replaced', 'performance_type', 'performance_value',
+  'hf_updated', 'firmware_updated_checked', 'notes', 'dv_reason', 'os_reason',
+  'macafee_reason', 'hf_reason', 'firmware_reason', 'completed',
+];
+
+/** True when a maintenance row holds anything a technician entered. */
+function maintenanceRowHasData(row) {
+  if (!row) return false;
+  const text = (v) => v != null && String(v).trim() !== '';
+  const flag = (v) => v === true || v === 1 || v === '1' || String(v).toLowerCase() === 'true';
+  return (
+    text(row.free_time) || text(row.performance_value) || text(row.notes) ||
+    text(row.dv_reason) || text(row.os_reason) || text(row.macafee_reason) ||
+    text(row.hf_reason) || text(row.firmware_reason) ||
+    [
+      row.dv_checked, row.os_checked, row.macafee_checked, row.redundancy_checked,
+      row.cold_restart_checked, row.hdd_replaced, row.hf_updated,
+      row.firmware_updated_checked, row.completed,
+    ].some(flag)
+  );
+}
+
 /** Move maintenance from dropped duplicate custom nodes onto the registry node with the same name. */
 async function reconcileDuplicateMaintenance(sessionId, visibleNodes) {
   const rows = await db.prepare(`
@@ -524,6 +626,22 @@ async function reconcileDuplicateMaintenance(sessionId, visibleNodes) {
     const targetId = Number(target.id);
     const targetHasMaint = rows.some((r) => String(r.node_id) === String(targetId));
     if (targetHasMaint) {
+      // Never throw away readings. If only the hidden row has them, copy them onto the shown row.
+      // If both have readings, keep both rows and leave the hidden one alone.
+      const hiddenRow = await db.prepare(
+        `SELECT * FROM session_node_maintenance WHERE session_id = ? AND node_id = ?`
+      ).get([sessionId, row.node_id]);
+      const shownRow = await db.prepare(
+        `SELECT * FROM session_node_maintenance WHERE session_id = ? AND node_id = ?`
+      ).get([sessionId, targetId]);
+      if (maintenanceRowHasData(hiddenRow)) {
+        if (maintenanceRowHasData(shownRow)) continue;
+        const sets = MAINTENANCE_DATA_COLUMNS.map((col) => `${col} = ?`).join(', ');
+        await db.prepare(
+          `UPDATE session_node_maintenance SET ${sets}, synced = 0, updated_at = CURRENT_TIMESTAMP
+           WHERE session_id = ? AND node_id = ?`
+        ).run([...MAINTENANCE_DATA_COLUMNS.map((col) => hiddenRow[col] ?? null), sessionId, targetId]);
+      }
       // Drop the hidden duplicate without poisoning name-based exclusion:
       // clear node_name on the tombstone so active registry sibling stays visible.
       await db.prepare(`

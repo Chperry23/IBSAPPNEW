@@ -4,7 +4,7 @@ const { v4: uuidv4 } = require('uuid');
 const db = require('../config/database');
 const requireAuth = require('../middleware/auth');
 const Logger = require('../utils/logger');
-const { findChrome, getPuppeteer } = require('../utils/chrome');
+const { findChrome, getPuppeteer, PDF_BROWSER_ARGS, setOfflinePdfContent } = require('../utils/chrome');
 const { generatePDFHtml } = require('../services/pdf/cabinetReport');
 
 const logger = new Logger('Cabinets');
@@ -287,11 +287,11 @@ router.post('/:cabinetId/pdf', requireAuth, async (req, res) => {
     const browser = await pptr.launch({
       executablePath: await findChrome(),
       headless: 'new',
-      args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-gpu', '--disable-web-security'],
+      args: PDF_BROWSER_ARGS,
     });
     const page = await browser.newPage();
     page.setDefaultTimeout(60000);
-    await page.setContent(pdfContent, { waitUntil: 'networkidle0', timeout: 60000 });
+    await setOfflinePdfContent(page, pdfContent, 60000);
     const pdfBuffer = await page.pdf({
       format: 'A4',
       printBackground: true,

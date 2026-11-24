@@ -72,5 +72,40 @@ async function findChrome() {
   return undefined;
 }
 
-module.exports = { findChrome, getPuppeteer };
+/** Reports are HTML we already built. Chrome must not reach the internet to print them. */
+const PDF_BROWSER_ARGS = [
+  '--no-sandbox',
+  '--disable-setuid-sandbox',
+  '--disable-dev-shm-usage',
+  '--disable-gpu',
+  '--disable-background-networking',
+  '--disable-component-update',
+  '--disable-sync',
+  '--no-first-run',
+  '--disable-extensions',
+  '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1',
+];
+
+function pdfRequestIsLocal(url) {
+  return !/^https?:/i.test(String(url || ''));
+}
+
+async function setOfflinePdfContent(page, html, timeout = 60000) {
+  await page.setRequestInterception(true);
+  page.on('request', (request) => {
+    const finish = pdfRequestIsLocal(request.url())
+      ? request.continue()
+      : request.abort('blockedbyclient');
+    Promise.resolve(finish).catch(() => {});
+  });
+  await page.setContent(html, { waitUntil: 'domcontentloaded', timeout });
+}
+
+module.exports = {
+  findChrome,
+  getPuppeteer,
+  PDF_BROWSER_ARGS,
+  pdfRequestIsLocal,
+  setOfflinePdfContent,
+};
 

@@ -9,7 +9,7 @@
 const path = require('path');
 const fs = require('fs');
 const { generateIIPDF, buildBlankIIChecklistItems } = require('../services/pdf/iiReport');
-const { findChrome, getPuppeteer } = require('../utils/chrome');
+const { findChrome, getPuppeteer, PDF_BROWSER_ARGS, setOfflinePdfContent } = require('../utils/chrome');
 
 const OUT = path.join(__dirname, '../../samples/I-I-blank-cabinet-template.pdf');
 
@@ -64,19 +64,12 @@ async function main() {
   const browser = await pptr.launch({
     executablePath: chromePath,
     headless: 'new',
-    args: [
-      '--no-sandbox',
-      '--disable-setuid-sandbox',
-      '--disable-dev-shm-usage',
-      '--disable-gpu',
-      '--disable-web-security',
-      '--memory-pressure-off'
-    ]
+    args: PDF_BROWSER_ARGS,
   });
 
   const page = await browser.newPage();
   page.setDefaultTimeout(120000);
-  await page.setContent(html, { waitUntil: 'networkidle0', timeout: 120000 });
+  await setOfflinePdfContent(page, html, 120000);
 
   const pdfBuffer = await page.pdf({
     format: 'A4',

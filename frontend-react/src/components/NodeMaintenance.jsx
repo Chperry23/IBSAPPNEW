@@ -66,6 +66,9 @@ function normalizeSessionNodeTypes(nodes) {
 }
 
 function isControllerNode(n) {
+  // A computer id (1,000,000 to 1,999,999) is never a controller, even if its saved type says so.
+  const nodeId = Number(n.id);
+  if (Number.isFinite(nodeId) && nodeId >= ID_WORKSTATION && nodeId < ID_CONTROLLER) return false;
   return (
     ['Controller', 'CIOC', 'CSLS', 'DeltaV EIOC', 'SIS'].includes(n.node_type) ||
     (n.node_name || '').toLowerCase().includes('csls') ||
@@ -184,6 +187,10 @@ export default function NodeMaintenance({ sessionId, customerId, isCompleted }) 
           };
         }
         return n;
+      });
+      filtered = filtered.filter((n) => {
+        const name = String(n.node_name || '').trim();
+        return name && !/^Node \d+$/i.test(name);
       });
       setNodes(filtered);
       await loadRemovedNodes();
@@ -803,12 +810,8 @@ export default function NodeMaintenance({ sessionId, customerId, isCompleted }) 
                                     value={activePerfType}
                                     onChange={(e) => {
                                       const newType = e.target.value;
-                                      const updated = { ...maintenanceData };
-                                      if (!updated[controller.id]) updated[controller.id] = {};
-                                      updated[controller.id].performance_type = newType;
-                                      updated[controller.id].performance_value = '';
-                                      setMaintenanceData(updated);
-                                      performSave(updated);
+                                      autoSave(controller.id, 'performance_type', newType);
+                                      autoSave(controller.id, 'performance_value', '');
                                     }}
                                     disabled={isCompleted}
                                     className="w-full px-1 py-0.5 text-xs bg-gray-700 border border-gray-600 rounded text-gray-300"
@@ -822,19 +825,16 @@ export default function NodeMaintenance({ sessionId, customerId, isCompleted }) 
                                     max={cfg.max}
                                     value={maint.performance_value ?? maint.free_time ?? ''}
                                     onChange={(e) => {
-                                      const val = parseInt(e.target.value);
-                                      const updated = { ...maintenanceData };
-                                      if (!updated[controller.id]) updated[controller.id] = {};
-                                      updated[controller.id].performance_value = val;
-                                      updated[controller.id].performance_type = activePerfType;
-                                      setMaintenanceData(updated);
+                                      const raw = e.target.value;
+                                      const val = raw === '' ? '' : parseInt(raw, 10);
+                                      autoSave(controller.id, 'performance_type', activePerfType, true);
+                                      autoSave(controller.id, 'performance_value', Number.isNaN(val) ? '' : val, true);
                                     }}
-                                    onBlur={() => {
-                                      const updated = { ...maintenanceData };
-                                      if (!updated[controller.id]) updated[controller.id] = {};
-                                      updated[controller.id].performance_type = activePerfType;
-                                      setMaintenanceData(updated);
-                                      performSave(updated);
+                                    onBlur={(e) => {
+                                      const raw = e.target.value;
+                                      const val = raw === '' ? '' : parseInt(raw, 10);
+                                      autoSave(controller.id, 'performance_type', activePerfType);
+                                      autoSave(controller.id, 'performance_value', Number.isNaN(val) ? '' : val);
                                     }}
                                     disabled={isCompleted}
                                     className="w-16 px-2 py-1 text-center bg-gray-700 border border-gray-600 rounded text-gray-200 text-sm"

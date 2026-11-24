@@ -2,7 +2,7 @@ const express = require('express');
 const router = express.Router();
 const db = require('../config/database');
 const requireAuth = require('../middleware/auth');
-const { findChrome, getPuppeteer } = require('../utils/chrome');
+const { findChrome, getPuppeteer, PDF_BROWSER_ARGS, setOfflinePdfContent } = require('../utils/chrome');
 const { generateIIPDF, generateCombinedIIPDF, buildBlankIIChecklistItems } = require('../services/pdf/iiReport');
 const { v4: uuidv4 } = require('uuid');
 const crypto = require('crypto');
@@ -506,19 +506,12 @@ router.post('/api/ii-documents/:documentId/export-pdf', requireAuth, async (req,
     const browser = await pptr.launch({
       executablePath: await findChrome(),
       headless: "new",
-      args: [
-        '--no-sandbox', 
-        '--disable-setuid-sandbox',
-        '--disable-dev-shm-usage',
-        '--disable-gpu',
-        '--disable-web-security',
-        '--memory-pressure-off'
-      ]
+      args: PDF_BROWSER_ARGS,
     });
     
     const page = await browser.newPage();
     page.setDefaultTimeout(90000); // 90 second timeout
-    await page.setContent(pdfContent, { waitUntil: 'networkidle0', timeout: 90000 });
+    await setOfflinePdfContent(page, pdfContent, 90000);
     
     const pdfBuffer = await page.pdf({
       format: 'A4',
@@ -583,21 +576,14 @@ router.post('/api/sessions/:sessionId/export-all-ii-pdfs', requireAuth, async (r
     const browser = await pptr.launch({
       executablePath: await findChrome(),
       headless: "new",
-      args: [
-        '--no-sandbox', 
-        '--disable-setuid-sandbox',
-        '--disable-dev-shm-usage',
-        '--disable-gpu',
-        '--disable-web-security',
-        '--memory-pressure-off'
-      ]
+      args: PDF_BROWSER_ARGS,
     });
     
     const page = await browser.newPage();
     page.setDefaultTimeout(120000); // 2 minute timeout for large content
     
     console.log(`🔄 DEBUG: Setting page content (${Math.round(pdfContent.length / 1024)} KB)...`);
-    await page.setContent(pdfContent, { waitUntil: 'networkidle0', timeout: 120000 });
+    await setOfflinePdfContent(page, pdfContent, 120000);
     console.log(`✅ DEBUG: Page content set successfully`);
     
     const pdfBuffer = await page.pdf({

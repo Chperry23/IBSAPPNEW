@@ -60,6 +60,10 @@ class ApiService {
     return this.request(`/api/analytics/overview?weeks=${encodeURIComponent(weeks)}`);
   }
 
+  async getPowerSupplyHistory(customerId) {
+    return this.request(`/api/customers/${customerId}/power-supply-history`);
+  }
+
   async sessionTimer(id, body) {
     return this.request(`/api/sessions/${id}/timer`, {
       method: 'POST',

@@ -320,47 +320,40 @@ console.log('Initialising database...');
 
 const PORT = process.env.PORT || 3000;
 
-async function revealRunningApp(port) {
-    try {
-        const life = await fetch(`http://127.0.0.1:${port}/api/app/lifetime`, {
-            signal: AbortSignal.timeout(3000),
-        });
-        if (!life.ok) return false;
-        const info = await life.json();
-        if (!info || info.app !== 'cabinet-pm') return false;
-        const show = await fetch(`http://127.0.0.1:${port}/api/app/show`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: '{}',
-            signal: AbortSignal.timeout(15000),
-        });
-        if (!show.ok) return false;
-        try {
-            const { focusAppWindow } = require('./backend/utils/app-window');
-            await focusAppWindow(path.join(dataDir, 'app-browser'));
-        } catch (_) {}
-        return true;
-    } catch (_) {
-        return false;
+const appProfileDir = path.join(dataDir, 'app-browser');
+let bindAttempts = 0;
+
+async function takeOverFromOtherInstance() {
+    if (!isPackaged || process.platform !== 'win32') return { yield: false, portFree: true };
+    const { replaceOtherCabinetPm } = require('./backend/utils/replace-running-app');
+    const result = await replaceOtherCabinetPm({
+        port: PORT,
+        profileDir: appProfileDir,
+        log: (line) => console.log(line),
+    });
+    if (result.yield) {
+        console.log('A newer Cabinet PM is opening. This one is stepping aside.');
+        stamp('ALREADY RUNNING', 'Newer instance is opening');
+        process.exit(0);
     }
+    if (result.replaced) {
+        stamp('REPLACE', result.portFree
+            ? 'Closed the other Cabinet PM'
+            : 'The other Cabinet PM did not release the port');
+    }
+    return result;
 }
 
 async function alreadyRunning(port) {
-    const revealed = await revealRunningApp(port);
-    if (revealed) {
-        console.log('Cabinet PM is already open. Brought the window back.');
-        stamp('ALREADY RUNNING', 'Brought the existing window back');
-        process.exit(0);
-        return;
-    }
-    const text = `Cabinet PM is already running on port ${port}. Close its window, or use Quit in the app, to free the port and the database file.`;
+    const text = `Cabinet PM could not take the port ${port}. Close the other program using that port, then open Cabinet PM again.`;
     console.log(text);
     stamp('ALREADY RUNNING', text);
     if (isPackaged && process.platform === 'win32') {
         try {
             const { spawn } = require('child_process');
+            const { systemExe } = require('./backend/utils/replace-running-app');
             const safe = text.replace(/'/g, "''");
-            spawn('powershell.exe', [
+            spawn(systemExe('powershell.exe'), [
                 '-NoProfile',
                 '-WindowStyle', 'Hidden',
                 '-Command',
@@ -381,7 +374,7 @@ function armAppLifetime(server) {
 
     let shuttingDown = false;
     let browserHandle = null;
-    const profileDir = path.join(dataDir, 'app-browser');
+    const profileDir = appProfileDir;
     const appUrl = `http://localhost:${PORT}`;
     const watch = createHeartbeatWatch({
         onQuiet: () => {
@@ -485,27 +478,7 @@ function armAppLifetime(server) {
         });
 }
 
-function portInUse(port) {
-    return new Promise((resolve) => {
-        const net = require('net');
-        const socket = net.connect({ port: Number(port), host: '127.0.0.1' }, () => {
-            socket.end();
-            resolve(true);
-        });
-        socket.on('error', () => resolve(false));
-    });
-}
-
-portInUse(PORT)
-    .then(async (open) => {
-        if (!open) return;
-        const revealed = await revealRunningApp(PORT);
-        if (revealed) {
-            console.log('Cabinet PM is already open. Brought the window back.');
-            stamp('ALREADY RUNNING', 'Brought the existing window back');
-            process.exit(0);
-        }
-    })
+takeOverFromOtherInstance()
     .then(() => initializeDatabase())
     .then(() => {
         stamp('STEP 7', 'Database initialised OK');
@@ -547,40 +520,58 @@ portInUse(PORT)
         // ─────────────────────────────────────────────────────────────────────
         // STEP 9 — Start HTTP server
         // ─────────────────────────────────────────────────────────────────────
-        stamp('STEP 9', `Starting HTTP server on port ${PORT}`);
-        const server = app.listen(PORT, () => {
-            stamp('STARTUP COMPLETE', `Listening on http://localhost:${PORT}`);
+        function bindServer() {
+            bindAttempts += 1;
+            stamp('STEP 9', `Starting HTTP server on port ${PORT}`);
+            const server = app.listen(PORT, () => {
+                stamp('STARTUP COMPLETE', `Listening on http://localhost:${PORT}`);
 
-            // On success, overwrite crash report with a clean success message
-            try {
-                fs.writeFileSync(crashReportPath,
-                    `Cabinet PM started successfully at ${new Date().toLocaleString()}\n` +
-                    `URL: http://localhost:${PORT}\n` +
-                    `Log: ${logFilePath}\n`
-                );
-            } catch (_) {}
-            try { fs.copyFileSync(logFilePath, latestLogPath); } catch (_) {}
+                // On success, overwrite crash report with a clean success message
+                try {
+                    fs.writeFileSync(crashReportPath,
+                        `Cabinet PM started successfully at ${new Date().toLocaleString()}\n` +
+                        `URL: http://localhost:${PORT}\n` +
+                        `Log: ${logFilePath}\n`
+                    );
+                } catch (_) {}
+                try { fs.copyFileSync(logFilePath, latestLogPath); } catch (_) {}
 
-            console.log('');
-            console.log('='.repeat(60));
-            console.log(`  ✅ Cabinet PM running on http://localhost:${PORT}`);
-            console.log(`  📋 Default login: admin / cabinet123`);
-            console.log('='.repeat(60));
-            console.log('');
+                console.log('');
+                console.log('='.repeat(60));
+                console.log(`  ✅ Cabinet PM running on http://localhost:${PORT}`);
+                console.log(`  📋 Default login: admin / cabinet123`);
+                console.log('='.repeat(60));
+                console.log('');
 
-            if (app.locals.allowAppExit) {
-                armAppLifetime(server);
-            }
-        }).on('error', (err) => {
-            if (err.code === 'EADDRINUSE') {
-                alreadyRunning(PORT);
-            } else {
-                fatal('HTTP server error', err);
-            }
-        });
-        // Default requestTimeout is 5 minutes. A large PM report can print longer than that.
-        server.requestTimeout = 20 * 60 * 1000;
-        server.headersTimeout = 21 * 60 * 1000;
+                if (app.locals.allowAppExit) {
+                    armAppLifetime(server);
+                }
+            });
+            // Default requestTimeout is 5 minutes. A large PM report can print longer than that.
+            server.requestTimeout = 20 * 60 * 1000;
+            server.headersTimeout = 21 * 60 * 1000;
+            server.on('error', (err) => {
+                if (err.code === 'EADDRINUSE' && bindAttempts < 2) {
+                    takeOverFromOtherInstance()
+                        .then((result) => {
+                            if (result && result.portFree) {
+                                stamp('REPLACE', 'Port was busy. Closed the other copy and opening again.');
+                                bindServer();
+                                return;
+                            }
+                            alreadyRunning(PORT);
+                        })
+                        .catch((retryErr) => fatal('HTTP server error', retryErr));
+                    return;
+                }
+                if (err.code === 'EADDRINUSE') {
+                    alreadyRunning(PORT);
+                } else {
+                    fatal('HTTP server error', err);
+                }
+            });
+        }
+        bindServer();
     })
     .catch((err) => {
         fatal('Database initialisation failed', err);

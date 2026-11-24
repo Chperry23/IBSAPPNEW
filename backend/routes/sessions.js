@@ -3,7 +3,7 @@ const router = express.Router();
 const { v4: uuidv4 } = require('uuid');
 const db = require('../config/database');
 const requireAuth = require('../middleware/auth');
-const { findChrome, getPuppeteer } = require('../utils/chrome');
+const { findChrome, getPuppeteer, PDF_BROWSER_ARGS, setOfflinePdfContent } = require('../utils/chrome');
 const { getSharedStyles, generateSingleCabinetHtml, generateRiskAssessmentPage, generateCoverPage, generateCabinetsSectionDividerPage } = require('../services/pdf/cabinetReport');
 const { generateMaintenanceReportPage } = require('../services/pdf/maintenanceReport');
 const { generateDiagnosticsSummary, generateControllerBreakdown } = require('../services/pdf/diagnosticsReport');
@@ -15,6 +15,7 @@ const {
   normalizeNodeNameKey,
 } = require('../utils/session-node-list');
 const { syncFieldsForInsert, softDeleteSyncRow } = require('../utils/sync-write-helper');
+const { stampBlankMaintenanceNames } = require('../utils/stamp-node-names');
 const {
   applySelectedNodeScope,
   copySessionExclusionTombstones,
@@ -724,10 +725,11 @@ router.post('/:sessionId/export-pdfs', requireAuth, async (req, res) => {
       // Maintenance rows for custom/non-registry nodes (name stored on maintenance row)
       for (const m of maintenanceRows) {
         if (existingIds.has(String(m.node_id))) continue;
-        if (!m.is_custom_node && !m.node_name) continue;
+        const storedName = String(m.node_name || '').trim();
+        if (!storedName || /^Node \d+$/i.test(storedName)) continue;
         nodes.push({
           id: m.node_id,
-          node_name: m.node_name || `Node ${m.node_id}`,
+          node_name: storedName,
           node_type: m.node_type || 'Unknown',
           model: null,
           serial: null,
@@ -974,7 +976,6 @@ router.post('/:sessionId/export-pdfs', requireAuth, async (req, res) => {
       <head>
         <meta charset="UTF-8">
         <title>PM Session Report - ${session.session_name}</title>
-        <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
         <style>
           body { font-family: Arial, sans-serif; font-size: 12px; line-height: 1.4; margin: 0; padding: 20px; color: #333; }
           .page-break { page-break-before: always; }
@@ -1019,18 +1020,17 @@ router.post('/:sessionId/export-pdfs', requireAuth, async (req, res) => {
       executablePath: chromePath,
       headless: 'new',
       protocolTimeout: pdfTimeoutMs,
-      args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-gpu', '--disable-web-security'],
+      args: PDF_BROWSER_ARGS,
     });
     log('Browser launched');
     let pdfBuffer;
     try {
       const page = await browser.newPage();
       page.setDefaultTimeout(pdfTimeoutMs);
-      log('Setting page content (waitUntil: networkidle0, timeout: 15m)...');
-      await page.setContent(fullHtml, { waitUntil: 'networkidle0', timeout: pdfTimeoutMs });
+      log('Setting page content...');
+      await setOfflinePdfContent(page, fullHtml, 60 * 1000);
       log('Page content set');
-      // Wait for Chart.js to render (done in Node, not browser context, so pkg serialization is not an issue)
-      await new Promise(r => setTimeout(r, 800));
+      await new Promise(r => setTimeout(r, 200));
       log('Generating PDF buffer...');
       pdfBuffer = await page.pdf({
         format: 'A4',
@@ -1072,8 +1072,9 @@ router.post('/:sessionId/timer', requireAuth, async (req, res) => {
   try {
     const session = await db.prepare('SELECT * FROM sessions WHERE id = ?').get([sessionId]);
     if (!session) return res.status(404).json({ error: 'Session not found' });
-    if (session.status === 'completed') {
-      return res.status(400).json({ error: 'Cannot change timer on a completed session' });
+    const completed = session.status === 'completed';
+    if (completed && action === 'start') {
+      return res.status(400).json({ error: 'Cannot start the timer on a completed session. You can still correct the logged time.' });
     }
 
     let crew = Math.max(1, Math.min(50, parseInt(crewRaw != null ? crewRaw : session.crew_count, 10) || 1));
@@ -1105,7 +1106,7 @@ router.post('/:sessionId/timer', requireAuth, async (req, res) => {
           )
           .run([active, crew, sessionId]);
       }
-    } else if (action === 'pause') {
+    } else if (action === 'pause' || action === 'stop') {
       await flushSessionTimer(sessionId);
       if (crewRaw != null) {
         await db
@@ -1114,6 +1115,17 @@ router.post('/:sessionId/timer', requireAuth, async (req, res) => {
           )
           .run([crew, sessionId]);
       }
+    } else if (action === 'set_time') {
+      if (Number(session.timer_running) === 1) await flushSessionTimer(sessionId);
+      const secs = Math.max(0, Math.min(60 * 60 * 24 * 60, parseInt(req.body?.active_seconds, 10) || 0));
+      await db
+        .prepare(
+          `UPDATE sessions
+           SET active_seconds = ?, timer_running = 0, timer_started_at = NULL,
+               synced = 0, updated_at = CURRENT_TIMESTAMP
+           WHERE id = ?`
+        )
+        .run([secs, sessionId]);
     } else if (action === 'reset') {
       await db
         .prepare(
@@ -1124,7 +1136,7 @@ router.post('/:sessionId/timer', requireAuth, async (req, res) => {
         )
         .run([sessionId]);
     } else {
-      return res.status(400).json({ error: 'action must be start, pause, set_crew, or reset' });
+      return res.status(400).json({ error: 'action must be start, pause, stop, set_time, set_crew, or reset' });
     }
 
     const updated = await db.prepare('SELECT * FROM sessions WHERE id = ?').get([sessionId]);
@@ -1257,6 +1269,14 @@ router.put('/:sessionId/complete', requireAuth, async (req, res) => {
       }
     }
     
+    // Save each machine's name on its maintenance row so this visit stays readable
+    // after the customer's system registry is replaced.
+    try {
+      await stampBlankMaintenanceNames(db, session.customer_id, sessionId);
+    } catch (stampError) {
+      console.error('Error saving equipment names on completion:', stampError);
+    }
+
     // Stop labor timer and mark the session completed
     await flushSessionTimer(sessionId);
     const result = await db.prepare('UPDATE sessions SET status = ?, completed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP, synced = 0 WHERE id = ?').run(['completed', sessionId]);

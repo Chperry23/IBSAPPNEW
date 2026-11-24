@@ -31,6 +31,7 @@ import api from '../services/api';
 import soundSystem from '../utils/sounds';
 import { formatSessionNameWithLabel } from '../utils/sessionName';
 import DellPartsPanel from '../components/DellPartsPanel';
+import PowerSupplyTrends from '../components/PowerSupplyTrends';
 import SessionNodeScopePicker from '../components/SessionNodeScopePicker';
 
 export default function CustomerDetail() {
@@ -46,6 +47,7 @@ export default function CustomerDetail() {
   );
   const [notes, setNotes] = useState([]);
   const [notesLoading, setNotesLoading] = useState(false);
+  const [notesOpen, setNotesOpen] = useState(false);
   const [newNote, setNewNote] = useState('');
   const [savingNote, setSavingNote] = useState(false);
   const [editingNote, setEditingNote] = useState(null);
@@ -1342,166 +1344,122 @@ export default function CustomerDetail() {
       </div>
 
       <div className="card">
-        <div className="card-header !pb-0">
-          <div className="tabs border-0">
-            <button
-              type="button"
-              onClick={() => setActiveTab('active')}
-              className={`tab ${activeTab === 'active' ? 'tab-active' : ''}`}
-            >
-              Active sessions ({activeSessions.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('completed')}
-              className={`tab ${activeTab === 'completed' ? 'tab-active' : ''}`}
-            >
-              Completed ({completedSessions.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('notes')}
-              className={`tab ${activeTab === 'notes' ? 'tab-active' : ''}`}
-            >
-              Site notes ({notes.length})
-            </button>
-            <button
-              type="button"
-              onClick={openPartsTab}
-              className={`tab ${activeTab === 'parts' ? 'tab-active' : ''}`}
-            >
-              Dell Parts
-            </button>
+        <div className="flex items-center justify-between gap-3 border-b border-[var(--border-subtle)] px-4 py-3">
+          <div>
+            <h3 className="text-base font-semibold text-gray-100">Site notes</h3>
+            <p className="text-xs text-gray-500">Shown here so they are not buried under the session list.</p>
           </div>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={() => setNotesOpen((open) => !open)}
+          >
+            <ChevronDown className={`h-4 w-4 transition-transform ${notesOpen ? 'rotate-180' : ''}`} aria-hidden />
+            {notesOpen ? 'Collapse' : notes.length > 1 ? `Show all ${notes.length}` : 'Add or edit'}
+          </button>
         </div>
-        {/* Site Notes Panel */}
-        {activeTab === 'notes' && (
-          <div className="p-6 space-y-4">
-            {/* Toolbar: add note + SharePoint sync */}
-            <div className="flex flex-col md:flex-row gap-3">
+        <div className="space-y-3 p-4">
+          {notesLoading ? (
+            <p className="text-sm text-gray-400">Loading notes...</p>
+          ) : notes.length === 0 ? (
+            <p className="text-sm italic text-gray-500">No site notes yet.</p>
+          ) : (
+            notes.slice(0, 1).map((note) => (
+              <div key={note.id} className="rounded-lg border border-amber-700/40 bg-amber-950/20 p-3">
+                <p className="whitespace-pre-wrap text-gray-100">{note.note}</p>
+                <p className="mt-1 text-xs text-gray-500">
+                  {note.created_by ? `By ${note.created_by} · ` : ''}
+                  {new Date(note.created_at).toLocaleString()}
+                  {note.source === 'sharepoint' ? ' · SharePoint' : ''}
+                </p>
+              </div>
+            ))
+          )}
+          {!notesOpen && notes.length > 1 && (
+            <p className="text-xs text-gray-500">{notes.length - 1} more note{notes.length - 1 === 1 ? '' : 's'} collapsed.</p>
+          )}
+        </div>
+        {notesOpen && (
+          <div className="space-y-4 border-t border-[var(--border-subtle)] p-4">
+            <div className="flex flex-col gap-3 md:flex-row">
               <div className="flex-1 space-y-2">
-                <label className="form-label">New Site Note</label>
+                <label className="form-label">New site note</label>
                 <textarea
                   className="form-input w-full"
                   rows={3}
                   placeholder="e.g. Customer is strict about blowing out computers. Main server room is in Building B."
                   value={newNote}
-                  onChange={e => setNewNote(e.target.value)}
-                  onKeyDown={e => { if (e.key === 'Enter' && e.ctrlKey) handleAddNote(); }}
+                  onChange={(e) => setNewNote(e.target.value)}
+                  onKeyDown={(e) => { if (e.key === 'Enter' && e.ctrlKey) handleAddNote(); }}
                 />
-                <button
-                  className="btn btn-primary"
-                  onClick={handleAddNote}
-                  disabled={savingNote || !newNote.trim()}
-                >
-                  {savingNote ? 'Saving...' : '+ Add Note'}
+                <button className="btn btn-primary" onClick={handleAddNote} disabled={savingNote || !newNote.trim()}>
+                  {savingNote ? 'Saving...' : '+ Add note'}
                 </button>
               </div>
               <div className="flex flex-col justify-start gap-2 md:w-48">
                 <label className="form-label">SharePoint</label>
                 <button
-                  className="btn btn-secondary flex items-center gap-2 justify-center"
+                  className="btn btn-secondary flex items-center justify-center gap-2"
                   onClick={handleSharePointSync}
                   disabled={spSyncing}
                   title="Pull latest notes from ECI SharePoint site notes list"
                 >
-                  {spSyncing ? '⏳ Syncing...' : '☁️ Sync from SharePoint'}
+                  {spSyncing ? 'Syncing...' : 'Sync from SharePoint'}
                 </button>
-                {spLastSync && (
-                  <p className="text-xs text-gray-500 text-center">Last sync: {spLastSync}</p>
-                )}
-                <p className="text-xs text-gray-600 text-center">Matches by Dongle ID</p>
+                {spLastSync && <p className="text-center text-xs text-gray-500">Last sync: {spLastSync}</p>}
               </div>
             </div>
-
-            {/* Notes list */}
-            {notesLoading ? (
-              <p className="text-gray-400 text-sm">Loading notes...</p>
-            ) : notes.length === 0 ? (
-              <p className="text-gray-500 text-sm italic">No site notes yet. Add one above.</p>
-            ) : (
-              <div className="space-y-3">
-                {notes.map(note => (
-                  <div key={note.id} className="bg-gray-700 rounded-lg p-4 border border-gray-600">
-                    {editingNote === note.id ? (
-                      <div className="space-y-2">
-                        <textarea
-                          className="form-input w-full"
-                          rows={3}
-                          value={editNoteText}
-                          onChange={e => setEditNoteText(e.target.value)}
-                          autoFocus
-                        />
-                        <div className="flex gap-2">
-                          <button
-                            className="btn btn-primary btn-sm"
-                            onClick={() => handleSaveEditNote(note.id)}
-                          >
-                            Save
-                          </button>
-                          <button
-                            className="btn btn-ghost btn-sm"
-                            onClick={() => { setEditingNote(null); setEditNoteText(''); }}
-                          >
-                            Cancel
-                          </button>
-                        </div>
-                      </div>
-                    ) : (
-                      <>
-                        <div className="flex items-start justify-between gap-2 mb-1">
-                          <p className="text-gray-100 whitespace-pre-wrap flex-1">{note.note}</p>
-                          {note.source === 'sharepoint' ? (
-                            <span className="text-xs px-2 py-0.5 rounded-full bg-blue-900/60 text-blue-300 border border-blue-700 shrink-0">☁️ SharePoint</span>
-                          ) : (
-                            <span className="text-xs px-2 py-0.5 rounded-full bg-gray-700 text-gray-400 border border-gray-600 shrink-0">📱 App</span>
-                          )}
-                        </div>
-                        <div className="flex items-center justify-between mt-2">
-                          <span className="text-xs text-gray-500">
-                            {note.created_by && <span className="mr-2">By {note.created_by}</span>}
-                            {new Date(note.created_at).toLocaleString()}
-                            {note.updated_at !== note.created_at && ' (edited)'}
-                          </span>
-                          <div className="flex gap-3">
-                            <button
-                              className="text-blue-400 hover:text-blue-300 text-sm"
-                              onClick={() => { setEditingNote(note.id); setEditNoteText(note.note); }}
-                            >
-                              Edit
-                            </button>
-                            {note.source !== 'sharepoint' && (
-                              <button
-                                className="text-sky-400 hover:text-sky-300 text-sm"
-                                title="Push this note to SharePoint"
-                                onClick={async () => {
-                                  try {
-                                    const r = await api.request(`/api/sharepoint/push-note/${note.id}`, { method: 'POST' });
-                                    if (r.success) { showMessage('Note pushed to SharePoint ☁️', 'success'); await loadNotes(); }
-                                    else showMessage(r.error || 'Push failed', 'error');
-                                  } catch (e) { showMessage('Push error: ' + e.message, 'error'); }
-                                }}
-                              >
-                                ☁️ Push
-                              </button>
-                            )}
-                            <button
-                              className="text-red-400 hover:text-red-300 text-sm"
-                              onClick={() => handleDeleteNote(note.id)}
-                            >
-                              Delete
-                            </button>
-                          </div>
-                        </div>
-                      </>
-                    )}
+            {notes.map((note) => (
+              <div key={`edit-${note.id}`} className="rounded-lg border border-gray-600 bg-gray-700 p-4">
+                {editingNote === note.id ? (
+                  <div className="space-y-2">
+                    <textarea className="form-input w-full" rows={3} value={editNoteText} onChange={(e) => setEditNoteText(e.target.value)} autoFocus />
+                    <div className="flex gap-2">
+                      <button className="btn btn-primary btn-sm" onClick={() => handleSaveEditNote(note.id)}>Save</button>
+                      <button className="btn btn-ghost btn-sm" onClick={() => { setEditingNote(null); setEditNoteText(''); }}>Cancel</button>
+                    </div>
                   </div>
-                ))}
+                ) : (
+                  <div className="flex items-start justify-between gap-3">
+                    <p className="line-clamp-2 flex-1 text-sm text-gray-300">{note.note}</p>
+                    <button className="text-sm text-blue-400 hover:text-blue-300" onClick={() => { setEditingNote(note.id); setEditNoteText(note.note); }}>Edit</button>
+                    {note.source !== 'sharepoint' && (
+                      <button
+                        className="text-sm text-sky-400 hover:text-sky-300"
+                        onClick={async () => {
+                          try {
+                            const r = await api.request(`/api/sharepoint/push-note/${note.id}`, { method: 'POST' });
+                            if (r.success) { showMessage('Note pushed to SharePoint', 'success'); await loadNotes(); }
+                            else showMessage(r.error || 'Push failed', 'error');
+                          } catch (e) { showMessage('Push error: ' + e.message, 'error'); }
+                        }}
+                      >
+                        Push
+                      </button>
+                    )}
+                    <button className="text-sm text-red-400 hover:text-red-300" onClick={() => handleDeleteNote(note.id)}>Delete</button>
+                  </div>
+                )}
               </div>
-            )}
+            ))}
           </div>
         )}
-
+        <div className="card-header !pb-0">
+          <div className="tabs border-0">
+            <button type="button" onClick={() => setActiveTab('active')} className={`tab ${activeTab === 'active' ? 'tab-active' : ''}`}>
+              Active sessions ({activeSessions.length})
+            </button>
+            <button type="button" onClick={() => setActiveTab('completed')} className={`tab ${activeTab === 'completed' ? 'tab-active' : ''}`}>
+              Completed ({completedSessions.length})
+            </button>
+            <button type="button" onClick={() => setActiveTab('power')} className={`tab ${activeTab === 'power' ? 'tab-active' : ''}`}>
+              Power supplies
+            </button>
+            <button type="button" onClick={openPartsTab} className={`tab ${activeTab === 'parts' ? 'tab-active' : ''}`}>
+              Dell Parts
+            </button>
+          </div>
+        </div>
         {/* Dell Parts Panel */}
         {activeTab === 'parts' && (
           <DellPartsPanel
@@ -1513,7 +1471,11 @@ export default function CustomerDetail() {
           />
         )}
 
-        <div className="overflow-x-auto" style={{ display: (activeTab === 'notes' || activeTab === 'parts') ? 'none' : undefined }}>
+        {activeTab === 'power' && (
+          <PowerSupplyTrends customerId={id} />
+        )}
+
+        <div className="overflow-x-auto" style={{ display: (activeTab === 'parts' || activeTab === 'power') ? 'none' : undefined }}>
           <table className="table-dark">
             <thead>
               <tr>

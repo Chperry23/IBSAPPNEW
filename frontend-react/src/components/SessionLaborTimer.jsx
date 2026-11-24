@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Pause, Play, Users } from 'lucide-react';
+import { Pause, Play, RotateCcw, Square, Users } from 'lucide-react';
 import api from '../services/api';
 
 function formatClock(totalSeconds) {
@@ -10,16 +10,33 @@ function formatClock(totalSeconds) {
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}`;
 }
 
+function splitClock(totalSeconds) {
+  const s = Math.max(0, Math.floor(Number(totalSeconds) || 0));
+  return {
+    h: Math.floor(s / 3600),
+    m: Math.floor((s % 3600) / 60),
+    s: s % 60,
+  };
+}
+
 /**
- * PM labor timer + crew count on an active session.
+ * PM labor timer + crew count.
+ * Pause and Stop both freeze the clock. After it is stopped the logged time can be typed in or reset,
+ * including on a completed session.
  */
-export default function SessionLaborTimer({ session, onUpdated, showMessage, disabled = false }) {
+export default function SessionLaborTimer({ session, onUpdated, showMessage }) {
   const [elapsed, setElapsed] = useState(0);
   const [running, setRunning] = useState(false);
   const [crew, setCrew] = useState(1);
   const [busy, setBusy] = useState(false);
   const [baseActive, setBaseActive] = useState(0);
   const [startedAtMs, setStartedAtMs] = useState(null);
+  const [editing, setEditing] = useState(false);
+  const [editH, setEditH] = useState(0);
+  const [editM, setEditM] = useState(0);
+  const [editS, setEditS] = useState(0);
+
+  const completed = session?.status === 'completed';
 
   useEffect(() => {
     if (!session) return;
@@ -73,7 +90,7 @@ export default function SessionLaborTimer({ session, onUpdated, showMessage, dis
   };
 
   const callTimer = async (action, extra = {}) => {
-    if (!session?.id || disabled) return;
+    if (!session?.id) return;
     setBusy(true);
     try {
       const res = await api.sessionTimer(session.id, { action, ...extra });
@@ -86,19 +103,29 @@ export default function SessionLaborTimer({ session, onUpdated, showMessage, dis
     }
   };
 
-  if (!session || session.status === 'completed') {
-    const doneSecs = Math.max(0, Number(session?.active_seconds) || 0);
-    if (!session || doneSecs <= 0) return null;
-    return (
-      <div className="flex flex-wrap items-center gap-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface)] px-3 py-2 text-sm text-gray-300">
-        <span className="font-mono text-base text-gray-100">{formatClock(doneSecs)}</span>
-        <span className="text-xs text-gray-500">
-          Logged · crew {Math.max(1, Number(session.crew_count) || 1)} ·{' '}
-          {((doneSecs * Math.max(1, Number(session.crew_count) || 1)) / 3600).toFixed(1)} person-hrs
-        </span>
-      </div>
-    );
-  }
+  const openEdit = () => {
+    const parts = splitClock(elapsed);
+    setEditH(parts.h);
+    setEditM(parts.m);
+    setEditS(parts.s);
+    setEditing(true);
+  };
+
+  const saveEdit = async () => {
+    const h = Math.max(0, parseInt(editH, 10) || 0);
+    const m = Math.min(59, Math.max(0, parseInt(editM, 10) || 0));
+    const s = Math.min(59, Math.max(0, parseInt(editS, 10) || 0));
+    await callTimer('set_time', { active_seconds: h * 3600 + m * 60 + s });
+    setEditing(false);
+  };
+
+  const resetTimer = () => {
+    if (!window.confirm('Reset the labor timer to 00:00:00?')) return;
+    callTimer('reset');
+    setEditing(false);
+  };
+
+  if (!session) return null;
 
   return (
     <div className="flex flex-wrap items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface)] px-3 py-2">
@@ -109,17 +136,19 @@ export default function SessionLaborTimer({ session, onUpdated, showMessage, dis
       >
         {formatClock(elapsed)}
       </span>
-      {running ? (
-        <button
-          type="button"
-          className="btn btn-secondary btn-sm"
-          disabled={busy}
-          onClick={() => callTimer('pause')}
-        >
-          <Pause className="h-3.5 w-3.5" aria-hidden />
-          Pause
-        </button>
-      ) : (
+      {running && (
+        <>
+          <button type="button" className="btn btn-secondary btn-sm" disabled={busy} onClick={() => callTimer('pause')}>
+            <Pause className="h-3.5 w-3.5" aria-hidden />
+            Pause
+          </button>
+          <button type="button" className="btn btn-secondary btn-sm" disabled={busy} onClick={() => callTimer('stop')}>
+            <Square className="h-3.5 w-3.5" aria-hidden />
+            Stop
+          </button>
+        </>
+      )}
+      {!running && !completed && (
         <button
           type="button"
           className="btn btn-primary btn-sm"
@@ -130,6 +159,29 @@ export default function SessionLaborTimer({ session, onUpdated, showMessage, dis
           Start
         </button>
       )}
+      {!running && !editing && (
+        <button type="button" className="btn btn-secondary btn-sm" disabled={busy} onClick={openEdit}>
+          Edit time
+        </button>
+      )}
+      {!running && (
+        <button type="button" className="btn btn-secondary btn-sm" disabled={busy} onClick={resetTimer}>
+          <RotateCcw className="h-3.5 w-3.5" aria-hidden />
+          Reset
+        </button>
+      )}
+      {editing && (
+        <span className="flex items-center gap-1 text-xs text-gray-300">
+          <input type="number" min={0} className="form-input !min-h-8 w-14 !px-2 !py-1" value={editH} onChange={(e) => setEditH(e.target.value)} aria-label="Hours" />
+          h
+          <input type="number" min={0} max={59} className="form-input !min-h-8 w-14 !px-2 !py-1" value={editM} onChange={(e) => setEditM(e.target.value)} aria-label="Minutes" />
+          m
+          <input type="number" min={0} max={59} className="form-input !min-h-8 w-14 !px-2 !py-1" value={editS} onChange={(e) => setEditS(e.target.value)} aria-label="Seconds" />
+          s
+          <button type="button" className="btn btn-primary btn-sm" disabled={busy} onClick={saveEdit}>Save</button>
+          <button type="button" className="btn btn-ghost btn-sm" disabled={busy} onClick={() => setEditing(false)}>Cancel</button>
+        </span>
+      )}
       <label className="ml-1 flex items-center gap-1.5 text-xs text-gray-400">
         <Users className="h-3.5 w-3.5" aria-hidden />
         Crew
@@ -139,13 +191,14 @@ export default function SessionLaborTimer({ session, onUpdated, showMessage, dis
           max={50}
           className="form-input !min-h-8 w-14 !px-2 !py-1 text-sm"
           value={crew}
-          disabled={busy || disabled}
+          disabled={busy || completed}
           onChange={(e) => setCrew(Math.max(1, Math.min(50, parseInt(e.target.value, 10) || 1)))}
-          onBlur={() => callTimer('set_crew', { crew_count: crew })}
+          onBlur={() => { if (!completed) callTimer('set_crew', { crew_count: crew }); }}
         />
       </label>
       <span className="text-xs text-gray-500">
         {((elapsed * Math.max(1, crew)) / 3600).toFixed(1)} person-hrs
+        {completed ? ' · completed session' : ''}
       </span>
     </div>
   );

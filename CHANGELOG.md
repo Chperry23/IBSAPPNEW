@@ -8,7 +8,57 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- 
+
+## [2.0.30] - 2026-11-11
+
+### Fixed
+- Session, cabinet, and I&I reports print from the HTML already on the tablet. Chrome is not allowed to open an internet address while generating a PDF.
+
+## [2.0.29] - 2026-11-11
+
+### Fixed
+- Clicking the desktop icon while Cabinet PM is already open closes that copy and opens a new window. The extra click no longer starts and then quits.
+- A session report no longer waits on the internet. It was loading an unused chart script from a public site and could sit on “Generating session report” for up to 15 minutes, including on a small session.
+
+## [2.0.28] - 2026-11-10
+
+### Fixed
+- Power-supply history keeps one chart per cabinet when the cabinet is renamed. Visits line up by the controllers assigned to the cabinet, including older visits that saved only the controller id. On SPU, Server Room Cab 1 through Cab 5 stay with M&X Reactor, O&N Reactor, R Reactor, Spu DeltaV Charm, and ISO Blend.
+
+## [2.0.27] - 2026-11-10
+
+### Changed
+- The power-supply chart scales to the actual readings, so a change of a few tenths of a volt is visible. Pick DC, line-to-neutral, line-to-ground, or neutral-to-ground.
+
+## [2.0.26] - 2026-11-10
+
+### Added
+- Customer profile has a Power supplies tab. It lists each cabinet’s power-supply readings across PM visits, with the visit date, and treats two cabinets as the same one when they share a controller even if the cabinet was renamed.
+
+### Changed
+- Site notes sit above the session tabs on the customer profile. The newest note stays visible, and the rest collapse until you open them.
+- The session labor timer can be paused, stopped, typed in, or reset after it is stopped. A completed session can still have its logged time corrected.
+
+## [2.0.25] - 2026-11-09
+
+### Changed
+- Assigning cabinets to locations: pushing cabinets no longer closes the window, so you can keep assigning. The cabinet list shows the ones with no location first, and the ones that already have a location below under their own heading, dimmed and tagged with the location name.
+
+### Fixed
+- Completed sessions keep the equipment names saved on that visit. A later system registry import does not rename those saved rows, and leftover ids are no longer shown as "Node 135" or "Node 2000509".
+- Completing a session saves each machine's name on its maintenance row, so the visit still reads correctly after the customer's system registry is replaced.
+- Opening a session no longer discards the Perf Index or Free Time value when two rows share a machine name. The value is copied to the row that is shown.
+- A computer is no longer listed in the controller table because its saved type says Controller.
+
+## [2.0.24] - 2026-11-09
+
+### Added
 - Cabinet PM sets its own process to High priority each time it starts, so sync keeps more of the CPU without a manual command.
+
+### Fixed
+- Importing a system registry after deleting that customer's registry brings the machines back. Deleted rows were still holding the names, so the new file was rejected and the page stayed empty.
+- Controller Perf Index and Free Time on a session are saved as you type, and they are still there after you leave the page and come back.
 
 ## [2.0.23] - 2026-11-02
 

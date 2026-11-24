@@ -363,9 +363,10 @@ export default function SessionDetailFull() {
           'success'
         );
       }
-      setShowBulkAssignModal(false);
+      // Keep the window open so the next group can be pushed. Cabinets just moved
+      // drop to the "Already assigned" part of the left list once the data reloads.
       setBulkAssignCabinetIds([]);
-      loadSessionData();
+      await loadSessionData();
     } catch (error) {
       soundSystem.playError();
       showMessage('Error assigning cabinets', 'error');
@@ -761,7 +762,6 @@ export default function SessionDetailFull() {
 
         <SessionLaborTimer
           session={session}
-          disabled={session.status === 'completed'}
           showMessage={showMessage}
           onUpdated={(updated) => {
             if (!updated) return;
@@ -1572,7 +1572,8 @@ export default function SessionDetailFull() {
             </div>
             <div className="modal-panel-body flex-1 overflow-hidden">
               <p className="mb-3 text-sm text-gray-400">
-                Select cabinets on the left, pick a location on the right, then push them over.
+                Select cabinets on the left, pick a location on the right, then push them over. The window stays open
+                so you can keep going. Cabinets that already have a location move to the bottom of the list.
               </p>
               <div className="grid grid-cols-1 gap-4 md:grid-cols-[1fr_auto_1fr] md:items-stretch">
                 {/* Left: cabinets */}
@@ -1590,11 +1591,12 @@ export default function SessionDetailFull() {
                             const q = bulkAssignCabinetFilter.trim().toLowerCase();
                             const ids = cabinets
                               .filter((c) => !q || (c.cabinet_name || '').toLowerCase().includes(q))
+                              .filter((c) => !(c.location_id && locations.some((l) => l.id === c.location_id)))
                               .map((c) => c.id);
                             setBulkAssignCabinetIds(ids);
                           }}
                         >
-                          Select all
+                          Select not assigned
                         </button>
                         <button
                           type="button"
@@ -1615,21 +1617,35 @@ export default function SessionDetailFull() {
                     />
                   </div>
                   <ul className="assign-scroll flex-1 p-2 space-y-0.5">
-                    {cabinets
-                      .filter((c) => {
-                        const q = bulkAssignCabinetFilter.trim().toLowerCase();
-                        if (!q) return true;
-                        return (c.cabinet_name || '').toLowerCase().includes(q);
-                      })
-                      .map((c) => {
+                    {(() => {
+                      const q = bulkAssignCabinetFilter.trim().toLowerCase();
+                      const visible = cabinets.filter(
+                        (c) => !q || (c.cabinet_name || '').toLowerCase().includes(q)
+                      );
+                      const isAssigned = (c) =>
+                        Boolean(c.location_id) && locations.some((l) => l.id === c.location_id);
+                      const notAssigned = visible.filter((c) => !isAssigned(c));
+                      const assigned = visible
+                        .filter(isAssigned)
+                        .sort((a, b) => {
+                          const la = locations.find((l) => l.id === a.location_id)?.location_name || '';
+                          const lb = locations.find((l) => l.id === b.location_id)?.location_name || '';
+                          return la.localeCompare(lb) || (a.cabinet_name || '').localeCompare(b.cabinet_name || '');
+                        });
+
+                      const renderRow = (c, done) => {
                         const locName =
-                          locations.find((l) => l.id === c.location_id)?.location_name || 'Unassigned';
+                          locations.find((l) => l.id === c.location_id)?.location_name || '';
                         const checked = bulkAssignCabinetIds.includes(c.id);
                         return (
                           <li key={c.id}>
                             <label
                               className={`flex cursor-pointer items-start gap-2 rounded px-2 py-1.5 text-sm hover:bg-[var(--surface-hover)] ${
-                                checked ? 'bg-blue-950/40' : ''
+                                checked
+                                  ? 'bg-blue-950/40'
+                                  : done
+                                    ? 'border-l-2 border-emerald-700/70 bg-emerald-950/20'
+                                    : ''
                               }`}
                             >
                               <input
@@ -1638,16 +1654,50 @@ export default function SessionDetailFull() {
                                 checked={checked}
                                 onChange={() => toggleBulkCabinet(c.id)}
                               />
-                              <span className="min-w-0">
-                                <span className="block truncate font-medium text-gray-100">
+                              <span className="min-w-0 flex-1">
+                                <span
+                                  className={`block truncate font-medium ${
+                                    done ? 'text-gray-400' : 'text-gray-100'
+                                  }`}
+                                >
                                   {c.cabinet_name}
                                 </span>
-                                <span className="block truncate text-xs text-gray-500">{locName}</span>
+                                {done ? (
+                                  <span className="mt-0.5 inline-flex max-w-full items-center gap-1 rounded bg-emerald-900/50 px-1.5 py-0.5 text-xs text-emerald-300">
+                                    <span aria-hidden>✓</span>
+                                    <span className="truncate">{locName}</span>
+                                  </span>
+                                ) : (
+                                  <span className="block truncate text-xs text-amber-400/80">
+                                    Not assigned yet
+                                  </span>
+                                )}
                               </span>
                             </label>
                           </li>
                         );
-                      })}
+                      };
+
+                      return (
+                        <>
+                          <li className="px-2 pb-1 pt-1 text-[11px] font-semibold uppercase tracking-wide text-amber-400/90">
+                            Not assigned yet ({notAssigned.length})
+                          </li>
+                          {notAssigned.length === 0 && (
+                            <li className="px-2 py-2 text-xs text-gray-500">
+                              {visible.length ? 'Every cabinet here has a location.' : 'No cabinets match.'}
+                            </li>
+                          )}
+                          {notAssigned.map((c) => renderRow(c, false))}
+                          {assigned.length > 0 && (
+                            <li className="mt-2 border-t border-[var(--border-strong)] px-2 pb-1 pt-2 text-[11px] font-semibold uppercase tracking-wide text-emerald-400/90">
+                              Already assigned ({assigned.length})
+                            </li>
+                          )}
+                          {assigned.map((c) => renderRow(c, true))}
+                        </>
+                      );
+                    })()}
                   </ul>
                 </div>
 
@@ -1731,7 +1781,7 @@ export default function SessionDetailFull() {
                 className="btn btn-secondary"
                 onClick={() => setShowBulkAssignModal(false)}
               >
-                Cancel
+                Done
               </button>
               <button
                 type="button"

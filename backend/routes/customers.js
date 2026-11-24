@@ -4,6 +4,7 @@ const db = require('../config/database');
 const requireAuth = require('../middleware/auth');
 const { v4: uuidv4 } = require('uuid');
 const { syncFieldsForInsert, afterSyncableWrite, softDeleteSyncRow } = require('../utils/sync-write-helper');
+const { cleanControllerName, applyNodeNames, groupPowerSupplyVisits } = require('../utils/power-supply-history');
 
 async function softDeleteMatching(table, whereSql, params) {
   const rows = await db.prepare(
@@ -330,6 +331,102 @@ router.delete('/:customerId/notes/:noteId', requireAuth, async (req, res) => {
     res.json({ success: true });
   } catch (error) {
     console.error('Delete customer note error:', error);
+    res.status(500).json({ error: 'Database error' });
+  }
+});
+
+function parseJsonArray(raw) {
+  if (Array.isArray(raw)) return raw;
+  if (raw == null || raw === '') return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch (_) {
+    return [];
+  }
+}
+
+function readingNumber(value) {
+  if (value == null || String(value).trim() === '') return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+/** Controller name plus the stored node id. Older cabinets often saved only the id. */
+function controllerRefs(cabinet) {
+  return parseJsonArray(cabinet.controllers).map((item) => {
+    if (typeof item === 'string') return { name: cleanControllerName(item), id: 0 };
+    return {
+      name: cleanControllerName(item?.node_name || item?.name || ''),
+      id: Number(item?.node_id) || 0,
+    };
+  });
+}
+
+function powerSuppliesOf(cabinet) {
+  return parseJsonArray(cabinet.power_supplies).map((ps, index) => ({
+    index: index + 1,
+    voltage_type: ps?.voltage_type || '',
+    line_neutral: readingNumber(ps?.line_neutral),
+    line_ground: readingNumber(ps?.line_ground),
+    neutral_ground: readingNumber(ps?.neutral_ground),
+    dc_reading: readingNumber(ps?.dc_reading),
+    status: ps?.status || '',
+    psu_dead: ps?.psu_dead === true || ps?.psu_dead === 1,
+    comments: ps?.comments || '',
+  })).filter((ps) =>
+    ps.line_neutral != null || ps.line_ground != null || ps.neutral_ground != null || ps.dc_reading != null || ps.status || ps.psu_dead
+  );
+}
+
+/**
+ * Power-supply readings for one customer, grouped into the same physical cabinet across PMs.
+ * A shared controller name links cabinets even when the cabinet name changed.
+ */
+router.get('/:customerId/power-supply-history', requireAuth, async (req, res) => {
+  const customerId = parseInt(req.params.customerId, 10);
+  try {
+    const rows = await db.prepare(`
+      SELECT s.id AS session_id, s.session_name, s.status, s.created_at, s.completed_at,
+             c.id AS cabinet_id, c.cabinet_name, c.controllers, c.power_supplies
+      FROM sessions s
+      JOIN cabinets c ON c.pm_session_id = s.id AND COALESCE(c.deleted, 0) = 0
+      WHERE s.customer_id = ? AND COALESCE(s.deleted, 0) = 0
+      ORDER BY COALESCE(s.completed_at, s.created_at) ASC
+    `).all([customerId]);
+
+    const visits = [];
+    for (const row of rows) {
+      const supplies = powerSuppliesOf(row);
+      if (!supplies.length) continue;
+      visits.push({
+        session_id: row.session_id,
+        session_name: row.session_name,
+        status: row.status,
+        date: row.completed_at || row.created_at,
+        cabinet_id: row.cabinet_id,
+        cabinet_name: row.cabinet_name || 'Cabinet',
+        refs: controllerRefs(row),
+        supplies,
+      });
+    }
+
+    const missingIds = [...new Set(visits.flatMap((visit) => visit.refs
+      .filter((ref) => !ref.name && ref.id > 0)
+      .map((ref) => ref.id)))];
+    let nodeRows = [];
+    if (missingIds.length) {
+      const placeholders = missingIds.map(() => '?').join(',');
+      nodeRows = await db.prepare(
+        `SELECT id, customer_id, node_name FROM nodes WHERE id IN (${placeholders})`
+      ).all(missingIds);
+    }
+    applyNodeNames(visits, nodeRows, customerId);
+    const cabinets = groupPowerSupplyVisits(visits);
+
+    res.json({ cabinets });
+  } catch (error) {
+    console.error('Power supply history error:', error);
     res.status(500).json({ error: 'Database error' });
   }
 });
