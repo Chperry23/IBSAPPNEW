@@ -2,7 +2,7 @@ const express = require('express');
 const router = express.Router();
 const db = require('../config/database');
 const requireAuth = require('../middleware/auth');
-const { findChrome, getPuppeteer, PDF_BROWSER_ARGS, setOfflinePdfContent } = require('../utils/chrome');
+const { pdfSupported, setOfflinePdfContent, withPdfPage } = require('../utils/chrome');
 const { generateIIPDF, generateCombinedIIPDF, buildBlankIIChecklistItems } = require('../services/pdf/iiReport');
 const { v4: uuidv4 } = require('uuid');
 const crypto = require('crypto');
@@ -474,9 +474,8 @@ router.delete('/api/ii-documents/:documentId', requireAuth, async (req, res) => 
 // Export I&I document as PDF
 router.post('/api/ii-documents/:documentId/export-pdf', requireAuth, async (req, res) => {
   const { documentId } = req.params;
-  const pptr = getPuppeteer();
-  if (!pptr) {
-    return res.status(503).json({ error: 'PDF export is not available', details: 'Puppeteer is not available in this build. Install Google Chrome or Edge and use a full build with PDF support.' });
+  if (!pdfSupported()) {
+    return res.status(503).json({ error: 'PDF export is not available', details: 'Reports print with Microsoft Edge or Google Chrome. Neither was found on this tablet.' });
   }
   try {
     // Get document details
@@ -502,29 +501,14 @@ router.post('/api/ii-documents/:documentId/export-pdf', requireAuth, async (req,
     // Generate PDF content
     const pdfContent = generateIIPDF(document, session, checklistItems, equipmentUsed);
     
-    // Generate PDF using Puppeteer
-    const browser = await pptr.launch({
-      executablePath: await findChrome(),
-      headless: "new",
-      args: PDF_BROWSER_ARGS,
+    const pdfBuffer = await withPdfPage(async (page) => {
+      await setOfflinePdfContent(page, pdfContent, 90000);
+      return page.pdf({
+        format: 'A4',
+        printBackground: true,
+        margin: { top: '0.5in', right: '0.5in', bottom: '0.5in', left: '0.5in' },
+      });
     });
-    
-    const page = await browser.newPage();
-    page.setDefaultTimeout(90000); // 90 second timeout
-    await setOfflinePdfContent(page, pdfContent, 90000);
-    
-    const pdfBuffer = await page.pdf({
-      format: 'A4',
-      printBackground: true,
-      margin: {
-        top: '0.5in',
-        right: '0.5in',
-        bottom: '0.5in',
-        left: '0.5in'
-      }
-    });
-    
-    await browser.close();
     
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader('Content-Disposition', `attachment; filename="II-Document-${document.document_name.replace(/[^a-zA-Z0-9]/g, '_')}.pdf"`);
@@ -539,9 +523,8 @@ router.post('/api/ii-documents/:documentId/export-pdf', requireAuth, async (req,
 // Export all I&I documents in a session as combined PDF
 router.post('/api/sessions/:sessionId/export-all-ii-pdfs', requireAuth, async (req, res) => {
   const { sessionId } = req.params;
-  const pptr = getPuppeteer();
-  if (!pptr) {
-    return res.status(503).json({ error: 'PDF export is not available', details: 'Puppeteer is not available in this build. Install Google Chrome or Edge and use a full build with PDF support.' });
+  if (!pdfSupported()) {
+    return res.status(503).json({ error: 'PDF export is not available', details: 'Reports print with Microsoft Edge or Google Chrome. Neither was found on this tablet.' });
   }
   try {
     console.log(`🔍 DEBUG: Exporting all I&I PDFs for session: ${sessionId}`);
@@ -572,32 +555,15 @@ router.post('/api/sessions/:sessionId/export-all-ii-pdfs', requireAuth, async (r
     const pdfContent = await generateCombinedIIPDF(session, documents);
     console.log(`✅ DEBUG: PDF content generation completed`);
     
-    // Generate PDF using Puppeteer
-    const browser = await pptr.launch({
-      executablePath: await findChrome(),
-      headless: "new",
-      args: PDF_BROWSER_ARGS,
+    const pdfBuffer = await withPdfPage(async (page) => {
+      await setOfflinePdfContent(page, pdfContent, 120000);
+      return page.pdf({
+        format: 'A4',
+        printBackground: true,
+        timeout: 15 * 60 * 1000,
+        margin: { top: '0.5in', right: '0.5in', bottom: '0.5in', left: '0.5in' },
+      });
     });
-    
-    const page = await browser.newPage();
-    page.setDefaultTimeout(120000); // 2 minute timeout for large content
-    
-    console.log(`🔄 DEBUG: Setting page content (${Math.round(pdfContent.length / 1024)} KB)...`);
-    await setOfflinePdfContent(page, pdfContent, 120000);
-    console.log(`✅ DEBUG: Page content set successfully`);
-    
-    const pdfBuffer = await page.pdf({
-      format: 'A4',
-      printBackground: true,
-      margin: {
-        top: '0.5in',
-        right: '0.5in',
-        bottom: '0.5in',
-        left: '0.5in'
-      }
-    });
-    
-    await browser.close();
     
     const sessionName = session.session_name.replace(/[^a-zA-Z0-9]/g, '_');
     

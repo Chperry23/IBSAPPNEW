@@ -1,3 +1,4 @@
+require('./utils/async-routes');
 const express = require('express');
 const session = require('express-session');
 const bodyParser = require('body-parser');
@@ -13,7 +14,6 @@ const sessionRoutes = require('./routes/sessions');
 const cabinetRoutes = require('./routes/cabinets');
 const nodeRoutes = require('./routes/nodes');
 const nodeMaintenanceRoutes = require('./routes/nodeMaintenance');
-const nodeTrackerRoutes = require('./routes/nodeTracker');
 const diagnosticsRoutes = require('./routes/diagnostics');
 const pmNotesRoutes = require('./routes/pmNotes');
 const iiDocumentsRoutes = require('./routes/iiDocuments');
@@ -24,11 +24,55 @@ const locationRoutes = require('./routes/locations');
 const sharepointRoutes = require('./routes/sharepoint');
 const customErrorTypesRoutes = require('./routes/customErrorTypes');
 const searchRoutes = require('./routes/search');
-const demoReportRoutes = require('./routes/demoReport');
 const dellDispatchesRoutes = require('./routes/dellDispatches');
 const { isLoopbackRequest } = require('./utils/app-lifetime');
+const { getSessionStatus, lockedSessionMessage } = require('./utils/session-schedule');
 
 const PORT = process.env.PORT || 3000;
+
+/**
+ * Login cookies are signed with a random key made once per tablet and kept
+ * next to its database, instead of one key built into every copy of the app.
+ */
+function sessionSecret(appRoot) {
+  if (process.env.CABINET_PM_SESSION_SECRET) return process.env.CABINET_PM_SESSION_SECRET;
+  const dir = process.env.DB_PATH ? path.dirname(process.env.DB_PATH) : path.join(appRoot, 'data');
+  const file = path.join(dir, 'session-secret');
+  try {
+    const existing = fs.readFileSync(file, 'utf8').trim();
+    if (existing.length >= 32) return existing;
+  } catch (_) { /* first start */ }
+  const secret = require('crypto').randomBytes(32).toString('hex');
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(file, secret, { mode: 0o600 });
+  } catch (err) {
+    console.warn('Could not save the session key; logins reset when the app restarts:', err.message);
+  }
+  return secret;
+}
+
+const SCHEDULED_LOCKED_SECTIONS = new Set([
+  'node-maintenance',
+  'diagnostics',
+  'pm-notes',
+  'locations',
+  'custom-node',
+  'session-node',
+  'complete',
+]);
+
+/** Work on a scheduled PM waits until it opens (7 days out) or someone taps Make active. */
+async function blockScheduledSessionWrites(req, res, next) {
+  if (req.method === 'GET' || !SCHEDULED_LOCKED_SECTIONS.has(req.params.section)) return next();
+  try {
+    const status = await getSessionStatus(db, req.params.sessionId);
+    if (status === 'scheduled') {
+      return res.status(403).json({ success: false, error: lockedSessionMessage('scheduled') });
+    }
+  } catch (_) {}
+  return next();
+}
 
 /**
  * Create Express app (shared by backend and tablet entry).
@@ -51,10 +95,10 @@ function createApp(options = {}) {
   app.use(bodyParser.urlencoded({ extended: true, limit: '50mb' }));
 
   app.use(session({
-    secret: 'cabinet-pm-secret-key',
+    secret: options.sessionSecret || sessionSecret(appRoot),
     resave: false,
     saveUninitialized: false,
-    cookie: { secure: false, maxAge: 24 * 60 * 60 * 1000 },
+    cookie: { secure: false, httpOnly: true, sameSite: 'lax', maxAge: 24 * 60 * 60 * 1000 },
   }));
 
   // Build version endpoint — serves build-info.json (no auth required)
@@ -116,6 +160,7 @@ function createApp(options = {}) {
   }
 
   app.use('/', authRoutes);
+  app.use('/api/sessions/:sessionId/:section', blockScheduledSessionWrites);
   app.use('/api/customers', customerImportBundleRoutes);
   app.use('/api/customers', customerRoutes);
   app.use('/api/sessions', sessionRoutes);
@@ -123,7 +168,6 @@ function createApp(options = {}) {
   app.use('/', nodeRoutes);
   app.use('/api/sessions', nodeMaintenanceRoutes);
   app.use('/api/customers', nodeMaintenanceRoutes);
-  app.use('/api/sessions', nodeTrackerRoutes);
   app.use('/api/sessions', diagnosticsRoutes);
   app.use('/api/sessions', pmNotesRoutes);
   app.use('/api/analytics', require('./routes/analytics'));
@@ -133,7 +177,6 @@ function createApp(options = {}) {
   app.use('/api', locationRoutes);
   app.use('/api/custom-error-types', customErrorTypesRoutes);
   app.use('/api', searchRoutes);
-  app.use('/api/reports/demo-pm', demoReportRoutes);
   app.use('/', dellDispatchesRoutes);
   app.use('/', require('./routes/updates'));
   app.use('/', sharepointRoutes);
@@ -154,8 +197,9 @@ function createApp(options = {}) {
       const stats = await db.prepare(`
         SELECT 
           (SELECT COUNT(*) FROM customers) as total_customers,
-          (SELECT COUNT(*) FROM sessions WHERE (deleted IS NULL OR deleted = 0)) as total_sessions,
+          (SELECT COUNT(*) FROM sessions WHERE COALESCE(status, 'active') != 'scheduled' AND (deleted IS NULL OR deleted = 0)) as total_sessions,
           (SELECT COUNT(*) FROM sessions WHERE status = 'completed' AND (deleted IS NULL OR deleted = 0)) as completed_sessions,
+          (SELECT COUNT(*) FROM sessions WHERE status = 'scheduled' AND (deleted IS NULL OR deleted = 0)) as scheduled_sessions,
           (SELECT COUNT(*) FROM cabinets WHERE (deleted IS NULL OR deleted = 0)) as total_cabinets
       `).get();
       res.json(stats);
@@ -166,8 +210,9 @@ function createApp(options = {}) {
   });
 
   app.use((err, req, res, next) => {
-    console.error('❌ Error:', err.stack);
-    res.status(500).json({ error: 'Something went wrong!' });
+    console.error(`❌ Request failed: ${req.method} ${req.originalUrl}\n`, err && err.stack ? err.stack : err);
+    if (res.headersSent) return next(err);
+    res.status(500).json({ error: 'Something went wrong. The app is still running; try again.' });
   });
 
   if (catchAllPath) {

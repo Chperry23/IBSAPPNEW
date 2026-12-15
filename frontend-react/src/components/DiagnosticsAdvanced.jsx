@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
 import api from '../services/api';
 import soundSystem from '../utils/sounds';
+import { confirmDialog } from './ConfirmDialog';
 
 /** Placeholder row: card registered for step-2 error entry (hidden from PDF / error log totals) */
 const IO_CARD_SLOT = 'io_card_slot';
@@ -553,9 +554,12 @@ export default function DiagnosticsAdvanced({ sessionId, isCompleted, customerId
   const removeCardSlot = async (slot, e) => {
     e?.stopPropagation?.();
     if (
-      !confirm(
-        `Remove "${cardTypeLabel(slot.card_type)} · ${formatSlotCardLabel(slot.card_number, slot.card_display)}" from this controller?`
-      )
+      !(await confirmDialog({
+        title: 'Remove this card?',
+        message: `"${cardTypeLabel(slot.card_type)} · ${formatSlotCardLabel(slot.card_number, slot.card_display)}" will be removed from this controller.`,
+        confirmLabel: 'Remove',
+        danger: true,
+      }))
     )
       return;
     try {
@@ -763,6 +767,12 @@ export default function DiagnosticsAdvanced({ sessionId, isCompleted, customerId
   };
 
   const deleteCustomErrorType = async (id) => {
+    if (!(await confirmDialog({
+      title: 'Delete this custom error type?',
+      message: 'It will no longer be offered when logging I/O errors. Errors already logged keep their label.',
+      confirmLabel: 'Delete type',
+      danger: true,
+    }))) return;
     try {
       await fetch(`/api/custom-error-types/${id}`, { method: 'DELETE', credentials: 'include' });
       setCustomErrorTypes((prev) => prev.filter((c) => c.id !== id));
@@ -1202,7 +1212,7 @@ export default function DiagnosticsAdvanced({ sessionId, isCompleted, customerId
                                   <button
                                     type="button"
                                     onClick={async () => {
-                                      if (!confirm('Delete this error?')) return;
+                                      if (!(await confirmDialog({ title: 'Delete this I/O error?', confirmLabel: 'Delete', danger: true }))) return;
                                       try {
                                         await api.request(`/api/sessions/${sessionId}/diagnostics/${error.id}`, { method: 'DELETE' });
                                         soundSystem.playSuccess();
@@ -1333,7 +1343,7 @@ export default function DiagnosticsAdvanced({ sessionId, isCompleted, customerId
                         <button
                           type="button"
                           onClick={async () => {
-                            if (!confirm('Delete this error?')) return;
+                            if (!(await confirmDialog({ title: 'Delete this I/O error?', confirmLabel: 'Delete', danger: true }))) return;
                             try {
                               await api.request(`/api/sessions/${sessionId}/diagnostics/${error.id}`, { method: 'DELETE' });
                               soundSystem.playSuccess();
@@ -1613,9 +1623,10 @@ export default function DiagnosticsAdvanced({ sessionId, isCompleted, customerId
                         </button>
                         {type.isCustom && (
                           <button
-                            onClick={() => deleteCustomErrorType(type.customId)}
-                            className="absolute top-1 right-1 hidden group-hover:flex items-center justify-center w-5 h-5 rounded-full bg-red-700 text-white text-xs"
-                            title="Delete custom type"
+                            type="button"
+                            onClick={(e) => { e.stopPropagation(); deleteCustomErrorType(type.customId); }}
+                            className="absolute right-1 top-1 flex h-9 w-9 items-center justify-center rounded-full bg-red-700/90 text-base text-white hover:bg-red-600"
+                            aria-label={`Delete custom error type ${type.label || ''}`}
                           >×</button>
                         )}
                       </div>
@@ -2312,9 +2323,9 @@ export default function DiagnosticsAdvanced({ sessionId, isCompleted, customerId
                       {type.isCustom && (
                         <button
                           type="button"
-                          onClick={() => deleteCustomErrorType(type.customId)}
-                          className="absolute top-1 right-1 hidden group-hover:flex items-center justify-center w-5 h-5 rounded-full bg-red-700 text-white text-xs"
-                          title="Delete custom type"
+                          onClick={(e) => { e.stopPropagation(); deleteCustomErrorType(type.customId); }}
+                          className="absolute right-1 top-1 flex h-9 w-9 items-center justify-center rounded-full bg-red-700/90 text-base text-white hover:bg-red-600"
+                          aria-label={`Delete custom error type ${type.label || ''}`}
                         >×</button>
                       )}
                     </div>

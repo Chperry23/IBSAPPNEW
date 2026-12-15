@@ -14,6 +14,14 @@ export function formatSessionNameWithLabel(siteLabel, sessionType, dateInput) {
   return label ? `${label} ${typePart}` : typePart;
 }
 
+/** "Sherwood Area 1 PM-3/5/2026" -> "Sherwood Area 1" */
+export function siteLabelFromName(name) {
+  return String(name || '')
+    .replace(/\s*(PM|I&I)-\d{1,2}\/\d{1,2}\/\d{2,4}\s*$/i, '')
+    .replace(/[\s-]*\d{1,2}\/\d{1,2}\/\d{2,4}\s*$/, '')
+    .trim();
+}
+
 /** Duplicate: keep site prefix, bump date (e.g. Sherwood PM-1/1/2026 → Sherwood PM-3/5/2026). */
 export function defaultDuplicateSessionName(originalName, dateInput) {
   const iso = dateInput || new Date().toISOString().split('T')[0];

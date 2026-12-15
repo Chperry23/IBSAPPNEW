@@ -70,20 +70,22 @@ function localFeedPath(base) {
   return path.join(normalized, 'version.json');
 }
 
+/** 3.0.0-beta.1 sorts below 3.0.0, so a beta tablet still gets the real release. */
 function compareSemver(a, b) {
-  const pa = String(a || '0')
-    .replace(/^v/i, '')
-    .split('.')
-    .map((n) => parseInt(n, 10) || 0);
-  const pb = String(b || '0')
-    .replace(/^v/i, '')
-    .split('.')
-    .map((n) => parseInt(n, 10) || 0);
+  const parse = (v) => {
+    const [core, pre = ''] = String(v || '0').replace(/^v/i, '').split('-', 2);
+    return { nums: core.split('.').map((n) => parseInt(n, 10) || 0), pre };
+  };
+  const pa = parse(a);
+  const pb = parse(b);
   for (let i = 0; i < 3; i++) {
-    const d = (pa[i] || 0) - (pb[i] || 0);
+    const d = (pa.nums[i] || 0) - (pb.nums[i] || 0);
     if (d !== 0) return d > 0 ? 1 : -1;
   }
-  return 0;
+  if (pa.pre === pb.pre) return 0;
+  if (!pa.pre) return 1;
+  if (!pb.pre) return -1;
+  return pa.pre.localeCompare(pb.pre, undefined, { numeric: true }) > 0 ? 1 : -1;
 }
 
 async function fetchVersionFeed(base) {

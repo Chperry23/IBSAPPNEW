@@ -1,6 +1,6 @@
 {
   "name": "cabinet-pm-tablet",
-  "version": "2.0.30",
+  "version": "3.0.0-beta.2",
   "description": "Cabinet PM Tablet Application - Preventive Maintenance & Inspection Management System",
   "main": "server-tablet.js",
   "bin": "server-tablet.js",
@@ -13,6 +13,9 @@
   "scripts": {
     "start": "node server-tablet.js",
     "dev": "node server-tablet.js",
+    "test": "node scripts/run-tests.js",
+    "prebuild": "npm test",
+    "prebuild:installer": "npm test",
     "dev:frontend": "cd frontend-react && npm run dev",
     "build": "npm run build:frontend && npm run build:exe && npm run build:full",
     "build:frontend": "cd frontend-react && npm run build",
@@ -50,7 +53,6 @@
     "mongodb": "^6.18.0",
     "mongoose": "^8.19.0",
     "multer": "^1.4.5-lts.1",
-    "puppeteer": "^21.5.2",
     "sqlite3": "^5.1.6",
     "uuid": "^9.0.0",
     "xlsx": "^0.18.5",
@@ -90,10 +92,7 @@
     ],
     "scripts": [
       "backend/**/*.js",
-      "node_modules/@mapbox/node-pre-gyp/lib/**/*.js",
-      "node_modules/puppeteer/**/*.js",
-      "node_modules/puppeteer-core/**/*.js",
-      "node_modules/@puppeteer/**/*.js"
+      "node_modules/@mapbox/node-pre-gyp/lib/**/*.js"
     ],
     "ignore": [],
     "targets": [

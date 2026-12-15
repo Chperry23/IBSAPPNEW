@@ -16,6 +16,9 @@ yarn-error.log*
 error.log
 logs/
 
+# Per-tablet login cookie key (backend/server.js)
+session-secret
+
 # Environment variables
 .env
 .env.local

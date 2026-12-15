@@ -1,11 +1,20 @@
 import { useState, useEffect, useRef } from 'react';
-import { Link, useSearchParams } from 'react-router-dom';
-import { Plus, X, Check, Copy, Pencil, Trash2, ExternalLink, MoreHorizontal, MapPin, StickyNote, GitBranch } from 'lucide-react';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import { Plus, X, Check, Copy, Pencil, Trash2, ExternalLink, MoreHorizontal, MapPin, StickyNote, GitBranch, Play } from 'lucide-react';
 import Layout from '../components/Layout';
 import api from '../services/api';
 import soundSystem from '../utils/sounds';
-import { formatSessionNameWithLabel, defaultDuplicateSessionName } from '../utils/sessionName';
-import SessionNodeScopePicker from '../components/SessionNodeScopePicker';
+import NewSessionDialog from '../components/NewSessionDialog';
+import UpcomingSessions from '../components/UpcomingSessions';
+import { confirmDialog } from '../components/ConfirmDialog';
+import FlashMessage, { useFlashMessage } from '../components/FlashMessage';
+import { SCHEDULE_LEAD_DAYS, formatScheduledDate } from '../utils/sessionSchedule';
+
+function statusBadgeClass(status) {
+  if (status === 'completed') return 'badge-green';
+  if (status === 'scheduled') return 'badge-yellow';
+  return 'badge-blue';
+}
 
 function SessionMetaTags({ session }) {
   const locationCount = Number(session.location_count) || 0;
@@ -54,11 +63,13 @@ function SessionRowActions({
   onDuplicate,
   onComplete,
   onDelete,
+  onMakeActive,
 }) {
   const menuRef = useRef(null);
 
   useEffect(() => {
     if (!menuOpen) return;
+    // Sessions render twice (portrait cards and the wide table); each copy owns its own menu id.
     const onDoc = (e) => {
       if (menuRef.current && !menuRef.current.contains(e.target)) onCloseMenu();
     };
@@ -74,17 +85,18 @@ function SessionRowActions({
   }, [menuOpen, onCloseMenu]);
 
   const isActive = (session.status || 'active') === 'active';
+  const isScheduled = session.status === 'scheduled';
 
   return (
     <div className="flex items-center gap-1.5 whitespace-nowrap" ref={menuRef}>
-      <Link to={`/session/${session.id}`} className="btn btn-primary btn-sm">
+      <Link to={`/session/${session.id}`} className="btn btn-primary min-h-11">
         <ExternalLink className="h-3.5 w-3.5" aria-hidden />
         Open
       </Link>
       <div className="relative">
         <button
           type="button"
-          className="btn btn-secondary btn-sm !px-2"
+          className="btn btn-secondary min-h-11 min-w-11 !px-2"
           aria-label="More actions"
           aria-expanded={menuOpen}
           aria-haspopup="menu"
@@ -103,7 +115,7 @@ function SessionRowActions({
             <button
               type="button"
               role="menuitem"
-              className="flex w-full items-center gap-2 px-3 py-2 text-left text-sm text-gray-200 hover:bg-[var(--surface-hover)]"
+              className="flex min-h-11 w-full items-center gap-2 px-3 py-2 text-left text-sm text-gray-200 hover:bg-[var(--surface-hover)]"
               onClick={() => {
                 onCloseMenu();
                 onEdit();
@@ -112,11 +124,25 @@ function SessionRowActions({
               <Pencil className="h-3.5 w-3.5 text-gray-400" aria-hidden />
               Edit
             </button>
+            {isScheduled && onMakeActive && (
+              <button
+                type="button"
+                role="menuitem"
+                className="flex min-h-11 w-full items-center gap-2 px-3 py-2 text-left text-sm text-amber-200 hover:bg-[var(--surface-hover)]"
+                onClick={() => {
+                  onCloseMenu();
+                  onMakeActive();
+                }}
+              >
+                <Play className="h-3.5 w-3.5" aria-hidden />
+                Make active
+              </button>
+            )}
             {isActive && (
               <button
                 type="button"
                 role="menuitem"
-                className="flex w-full items-center gap-2 px-3 py-2 text-left text-sm text-emerald-300 hover:bg-[var(--surface-hover)]"
+                className="flex min-h-11 w-full items-center gap-2 px-3 py-2 text-left text-sm text-emerald-300 hover:bg-[var(--surface-hover)]"
                 onClick={() => {
                   onCloseMenu();
                   onComplete();
@@ -129,7 +155,7 @@ function SessionRowActions({
             <button
               type="button"
               role="menuitem"
-              className="flex w-full items-center gap-2 px-3 py-2 text-left text-sm text-gray-200 hover:bg-[var(--surface-hover)]"
+              className="flex min-h-11 w-full items-center gap-2 px-3 py-2 text-left text-sm text-gray-200 hover:bg-[var(--surface-hover)]"
               onClick={() => {
                 onCloseMenu();
                 onDuplicate();
@@ -142,7 +168,7 @@ function SessionRowActions({
             <button
               type="button"
               role="menuitem"
-              className="flex w-full items-center gap-2 px-3 py-2 text-left text-sm text-red-300 hover:bg-red-950/40"
+              className="flex min-h-11 w-full items-center gap-2 px-3 py-2 text-left text-sm text-red-300 hover:bg-red-950/40"
               onClick={() => {
                 onCloseMenu();
                 onDelete();
@@ -160,72 +186,28 @@ function SessionRowActions({
 
 export default function Sessions() {
   const [searchParams] = useSearchParams();
+  const navigate = useNavigate();
   const [sessions, setSessions] = useState([]);
   const [customers, setCustomers] = useState([]);
   const [loading, setLoading] = useState(true);
   const [searchTerm, setSearchTerm] = useState('');
-  const [statusFilter, setStatusFilter] = useState('');
+  const [statusFilter, setStatusFilter] = useState(() => {
+    const fromUrl = searchParams.get('status');
+    return ['active', 'scheduled', 'completed'].includes(fromUrl) ? fromUrl : '';
+  });
   const [customerFilter, setCustomerFilter] = useState('');
   const [showNewModal, setShowNewModal] = useState(false);
   const [showDuplicateModal, setShowDuplicateModal] = useState(false);
   const [showEditModal, setShowEditModal] = useState(false);
   const [selectedSession, setSelectedSession] = useState(null);
-  const [message, setMessage] = useState(null);
+  const { message, showMessage, dismiss: dismissMessage } = useFlashMessage();
   const [actionsMenuId, setActionsMenuId] = useState(null);
-  const [newSessionSiteLabel, setNewSessionSiteLabel] = useState('');
-  const [newSessionDate, setNewSessionDate] = useState(() =>
-    new Date().toISOString().split('T')[0]
-  );
-  const [newSessionType, setNewSessionType] = useState('pm');
-  const [newSessionCustomerId, setNewSessionCustomerId] = useState('');
-  const [customerSearch, setCustomerSearch] = useState('');
-  const [showCustomerDropdown, setShowCustomerDropdown] = useState(false);
-  const [newNodeScope, setNewNodeScope] = useState('all');
-  const [newNodeIds, setNewNodeIds] = useState([]);
-  const [dupNodeScope, setDupNodeScope] = useState('all');
-  const [dupNodeIds, setDupNodeIds] = useState([]);
-  const [dupSessionName, setDupSessionName] = useState('');
-  const [createSiteNotesCount, setCreateSiteNotesCount] = useState(0);
-  const [createSiteNotesLoading, setCreateSiteNotesLoading] = useState(false);
-
   useEffect(() => {
     loadData();
     if (searchParams.get('action') === 'new') {
-      setNewSessionSiteLabel('');
-      setNewSessionDate(new Date().toISOString().split('T')[0]);
-      setNewSessionType('pm');
-      setNewSessionCustomerId('');
-      setCustomerSearch('');
-      setShowCustomerDropdown(false);
-      setNewNodeScope('all');
-      setNewNodeIds([]);
-      setCreateSiteNotesCount(0);
       setShowNewModal(true);
     }
   }, [searchParams]);
-
-  useEffect(() => {
-    if (!showNewModal || !newSessionCustomerId) {
-      setCreateSiteNotesCount(0);
-      setCreateSiteNotesLoading(false);
-      return;
-    }
-    let cancelled = false;
-    setCreateSiteNotesLoading(true);
-    (async () => {
-      try {
-        const notes = await api.getCustomerNotes(newSessionCustomerId);
-        if (!cancelled) setCreateSiteNotesCount(Array.isArray(notes) ? notes.length : 0);
-      } catch {
-        if (!cancelled) setCreateSiteNotesCount(0);
-      } finally {
-        if (!cancelled) setCreateSiteNotesLoading(false);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [showNewModal, newSessionCustomerId]);
 
   const loadData = async () => {
     try {
@@ -243,60 +225,32 @@ export default function Sessions() {
     }
   };
 
-  const showMessage = (text, type = 'info') => {
-    setMessage({ text, type });
-    setTimeout(() => setMessage(null), 5000);
-  };
-
-  const handleCreateSession = async (e) => {
-    e.preventDefault();
-    if (!newSessionCustomerId) {
-      showMessage('Please select a customer', 'error');
-      return;
+  const handleSessionCreated = ({ result, sessionId, scheduled, importRegistryNext, customerId }) => {
+    soundSystem.playSuccess();
+    setShowNewModal(false);
+    setShowDuplicateModal(false);
+    setSelectedSession(null);
+    loadData();
+    if (scheduled) {
+      showMessage(`PM scheduled for ${formatScheduledDate(result.session.scheduled_date)}. It opens for work ${SCHEDULE_LEAD_DAYS} days before.`, 'success');
+    } else {
+      showMessage(`"${result.session?.session_name}" created`, 'success');
     }
-    if (newNodeScope === 'selected' && newNodeIds.length === 0) {
-      showMessage('Select at least one node, or choose include all nodes', 'error');
-      return;
-    }
-    const data = {
-      customer_id: newSessionCustomerId,
-      session_type: newSessionType,
-      session_name: formatSessionNameWithLabel(
-        newSessionSiteLabel,
-        newSessionType,
-        newSessionDate
-      ),
-      node_scope: newNodeScope,
-      node_ids: newNodeScope === 'selected' ? newNodeIds : undefined,
-    };
-
-    try {
-      const result = await api.createSession(data);
-      if (result.success) {
-        soundSystem.playSuccess();
-        setShowNewModal(false);
-        setNewSessionSiteLabel('');
-        setNewSessionDate(new Date().toISOString().split('T')[0]);
-        setNewSessionType('pm');
-        setNewSessionCustomerId('');
-        setCustomerSearch('');
-        setNewNodeScope('all');
-        setNewNodeIds([]);
-        loadData();
-        showMessage('PM Session created successfully', 'success');
-      } else {
-        soundSystem.playError();
-        showMessage(result.error || 'Error creating session', 'error');
-      }
-    } catch (error) {
-      soundSystem.playError();
-      showMessage(error?.message || 'Error creating session', 'error');
+    if (importRegistryNext) {
+      navigate(`/customer/${customerId}?import=registry${scheduled ? '' : `&next=${sessionId}`}`);
+    } else if (!scheduled && sessionId) {
+      navigate(result.session?.session_type === 'ii' ? `/ii-session/${sessionId}` : `/session/${sessionId}`);
     }
   };
 
   const handleDeleteSession = async (sessionId) => {
     const session = sessions.find((s) => s.id === sessionId);
-    if (!confirm(`Delete "${session.session_name}"? This will delete all associated data.`)) {
+    if (!(await confirmDialog({
+      title: 'Delete this session?',
+      message: `"${session.session_name}" and all of its cabinets, equipment checks, I/O errors, and notes will be deleted.`,
+      confirmLabel: 'Delete session',
+      danger: true,
+    }))) {
       return;
     }
 
@@ -315,7 +269,11 @@ export default function Sessions() {
 
   const handleCompleteSession = async (sessionId) => {
     const session = sessions.find((s) => s.id === sessionId);
-    if (!confirm(`Mark "${session.session_name}" as completed?`)) {
+    if (!(await confirmDialog({
+      title: 'Complete this session?',
+      message: `"${session.session_name}" will be locked and its equipment snapshot saved.`,
+      confirmLabel: 'Complete session',
+    }))) {
       return;
     }
 
@@ -332,34 +290,20 @@ export default function Sessions() {
     }
   };
 
-  const handleDuplicateSession = async (e) => {
-    e.preventDefault();
-    if (dupNodeScope === 'selected' && dupNodeIds.length === 0) {
-      showMessage('Select at least one node, or include all from this session', 'error');
-      return;
-    }
-
+  const handleMakeActive = async (session) => {
     try {
-      const result = await api.duplicateSession(selectedSession.id, {
-        session_name: dupSessionName,
-        node_scope: dupNodeScope,
-        node_ids: dupNodeScope === 'selected' ? dupNodeIds : undefined,
-      });
+      const result = await api.activateSession(session.id);
       if (result.success) {
         soundSystem.playSuccess();
-        setShowDuplicateModal(false);
-        setSelectedSession(null);
-        setDupNodeScope('all');
-        setDupNodeIds([]);
         loadData();
-        showMessage('Session duplicated successfully', 'success');
+        showMessage(`"${session.session_name}" is now active`, 'success');
       } else {
         soundSystem.playError();
-        showMessage(result.error || 'Error duplicating session', 'error');
+        showMessage(result.error || 'Could not make the session active', 'error');
       }
     } catch (error) {
       soundSystem.playError();
-      showMessage(error?.message || 'Error duplicating session', 'error');
+      showMessage(error?.message || 'Could not make the session active', 'error');
     }
   };
 
@@ -367,6 +311,7 @@ export default function Sessions() {
     e.preventDefault();
     const formData = new FormData(e.target);
     const data = Object.fromEntries(formData);
+    data.scheduled_date = data.scheduled_date || null;
 
     try {
       const result = await api.updateSession(selectedSession.id, data);
@@ -386,34 +331,24 @@ export default function Sessions() {
     }
   };
 
-  const generateSessionName = () => {
-    const date = new Date();
-    const month = date.getMonth() + 1;
-    const day = date.getDate();
-    const year = date.getFullYear();
-    return `PM-${month}/${day}/${year}`;
+  const matchesFilters = (session) => {
+    const term = searchTerm.toLowerCase();
+    const matchesSearch =
+      String(session.session_name || '').toLowerCase().includes(term) ||
+      String(session.customer_name || '').toLowerCase().includes(term);
+    const matchesCustomer =
+      !customerFilter || String(session.customer_id) === customerFilter;
+    return matchesSearch && matchesCustomer;
   };
 
-  const generateDuplicateSessionName = (originalName) => {
-    const date = new Date();
-    const month = date.getMonth() + 1;
-    const day = date.getDate();
-    const year = date.getFullYear();
-    
-    // Remove any existing date pattern from the end of the name
-    const nameWithoutDate = originalName.replace(/[-_]?\d{1,2}\/\d{1,2}\/\d{2,4}$/g, '');
-    
-    return `${nameWithoutDate.trim()}-${month}/${day}/${year}`;
-  };
+  const upcomingSessions = sessions.filter(
+    (session) => session.status === 'scheduled' && matchesFilters(session)
+  );
 
   const filteredSessions = sessions.filter((session) => {
-    const matchesSearch =
-      session.session_name.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      session.customer_name.toLowerCase().includes(searchTerm.toLowerCase());
-    const matchesStatus = !statusFilter || (session.status || 'active') === statusFilter;
-    const matchesCustomer =
-      !customerFilter || session.customer_id.toString() === customerFilter;
-    return matchesSearch && matchesStatus && matchesCustomer;
+    const status = session.status || 'active';
+    if (statusFilter) return status === statusFilter && matchesFilters(session);
+    return status !== 'scheduled' && matchesFilters(session);
   });
 
   if (loading) {
@@ -436,12 +371,7 @@ export default function Sessions() {
         <div className="page-actions">
           <button
             type="button"
-            onClick={() => {
-              setNewSessionSiteLabel('');
-              setNewSessionDate(new Date().toISOString().split('T')[0]);
-              setNewSessionType('pm');
-              setShowNewModal(true);
-            }}
+            onClick={() => setShowNewModal(true)}
             className="btn btn-primary"
           >
             <Plus className="h-4 w-4" aria-hidden />
@@ -450,15 +380,7 @@ export default function Sessions() {
         </div>
       </div>
 
-      {message && (
-        <div
-          className={`alert ${
-            message.type === 'success' ? 'alert-success' : message.type === 'error' ? 'alert-error' : 'alert-info'
-          }`}
-        >
-          {message.text}
-        </div>
-      )}
+      <FlashMessage message={message} onDismiss={dismissMessage} />
 
       <div className="card mb-6">
         <div className="card-body">
@@ -475,8 +397,9 @@ export default function Sessions() {
               onChange={(e) => setStatusFilter(e.target.value)}
               className="form-select"
             >
-              <option value="">All statuses</option>
+              <option value="">Active and completed</option>
               <option value="active">Active</option>
+              <option value="scheduled">Scheduled</option>
               <option value="completed">Completed</option>
             </select>
             <select
@@ -495,12 +418,72 @@ export default function Sessions() {
         </div>
       </div>
 
+      {!statusFilter && upcomingSessions.length > 0 && (
+        <UpcomingSessions
+          sessions={upcomingSessions}
+          onMakeActive={handleMakeActive}
+          showCustomer
+          className="mb-6"
+        />
+      )}
+
       {/* Sessions Table */}
       <div className="card">
         <div className="card-header">
           <h2 className="text-xl font-semibold text-gray-100">Sessions List</h2>
         </div>
-        <div className="overflow-x-auto">
+        {/* Portrait tablets: one card per session instead of a sideways-scrolling table. */}
+        <ul className="divide-y divide-[var(--border-subtle)] md:hidden">
+          {filteredSessions.length === 0 && (
+            <li className="px-4 py-10 text-center text-gray-400">No PM sessions found.</li>
+          )}
+          {filteredSessions.map((session) => {
+            const total = session.cabinet_count || 0;
+            const done = session.completed_cabinet_count || 0;
+            const pct = total ? Math.round((done / total) * 100) : 0;
+            return (
+              <li key={session.id} className="space-y-2 px-4 py-3">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <Link to={`/session/${session.id}`} className="block font-medium text-gray-100">
+                      {session.session_name}
+                    </Link>
+                    <Link to={`/customer/${session.customer_id}`} className="block truncate text-sm text-blue-400">
+                      {session.customer_name}
+                    </Link>
+                  </div>
+                  <span className={`badge shrink-0 ${statusBadgeClass(session.status)}`}>
+                    {(session.status || 'active').toUpperCase()}
+                  </span>
+                </div>
+                <SessionMetaTags session={session} />
+                <div className="flex items-center gap-3 text-xs text-gray-400">
+                  <div className="h-1.5 flex-1 rounded-full bg-[var(--surface-inset)]">
+                    <div className={`h-1.5 rounded-full ${total && done === total ? 'bg-emerald-500' : 'bg-blue-500'}`} style={{ width: `${pct}%` }} />
+                  </div>
+                  <span>{done} / {total} cabinets</span>
+                </div>
+                <div className="flex justify-end">
+                  <SessionRowActions
+                    session={session}
+                    menuOpen={actionsMenuId === `card:${session.id}`}
+                    onToggleMenu={() => setActionsMenuId((id) => (id === `card:${session.id}` ? null : `card:${session.id}`))}
+                    onCloseMenu={() => setActionsMenuId(null)}
+                    onEdit={() => { setSelectedSession(session); setShowEditModal(true); }}
+                    onDuplicate={() => {
+                      setSelectedSession(session);
+                      setShowDuplicateModal(true);
+                    }}
+                    onComplete={() => handleCompleteSession(session.id)}
+                    onDelete={() => handleDeleteSession(session.id)}
+                    onMakeActive={() => handleMakeActive(session)}
+                  />
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+        <div className="hidden overflow-x-auto md:block">
           <table className="table-dark">
             <thead>
               <tr>
@@ -535,13 +518,14 @@ export default function Sessions() {
                       </Link>
                     </td>
                     <td>
-                      <span
-                        className={`badge ${
-                          session.status === 'completed' ? 'badge-green' : 'badge-blue'
-                        }`}
-                      >
+                      <span className={`badge ${statusBadgeClass(session.status)}`}>
                         {(session.status || 'ACTIVE').toUpperCase()}
                       </span>
+                      {session.status === 'scheduled' && session.scheduled_date && (
+                        <div className="mt-1 text-xs text-amber-200/80">
+                          {formatScheduledDate(session.scheduled_date)}
+                        </div>
+                      )}
                     </td>
                     <td>
                       {(() => {
@@ -583,9 +567,9 @@ export default function Sessions() {
                     <td>
                       <SessionRowActions
                         session={session}
-                        menuOpen={actionsMenuId === session.id}
+                        menuOpen={actionsMenuId === `row:${session.id}`}
                         onToggleMenu={() =>
-                          setActionsMenuId((id) => (id === session.id ? null : session.id))
+                          setActionsMenuId((id) => (id === `row:${session.id}` ? null : `row:${session.id}`))
                         }
                         onCloseMenu={() => setActionsMenuId(null)}
                         onEdit={() => {
@@ -594,13 +578,11 @@ export default function Sessions() {
                         }}
                         onDuplicate={() => {
                           setSelectedSession(session);
-                          setDupSessionName(defaultDuplicateSessionName(session.session_name));
-                          setDupNodeScope('all');
-                          setDupNodeIds([]);
                           setShowDuplicateModal(true);
                         }}
                         onComplete={() => handleCompleteSession(session.id)}
                         onDelete={() => handleDeleteSession(session.id)}
+                        onMakeActive={() => handleMakeActive(session)}
                       />
                     </td>
                   </tr>
@@ -611,235 +593,20 @@ export default function Sessions() {
         </div>
       </div>
 
-      {showNewModal && (
-        <div className="modal-backdrop">
-          <div className="modal-panel max-w-2xl w-full mx-4 max-h-[90vh] overflow-y-auto">
-            <div className="modal-panel-header">
-              <h3 className="text-lg font-semibold text-gray-100">New PM session</h3>
-              <button
-                type="button"
-                onClick={() => {
-                  setShowNewModal(false);
-                  setNewSessionCustomerId('');
-                  setCustomerSearch('');
-                  setShowCustomerDropdown(false);
-                  setNewNodeScope('all');
-                  setNewNodeIds([]);
-                }}
-                className="btn-icon"
-                aria-label="Close"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <form onSubmit={handleCreateSession}>
-              <div className="modal-panel-body space-y-4">
-                <div className="relative">
-                  <label className="form-label">Customer *</label>
-                  <input
-                    type="text"
-                    className="form-input"
-                    placeholder="Search customers…"
-                    value={customerSearch}
-                    autoComplete="off"
-                    onFocus={() => setShowCustomerDropdown(true)}
-                    onBlur={() => setTimeout(() => setShowCustomerDropdown(false), 150)}
-                    onChange={(e) => {
-                      setCustomerSearch(e.target.value);
-                      setNewSessionCustomerId('');
-                      setNewNodeScope('all');
-                      setNewNodeIds([]);
-                      setShowCustomerDropdown(true);
-                    }}
-                  />
-                  {newSessionCustomerId && (
-                    <div className="mt-1 text-xs text-emerald-400">
-                      Selected: {customers.find((c) => String(c.id) === String(newSessionCustomerId))?.name}
-                    </div>
-                  )}
-                  {newSessionCustomerId && !createSiteNotesLoading && createSiteNotesCount > 0 && (
-                    <div className="mt-3 rounded-lg border border-amber-600/50 bg-amber-950/40 px-3 py-2.5 text-sm text-amber-100">
-                      <p className="font-medium text-amber-200">Please check site notes before beginning PM</p>
-                      <p className="mt-1 text-xs text-amber-100/80">
-                        This customer has {createSiteNotesCount} site note
-                        {createSiteNotesCount !== 1 ? 's' : ''} (access, hazards, contacts, etc.).
-                      </p>
-                      <Link
-                        to={`/customer/${newSessionCustomerId}?tab=notes`}
-                        className="mt-2 inline-flex text-xs font-medium text-amber-300 underline hover:text-amber-200"
-                        target="_blank"
-                        rel="noreferrer"
-                      >
-                        Open site notes
-                      </Link>
-                    </div>
-                  )}
-                  {showCustomerDropdown && (
-                    <div className="absolute z-50 mt-1 max-h-52 w-full overflow-y-auto rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] shadow-xl">
-                      {customers
-                        .filter((c) => c.name.toLowerCase().includes(customerSearch.toLowerCase()))
-                        .sort((a, b) => a.name.localeCompare(b.name))
-                        .map((c) => (
-                          <button
-                            key={c.id}
-                            type="button"
-                            className="w-full px-4 py-2 text-left text-sm text-gray-200 transition-colors hover:bg-blue-600 hover:text-white"
-                            onMouseDown={(e) => e.preventDefault()}
-                            onClick={() => {
-                              setNewSessionCustomerId(String(c.id));
-                              setCustomerSearch(c.name);
-                              setNewNodeScope('all');
-                              setNewNodeIds([]);
-                              setShowCustomerDropdown(false);
-                            }}
-                          >
-                            {c.name}
-                          </button>
-                        ))}
-                      {customers.filter((c) => c.name.toLowerCase().includes(customerSearch.toLowerCase())).length ===
-                        0 && <div className="px-4 py-3 text-sm text-gray-400">No customers found</div>}
-                    </div>
-                  )}
-                </div>
-                <div>
-                  <label className="form-label">Session Type *</label>
-                  <select
-                    className="form-select"
-                    value={newSessionType}
-                    onChange={(e) => setNewSessionType(e.target.value)}
-                  >
-                    <option value="pm">PM - Preventive Maintenance</option>
-                    <option value="ii">I&amp;I - Installation &amp; Integration</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="form-label">Site / session label</label>
-                  <input
-                    type="text"
-                    className="form-input"
-                    placeholder="e.g. Sherwood — Area 1"
-                    value={newSessionSiteLabel}
-                    onChange={(e) => setNewSessionSiteLabel(e.target.value)}
-                    autoComplete="off"
-                  />
-                  <p className="mt-1 text-xs text-gray-500">
-                    For split sites, put the area in the label (e.g. Area 1) so you can tell sessions apart by name.
-                  </p>
-                </div>
-                <div>
-                  <label className="form-label">Session Date *</label>
-                  <input
-                    type="date"
-                    required
-                    className="form-input"
-                    value={newSessionDate}
-                    onChange={(e) => setNewSessionDate(e.target.value)}
-                  />
-                </div>
-                <div>
-                  <label className="form-label">Full session name (preview)</label>
-                  <input
-                    type="text"
-                    readOnly
-                    value={formatSessionNameWithLabel(
-                      newSessionSiteLabel,
-                      newSessionType,
-                      newSessionDate
-                    )}
-                    className="form-input cursor-default bg-[var(--surface-hover)] text-gray-200"
-                  />
-                </div>
-                <SessionNodeScopePicker
-                  customerId={newSessionCustomerId || null}
-                  mode={newNodeScope}
-                  onModeChange={setNewNodeScope}
-                  selectedIds={newNodeIds}
-                  onSelectedIdsChange={setNewNodeIds}
-                />
-              </div>
-              <div className="modal-panel-footer">
-                <button type="button" onClick={() => setShowNewModal(false)} className="btn btn-secondary">
-                  Cancel
-                </button>
-                <button type="submit" className="btn btn-primary">
-                  Create session
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
-
-      {showDuplicateModal && selectedSession && (
-        <div className="modal-backdrop">
-          <div className="modal-panel max-w-2xl w-full mx-4 max-h-[90vh] overflow-y-auto">
-            <div className="modal-panel-header">
-              <h3 className="text-lg font-semibold text-gray-100">Duplicate session</h3>
-              <button
-                type="button"
-                onClick={() => {
-                  setShowDuplicateModal(false);
-                  setSelectedSession(null);
-                  setDupNodeScope('all');
-                  setDupNodeIds([]);
-                }}
-                className="btn-icon"
-                aria-label="Close"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <form onSubmit={handleDuplicateSession}>
-              <div className="modal-panel-body space-y-4">
-                <div>
-                  <label className="form-label">New session name</label>
-                  <input
-                    type="text"
-                    required
-                    value={dupSessionName}
-                    onChange={(e) => setDupSessionName(e.target.value)}
-                    className="form-input"
-                  />
-                </div>
-                <SessionNodeScopePicker
-                  customerId={selectedSession.customer_id}
-                  sessionId={selectedSession.id}
-                  mode={dupNodeScope}
-                  onModeChange={setDupNodeScope}
-                  selectedIds={dupNodeIds}
-                  onSelectedIdsChange={setDupNodeIds}
-                  allLabel="Include all nodes from this session"
-                  selectedLabel="Include only specific ones from this session"
-                  hint="“All” keeps the same node set as the source (including a prior custom scope). Checklist answers still clear."
-                />
-                <div className="rounded-lg border border-blue-500/40 bg-blue-950/30 p-4">
-                  <h4 className="mb-2 text-sm font-medium text-blue-300">What will be duplicated</h4>
-                  <ul className="space-y-1 text-sm text-blue-200">
-                    <li>Session structure and cabinet locations</li>
-                    <li>Number and types of components</li>
-                    <li>Form fields reset to default</li>
-                    <li>Node checklist answers cleared</li>
-                  </ul>
-                </div>
-              </div>
-              <div className="modal-panel-footer">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShowDuplicateModal(false);
-                    setSelectedSession(null);
-                  }}
-                  className="btn btn-secondary"
-                >
-                  Cancel
-                </button>
-                <button type="submit" className="btn btn-success">
-                  Create duplicate
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
+      {(showNewModal || (showDuplicateModal && selectedSession)) && (
+        <NewSessionDialog
+          open
+          customers={customers}
+          customerId={showDuplicateModal ? selectedSession.customer_id : null}
+          customerName={showDuplicateModal ? selectedSession.customer_name : ''}
+          duplicateFrom={showDuplicateModal ? selectedSession : null}
+          onClose={() => {
+            setShowNewModal(false);
+            setShowDuplicateModal(false);
+            setSelectedSession(null);
+          }}
+          onCreated={handleSessionCreated}
+        />
       )}
 
       {showEditModal && selectedSession && (
@@ -874,9 +641,23 @@ export default function Sessions() {
                 <div>
                   <label className="form-label">Status</label>
                   <select name="status" defaultValue={selectedSession.status || 'active'} className="form-select">
+                    <option value="scheduled">Scheduled</option>
                     <option value="active">Active</option>
                     <option value="completed">Completed</option>
                   </select>
+                </div>
+                <div>
+                  <label className="form-label">Scheduled date</label>
+                  <input
+                    type="date"
+                    name="scheduled_date"
+                    defaultValue={selectedSession.scheduled_date || ''}
+                    className="form-input"
+                  />
+                  <p className="mt-1 text-xs text-gray-400">
+                    A scheduled PM opens for work {SCHEDULE_LEAD_DAYS} days before this date. If the date is
+                    closer than that, it opens right away.
+                  </p>
                 </div>
               </div>
               <div className="modal-panel-footer">

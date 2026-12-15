@@ -6,6 +6,7 @@ const {
   computeElapsedSeconds,
   formatDuration,
 } = require('../utils/session-timer');
+const { buildFleetRisk } = require('../utils/fleet-risk');
 
 function weekLabelFromKey(key) {
   // key: YYYY-Www from strftime('%Y-W%W')
@@ -36,9 +37,10 @@ router.get('/overview', requireAuth, async (req, res) => {
         `
       SELECT
         (SELECT COUNT(*) FROM customers WHERE COALESCE(deleted, 0) = 0) as customers,
-        (SELECT COUNT(*) FROM sessions WHERE COALESCE(deleted, 0) = 0) as sessions,
+        (SELECT COUNT(*) FROM sessions WHERE COALESCE(status, 'active') != 'scheduled' AND COALESCE(deleted, 0) = 0) as sessions,
         (SELECT COUNT(*) FROM sessions WHERE status = 'completed' AND COALESCE(deleted, 0) = 0) as completed_sessions,
-        (SELECT COUNT(*) FROM sessions WHERE status != 'completed' AND COALESCE(deleted, 0) = 0) as active_sessions,
+        (SELECT COUNT(*) FROM sessions WHERE COALESCE(status, 'active') = 'active' AND COALESCE(deleted, 0) = 0) as active_sessions,
+        (SELECT COUNT(*) FROM sessions WHERE status = 'scheduled' AND COALESCE(deleted, 0) = 0) as scheduled_sessions,
         (SELECT COUNT(*) FROM cabinets WHERE COALESCE(deleted, 0) = 0) as cabinets,
         (SELECT COUNT(*) FROM cabinets WHERE status = 'completed' AND COALESCE(deleted, 0) = 0) as completed_cabinets,
         (SELECT COUNT(*) FROM cabinets WHERE status != 'completed' AND COALESCE(deleted, 0) = 0) as pending_cabinets,
@@ -291,6 +293,10 @@ router.get('/overview', requireAuth, async (req, res) => {
       topCustomers,
       healthTrend,
       recentCompleted,
+      fleet: await buildFleetRisk(db).catch((err) => {
+        console.warn('Fleet risk unavailable:', err.message);
+        return null;
+      }),
     });
   } catch (error) {
     console.error('Analytics overview error:', error);

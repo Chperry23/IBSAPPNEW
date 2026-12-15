@@ -4,12 +4,14 @@ const { v4: uuidv4 } = require('uuid');
 const db = require('../config/database');
 const requireAuth = require('../middleware/auth');
 const Logger = require('../utils/logger');
-const { findChrome, getPuppeteer, PDF_BROWSER_ARGS, setOfflinePdfContent } = require('../utils/chrome');
-const { generatePDFHtml } = require('../services/pdf/cabinetReport');
+const { pdfSupported, setOfflinePdfContent, withPdfPage } = require('../utils/chrome');
+const { loadCabinetReportData, loadLegacyNodes, parseList } = require('../services/pdf/sessionReportData');
+const { renderCabinetReport, pdfHeaderFooter } = require('../services/pdf/sessionReport');
 
 const logger = new Logger('Cabinets');
 const { syncFieldsForInsert, softDeleteSyncRow } = require('../utils/sync-write-helper');
 const { syncCabinetAssignments } = require('./nodes');
+const { lockedSessionMessage } = require('../utils/session-schedule');
 
 // Helper function to check if session is completed
 async function isSessionCompleted(sessionId) {
@@ -80,6 +82,9 @@ router.post('/', requireAuth, async (req, res) => {
         error: 'Cannot add cabinet - PM session is completed',
         message: 'This PM session has been completed and cannot be modified.'
       });
+    }
+    if (session.status === 'scheduled') {
+      return res.status(403).json({ success: false, error: lockedSessionMessage('scheduled') });
     }
     
     logger.debug('Inserting cabinet into database', { 
@@ -163,40 +168,32 @@ router.get('/:cabinetId', requireAuth, async (req, res) => {
       return res.status(404).json({ error: 'Cabinet not found' });
     }
     
-    // Parse JSON fields
-    let controllers = JSON.parse(cabinet.controllers || '[]');
-    
-    // Enhance controllers with full node details
-    if (controllers.length > 0) {
-      for (let i = 0; i < controllers.length; i++) {
-        const controller = controllers[i];
-        if (controller.node_id) {
-          const nodeDetails = await db.prepare('SELECT * FROM nodes WHERE id = ?').get([controller.node_id]);
-          if (nodeDetails) {
-            controllers[i] = {
-              ...controller,
-              node_name: nodeDetails.node_name,
-              model: nodeDetails.model,
-              serial: nodeDetails.serial,
-              firmware: nodeDetails.firmware,
-              node_type: nodeDetails.node_type
-            };
-          }
-        }
-      }
-    }
-    
+    // Controller slots that point at legacy nodes pick up current name/model/serial in one query.
+    const legacyNodes = await loadLegacyNodes(db, [cabinet]);
+    const controllers = parseList(cabinet.controllers).map((controller) => {
+      const node = legacyNodes.get(Number(controller?.node_id));
+      if (!node) return controller;
+      return {
+        ...controller,
+        node_name: node.node_name,
+        model: node.model,
+        serial: node.serial,
+        firmware: node.firmware,
+        node_type: node.node_type,
+      };
+    });
+
     const result = {
       ...cabinet,
       cabinet_type: cabinet.cabinet_type || 'cabinet',
-      power_supplies: JSON.parse(cabinet.power_supplies || '[]'),
-      distribution_blocks: JSON.parse(cabinet.distribution_blocks || '[]'),
-      diodes: JSON.parse(cabinet.diodes || '[]'),
-      media_converters: JSON.parse(cabinet.media_converters || '[]'),
-      power_injected_baseplates: JSON.parse(cabinet.power_injected_baseplates || '[]'),
-      network_equipment: JSON.parse(cabinet.network_equipment || '[]'),
-      controllers: controllers,
-      workstations: JSON.parse(cabinet.workstations || '[]'),
+      power_supplies: parseList(cabinet.power_supplies),
+      distribution_blocks: parseList(cabinet.distribution_blocks),
+      diodes: parseList(cabinet.diodes),
+      media_converters: parseList(cabinet.media_converters),
+      power_injected_baseplates: parseList(cabinet.power_injected_baseplates),
+      network_equipment: parseList(cabinet.network_equipment),
+      controllers,
+      workstations: parseList(cabinet.workstations),
       inspection_data: cabinet.inspection_data,
       inspection: (() => {
         try {
@@ -223,88 +220,103 @@ router.get('/:cabinetId', requireAuth, async (req, res) => {
 // Generate cabinet PDF
 router.post('/:cabinetId/pdf', requireAuth, async (req, res) => {
   const cabinetId = req.params.cabinetId;
-  const pptr = getPuppeteer();
-  if (!pptr) {
-    return res.status(503).json({ error: 'PDF export is not available', details: 'Puppeteer is not available in this build. Install Google Chrome or Edge and use a full build with PDF support.' });
+  if (!pdfSupported()) {
+    return res.status(503).json({ error: 'PDF export is not available', details: 'Reports print with Microsoft Edge or Google Chrome. Neither was found on this tablet.' });
   }
   try {
-    const row = await db.prepare('SELECT * FROM cabinets WHERE id = ?').get([cabinetId]);
-    if (!row) {
+    const data = await loadCabinetReportData(db, cabinetId);
+    if (!data) {
       return res.status(404).json({ error: 'Cabinet not found' });
     }
-    let controllers = JSON.parse(row.controllers || '[]');
-    if (controllers.length > 0) {
-      for (let i = 0; i < controllers.length; i++) {
-        if (controllers[i].node_id) {
-          const nodeDetails = await db.prepare('SELECT * FROM nodes WHERE id = ?').get([controllers[i].node_id]);
-          if (nodeDetails) {
-            controllers[i] = {
-              ...controllers[i],
-              node_name: nodeDetails.node_name,
-              model: nodeDetails.model,
-              serial: nodeDetails.serial,
-              firmware: nodeDetails.firmware,
-              node_type: nodeDetails.node_type
-            };
-          }
-        }
-      }
-    }
-    const inspection = (() => {
-      try {
-        return typeof row.inspection_data === 'string'
-          ? JSON.parse(row.inspection_data || '{}')
-          : (row.inspection_data || {});
-      } catch (_) {
-        return {};
-      }
-    })();
-    const cabinet = {
-      ...row,
-      cabinet_type: row.cabinet_type || 'cabinet',
-      power_supplies: JSON.parse(row.power_supplies || '[]'),
-      distribution_blocks: JSON.parse(row.distribution_blocks || '[]'),
-      diodes: JSON.parse(row.diodes || '[]'),
-      media_converters: JSON.parse(row.media_converters || '[]'),
-      power_injected_baseplates: JSON.parse(row.power_injected_baseplates || '[]'),
-      network_equipment: JSON.parse(row.network_equipment || '[]'),
-      controllers,
-      workstations: JSON.parse(row.workstations || '[]'),
-      inspection,
-      comments: row.comments || '',
-      rack_has_ups: Boolean(row.rack_has_ups),
-      rack_has_hmi: Boolean(row.rack_has_hmi),
-      rack_has_kvm: Boolean(row.rack_has_kvm),
-      rack_has_monitor: Boolean(row.rack_has_monitor),
-    };
-    const sessionInfo = await db.prepare(`
-      SELECT s.id, s.session_name, s.status, s.created_at, s.completed_at, c.name as customer_name
-      FROM sessions s
-      LEFT JOIN customers c ON s.customer_id = c.id
-      WHERE s.id = ?
-    `).get([row.pm_session_id]) || {};
-    const pdfContent = generatePDFHtml({ cabinet, sessionInfo });
-    const browser = await pptr.launch({
-      executablePath: await findChrome(),
-      headless: 'new',
-      args: PDF_BROWSER_ARGS,
+    const pdfContent = renderCabinetReport(data);
+    const pdfBuffer = await withPdfPage(async (page) => {
+      await setOfflinePdfContent(page, pdfContent, 60000);
+      return page.pdf({
+        format: 'Letter',
+        printBackground: true,
+        ...pdfHeaderFooter({
+          customerName: data.customer.displayName,
+          sessionName: data.session.session_name,
+          generatedAt: data.generatedAt,
+          isDraft: Boolean(data.session.status) && data.session.status !== 'completed',
+        }),
+      });
     });
-    const page = await browser.newPage();
-    page.setDefaultTimeout(60000);
-    await setOfflinePdfContent(page, pdfContent, 60000);
-    const pdfBuffer = await page.pdf({
-      format: 'A4',
-      printBackground: true,
-      margin: { top: '0.5in', right: '0.5in', bottom: '0.5in', left: '0.5in' },
-    });
-    await browser.close();
-    const safeName = (cabinet.cabinet_name || 'Cabinet').replace(/[^a-zA-Z0-9]/g, '_').substring(0, 50);
+    const safeName = (data.cabinet.cabinet_name || 'Cabinet').replace(/[^a-zA-Z0-9]/g, '_').substring(0, 50);
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader('Content-Disposition', `attachment; filename="Cabinet-PM-${safeName}.pdf"`);
     res.send(pdfBuffer);
   } catch (error) {
     console.error('Cabinet PDF error:', error);
     res.status(500).json({ error: 'PDF generation failed' });
+  }
+});
+
+// ── Cabinet photos (kept on this tablet; printed in the PM report) ──────────────
+const MAX_PHOTO_BASE64 = 2 * 1024 * 1024;
+const MAX_PHOTOS_PER_CABINET = 12;
+
+async function cabinetSessionStatus(cabinetId) {
+  return db.prepare(`
+    SELECT c.id, s.status FROM cabinets c LEFT JOIN sessions s ON s.id = c.pm_session_id WHERE c.id = ?
+  `).get([cabinetId]);
+}
+
+router.get('/:cabinetId/photos', requireAuth, async (req, res) => {
+  try {
+    const rows = await db.prepare(`
+      SELECT id, caption, mime_type, data, created_at FROM cabinet_photos
+      WHERE cabinet_id = ? AND COALESCE(deleted, 0) = 0 ORDER BY created_at
+    `).all([req.params.cabinetId]);
+    res.json({ success: true, photos: rows });
+  } catch (error) {
+    if (/no such table/i.test(error.message)) return res.json({ success: true, photos: [] });
+    console.error('List cabinet photos error:', error);
+    res.status(500).json({ success: false, error: 'Database error' });
+  }
+});
+
+router.post('/:cabinetId/photos', requireAuth, async (req, res) => {
+  const { data, caption } = req.body || {};
+  const match = /^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/.exec(String(data || ''));
+  if (!match) return res.status(400).json({ success: false, error: 'Send the photo as a JPEG, PNG, or WebP image.' });
+  if (match[2].length > MAX_PHOTO_BASE64) {
+    return res.status(413).json({ success: false, error: 'That photo is too large. Try again; the app shrinks photos before saving.' });
+  }
+  try {
+    const cabinet = await cabinetSessionStatus(req.params.cabinetId);
+    if (!cabinet) return res.status(404).json({ success: false, error: 'Cabinet not found' });
+    const locked = lockedSessionMessage(cabinet.status);
+    if (locked) return res.status(403).json({ success: false, error: locked });
+    const count = await db.prepare(
+      'SELECT COUNT(*) AS n FROM cabinet_photos WHERE cabinet_id = ? AND COALESCE(deleted, 0) = 0'
+    ).get([req.params.cabinetId]);
+    if ((count?.n || 0) >= MAX_PHOTOS_PER_CABINET) {
+      return res.status(400).json({ success: false, error: `A cabinet can hold ${MAX_PHOTOS_PER_CABINET} photos. Delete one first.` });
+    }
+    const result = await db.prepare(
+      'INSERT INTO cabinet_photos (cabinet_id, caption, mime_type, data) VALUES (?, ?, ?, ?)'
+    ).run([req.params.cabinetId, String(caption || '').slice(0, 200) || null, match[1], match[2]]);
+    res.json({ success: true, id: result.lastInsertRowid });
+  } catch (error) {
+    console.error('Save cabinet photo error:', error);
+    res.status(500).json({ success: false, error: 'Database error' });
+  }
+});
+
+router.delete('/:cabinetId/photos/:photoId', requireAuth, async (req, res) => {
+  try {
+    const cabinet = await cabinetSessionStatus(req.params.cabinetId);
+    if (!cabinet) return res.status(404).json({ success: false, error: 'Cabinet not found' });
+    const locked = lockedSessionMessage(cabinet.status);
+    if (locked) return res.status(403).json({ success: false, error: locked });
+    await db.prepare(
+      'UPDATE cabinet_photos SET deleted = 1 WHERE id = ? AND cabinet_id = ?'
+    ).run([req.params.photoId, req.params.cabinetId]);
+    res.json({ success: true });
+  } catch (error) {
+    console.error('Delete cabinet photo error:', error);
+    res.status(500).json({ success: false, error: 'Database error' });
   }
 });
 
@@ -332,6 +344,9 @@ router.put('/:cabinetId', requireAuth, async (req, res) => {
         error: 'Cannot modify cabinet data - PM session is completed',
         message: 'This PM session has been completed and cannot be modified. Create a new session to make changes.'
       });
+    }
+    if (cabinet.status === 'scheduled') {
+      return res.status(403).json({ error: lockedSessionMessage('scheduled') });
     }
     
     const result = await db.prepare(`
@@ -722,6 +737,9 @@ router.post('/bulk-import', requireAuth, async (req, res) => {
     
     if (session.status === 'completed') {
       return res.status(403).json({ error: 'Cannot add cabinets to completed session' });
+    }
+    if (session.status === 'scheduled') {
+      return res.status(403).json({ error: lockedSessionMessage('scheduled') });
     }
     
     let imported = 0;

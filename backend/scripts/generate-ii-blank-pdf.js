@@ -1,15 +1,15 @@
 /**
- * Builds samples/I-I-blank-cabinet-template.pdf using the SAME HTML + Puppeteer
+ * Builds samples/I-I-blank-cabinet-template.pdf using the SAME HTML + PDF printer
  * pipeline as POST /api/ii-documents/:id/export-pdf (iiReport.generateIIPDF).
  *
- * Requires: puppeteer dependency + Chrome or Edge on PATH/common locations.
+ * Requires: Chrome or Edge in a standard install location.
  *
  * Usage (from repo root): node backend/scripts/generate-ii-blank-pdf.js
  */
 const path = require('path');
 const fs = require('fs');
 const { generateIIPDF, buildBlankIIChecklistItems } = require('../services/pdf/iiReport');
-const { findChrome, getPuppeteer, PDF_BROWSER_ARGS, setOfflinePdfContent } = require('../utils/chrome');
+const { pdfSupported, setOfflinePdfContent, withPdfPage, closePdfBrowser } = require('../utils/chrome');
 
 const OUT = path.join(__dirname, '../../samples/I-I-blank-cabinet-template.pdf');
 
@@ -24,14 +24,7 @@ function emptyEquipmentRows(n) {
 }
 
 async function main() {
-  const pptr = getPuppeteer();
-  if (!pptr) {
-    console.error('Puppeteer is not installed. Run npm install from the repo root.');
-    process.exit(1);
-  }
-
-  const chromePath = await findChrome();
-  if (!chromePath) {
+  if (!pdfSupported()) {
     console.error('No Chrome/Edge found. Install Google Chrome or Microsoft Edge for PDF generation.');
     process.exit(1);
   }
@@ -61,23 +54,15 @@ async function main() {
 
   const html = generateIIPDF(document, session, checklistItems, equipmentUsed, { blankTemplate: true });
 
-  const browser = await pptr.launch({
-    executablePath: chromePath,
-    headless: 'new',
-    args: PDF_BROWSER_ARGS,
+  const pdfBuffer = await withPdfPage(async (page) => {
+    await setOfflinePdfContent(page, html, 120000);
+    return page.pdf({
+      format: 'A4',
+      printBackground: true,
+      margin: { top: '0.5in', right: '0.5in', bottom: '0.5in', left: '0.5in' }
+    });
   });
-
-  const page = await browser.newPage();
-  page.setDefaultTimeout(120000);
-  await setOfflinePdfContent(page, html, 120000);
-
-  const pdfBuffer = await page.pdf({
-    format: 'A4',
-    printBackground: true,
-    margin: { top: '0.5in', right: '0.5in', bottom: '0.5in', left: '0.5in' }
-  });
-
-  await browser.close();
+  await closePdfBrowser();
 
   fs.mkdirSync(path.dirname(OUT), { recursive: true });
   fs.writeFileSync(OUT, pdfBuffer);

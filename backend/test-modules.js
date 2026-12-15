@@ -23,14 +23,11 @@ try {
   console.log('✓ Loading utils/dateFormat...');
   require('./utils/dateFormat');
   
-  console.log('✓ Loading services/pdf/cabinetReport...');
-  require('./services/pdf/cabinetReport');
+  console.log('✓ Loading services/pdf/sessionReport...');
+  require('./services/pdf/sessionReport');
   
-  console.log('✓ Loading services/pdf/maintenanceReport...');
-  require('./services/pdf/maintenanceReport');
-  
-  console.log('✓ Loading services/pdf/diagnosticsReport...');
-  require('./services/pdf/diagnosticsReport');
+  console.log('✓ Loading services/pdf/sessionReportData...');
+  require('./services/pdf/sessionReportData');
   
   console.log('✓ Loading services/pdf/iiReport...');
   require('./services/pdf/iiReport');
@@ -52,9 +49,6 @@ try {
   
   console.log('✓ Loading routes/nodeMaintenance...');
   require('./routes/nodeMaintenance');
-  
-  console.log('✓ Loading routes/nodeTracker...');
-  require('./routes/nodeTracker');
   
   console.log('✓ Loading routes/diagnostics...');
   require('./routes/diagnostics');

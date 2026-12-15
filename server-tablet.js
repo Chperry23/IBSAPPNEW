@@ -58,7 +58,26 @@ const logFileName = `cabinet-pm-${now.getFullYear()}-${String(now.getMonth()+1).
 const logFilePath  = path.join(logsDir, logFileName);
 const latestLogPath = path.join(logsDir, 'latest.log');
 
-// Use synchronous writes so nothing is lost on crash
+// During startup every line is written synchronously so an instant crash still
+// leaves a trail. Once the server is listening, lines are batched and written in
+// the background; a sync and a PDF can log thousands of lines and synchronous
+// writes stall the app. Errors and warnings still go to the crash report.
+let bufferLogWrites = false;
+let pendingLogLines = [];
+let logFlushTimer = null;
+
+function flushLogBuffer(sync = false) {
+    if (logFlushTimer) { clearTimeout(logFlushTimer); logFlushTimer = null; }
+    if (!pendingLogLines.length) return;
+    const chunk = pendingLogLines.join('');
+    pendingLogLines = [];
+    if (sync) {
+        try { fs.appendFileSync(logFilePath, chunk); } catch (_) {}
+        return;
+    }
+    fs.appendFile(logFilePath, chunk, () => {});
+}
+
 function writeToLog(level, args) {
     try {
         const msg = args.map(a => {
@@ -67,11 +86,19 @@ function writeToLog(level, args) {
             return String(a);
         }).join(' ');
         const line = `[${new Date().toISOString()}] [${level}] ${msg}\n`;
-        fs.appendFileSync(logFilePath, line);
-        // Also mirror into the crash report so there's one place to look
-        fs.appendFileSync(crashReportPath, line);
+        if (!bufferLogWrites) {
+            fs.appendFileSync(logFilePath, line);
+            fs.appendFileSync(crashReportPath, line);
+            return;
+        }
+        pendingLogLines.push(line);
+        if (level !== 'LOG') fs.appendFile(crashReportPath, line, () => {});
+        if (pendingLogLines.length > 500) flushLogBuffer();
+        else if (!logFlushTimer) logFlushTimer = setTimeout(() => flushLogBuffer(), 500);
     } catch (_) {}
 }
+
+process.on('exit', () => flushLogBuffer(true));
 
 const origLog   = console.log.bind(console);
 const origError = console.error.bind(console);
@@ -85,6 +112,8 @@ console.warn  = (...a) => { origWarn(...a);  writeToLog('WARN',  a); };
 // Unhandled error hooks — write to crash report before exiting
 // ─────────────────────────────────────────────────────────────────────────────
 function fatal(label, err) {
+    flushLogBuffer(true);
+    bufferLogWrites = false;
     const msg = err instanceof Error ? `${err.message}\n${err.stack}` : String(err);
     console.error(`\n${'!'.repeat(70)}`);
     console.error(`FATAL — ${label}`);
@@ -115,8 +144,26 @@ function fatal(label, err) {
     process.exit(1);
 }
 
-process.on('uncaughtException',  (err)    => fatal('Uncaught exception',     err));
-process.on('unhandledRejection', (reason) => fatal('Unhandled promise rejection', reason));
+// Before the server is listening, an error means the app cannot start.
+// After that, one failed request or background task must not close the app
+// and lose the technician's place; log it and keep running.
+let serverReady = false;
+const recentRuntimeErrors = [];
+function runtimeError(label, err) {
+    if (!serverReady) return fatal(label, err);
+    const msg = err instanceof Error ? `${err.message}\n${err.stack}` : String(err);
+    console.error(`${label} (app kept running): ${msg}`);
+    stamp(`RUNTIME ERROR — ${label}`, msg.split('\n')[0]);
+    const now = Date.now();
+    recentRuntimeErrors.push(now);
+    while (recentRuntimeErrors.length && now - recentRuntimeErrors[0] > 60000) recentRuntimeErrors.shift();
+    if (recentRuntimeErrors.length > 25) {
+        fatal(`${label} (more than 25 errors in one minute)`, err);
+    }
+}
+
+process.on('uncaughtException',  (err)    => runtimeError('Uncaught exception',     err));
+process.on('unhandledRejection', (reason) => runtimeError('Unhandled promise rejection', reason));
 
 const { raiseProcessPriority } = require('./backend/utils/app-priority');
 const raised = raiseProcessPriority();
@@ -483,6 +530,12 @@ takeOverFromOtherInstance()
     .then(() => {
         stamp('STEP 7', 'Database initialised OK');
         console.log('  ✅ Database ready');
+        const { activateDueScheduledSessions } = require('./backend/utils/session-schedule');
+        activateDueScheduledSessions(db)
+            .then((opened) => {
+                if (opened) console.log(`  Opened ${opened} scheduled PM session(s) that are now within a week`);
+            })
+            .catch((err) => console.warn('  Could not open scheduled sessions:', err.message));
 
         // ─────────────────────────────────────────────────────────────────────
         // STEP 8 — Register sync endpoints
@@ -523,7 +576,11 @@ takeOverFromOtherInstance()
         function bindServer() {
             bindAttempts += 1;
             stamp('STEP 9', `Starting HTTP server on port ${PORT}`);
-            const server = app.listen(PORT, () => {
+            // The app window runs on this machine; other devices on the plant network
+            // should not reach the tablet's database. CABINET_PM_LISTEN_HOST=0.0.0.0 opens it up.
+            const listenHost = process.env.CABINET_PM_LISTEN_HOST || '127.0.0.1';
+            const server = app.listen(PORT, listenHost, () => {
+                serverReady = true;
                 stamp('STARTUP COMPLETE', `Listening on http://localhost:${PORT}`);
 
                 // On success, overwrite crash report with a clean success message
@@ -539,9 +596,9 @@ takeOverFromOtherInstance()
                 console.log('');
                 console.log('='.repeat(60));
                 console.log(`  ✅ Cabinet PM running on http://localhost:${PORT}`);
-                console.log(`  📋 Default login: admin / cabinet123`);
                 console.log('='.repeat(60));
                 console.log('');
+                bufferLogWrites = true;
 
                 if (app.locals.allowAppExit) {
                     armAppLifetime(server);

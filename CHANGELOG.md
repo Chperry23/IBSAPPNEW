@@ -8,7 +8,52 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
-- 
+- New PM can start from the customer's last PM (or any earlier one): check what to bring over — cabinets, racks, and locations with their controller, workstation, and switch assignments; the same equipment list; the same Prepared by. Readings, equipment checks, I/O errors, and notes start fresh. The dialog shows the registry's size and last update, explains that a new registry import keeps existing controllers in their cabinets, and can open the registry import right after creating the PM.
+- Duplicate uses the same dialog: rename it, choose what to copy, and pick a future date to schedule it.
+- The New PM dialog asks whether the system registry is already up to date or should be imported next, shows when it was imported (and whether that was before or after the PM you start from), and lists controllers in the registry that were in none of that PM's cabinets, plus any from its cabinets that are no longer in the registry. Registry imports now record their date on the customer.
+- `node scripts/smoke-endpoints.js` exercises the create / edit / delete endpoints (customers, notes, registry import, sessions, locations, cabinets, equipment, I/O errors, PM notes, reports, duplicate, schedule, delete) against a local test server and cleans up after itself.
+- Session page notice for controllers and CIOCs on the PM that are not in any cabinet yet (for example, new ones from a fresh registry import), with a shortcut that opens a cabinet's controller picker.
+- Scheduled PMs. Pick a session date more than a week out and the PM is saved as scheduled. It shows under Upcoming PMs on Sessions, the customer profile, and the Dashboard, and opens for work 7 days before its date (on startup, when the list loads, or after a sync download). Make active opens it early. Cabinets, equipment, I/O errors, notes, and the labor timer stay locked until then.
+- Redesigned PM report: new cover, executive summary, running header with customer and session, "Page X of Y" footer, cabinets grouped by location with an index page, a Recommended Follow-up page (failed power supplies, fan part numbers, failed checks, low controllers, repeat I/O errors, open Dell parts), and an appendix of reference ranges. In-progress sessions print as DRAFT.
+- The report compares with the customer's previous completed PM: health score, failed items, and I/O errors side by side; each power supply's last DC reading and change; each controller's last free time / perf index; and I/O errors that were also logged last time.
+- Customer sign-off: name, title, and finger signature when completing a session, printed on the report.
+- "Prepared by" on each PM session: pick technicians from the IBS crew list (`backend/config/technicians.js`, shown with titles), anyone already on a PM, or type a new name. Small misspellings of a listed name save as the listed spelling. The names print on the report cover; completing a session without anyone warns.
+- Report appendix lists what is measured in each cabinet (power supplies, DC devices, controllers, workstations, network equipment, checklist items, rack equipment, photos).
+- Cabinet photos with captions. Photos are kept on the tablet and print on the cabinet's report page.
+- Controller trends tab on the customer profile: free time / perf index per controller across PMs, with the recommended minimum.
+- Fleet risk on Analytics: power supplies near or past their limits, controllers below minimum, and Dell warranties ending, across every customer's latest PM.
+- Export CSV on a session: power readings, equipment checks, or I/O errors, for Excel.
+- "Continue where you left off" on the Dashboard; the session tab is kept in the URL.
+- Autosave status on the cabinet and Equipment screens ("Saving", "Saved 2:14 PM", or "Not saved" with Retry), with automatic retries.
+- `npm test` runs all backend tests and now runs before every build.
+
+### Changed
+- Refreshed Dashboard, Customers, customer profile, and PM session pages with shared page headers, section cards, stat tiles, and dialogs. Dashboard shows PMs in progress with cabinet progress, upcoming PMs, and recent completions. Customer cards show the site name, SI ID, last PM and how long ago, and the next scheduled PM. The customer profile puts site notes and PM history (a timeline with Open, Report, Duplicate, Edit, Complete) right under a header with last PM, next PM, and registry size. The PM session header shows cabinets done, controllers assigned, locations, and Prepared by; cabinet actions sit in one toolbar row with a More menu.
+- The report no longer shows crew size or labor hours; the cover shows the selected people and the company instead of the login name.
+- Every report field the tech enters now prints: power-supply comments, distribution block and diode details, network model / serial / firmware / comments, controller notes, rack workstations, and rack equipment. Blank checklist items print as "Not checked" instead of "Pass"; out-of-range readings are flagged in red.
+- Large confirm dialog for destructive or locking actions (complete a cabinet or session, delete, stop or reset the timer). Marking a cabinet complete lists any blank checklist items or missing DC readings.
+- Pass / Fail / N/A buttons replace the checklist dropdowns; checklist checkboxes, labor timer controls, and cabinet card buttons are sized for gloves. The labor timer and a "Next cabinet" button stay pinned while scrolling a session.
+- Error messages stay until dismissed; muted text is brighter for bright plant floors. Sessions list uses cards on portrait tablets.
+- Faster: one shared Chrome for PDFs, batched lookups in reports and session equipment lists, new database indexes (including pending-upload indexes), downloads saved one page per transaction, gzipped uploads, page-level code splitting (main bundle 1.2 MB to 330 KB), buffered logging, and a one-time charm cleanup instead of every start.
+- The tablet server listens only on this machine (set `CABINET_PM_LISTEN_HOST=0.0.0.0` to allow network access), signs logins with a per-tablet random key, and no longer prints the default password in the log.
+
+### Fixed
+- Session reports and the equipment list no longer treat a custom node id as a row in the shared `nodes` table. Those ids overlap other customers, so a Shell PE report was printing other sites' controllers and listing PE-VRTX workstations as controllers. The name saved on the visit is what prints. A second copy of the same machine is left off the report when the live registry row is already there. "SIS" is matched as a whole word, so a VRTX chassis is not classified as a safety controller.
+- Uploads leave out the 3.0 session and customer columns while they are empty, so 2.0.x tablets that have not updated yet do not stop downloading when they meet a 3.0 row.
+- `publish-office-update.bat` waits for the master sync service to stop before starting it again, and reports if it is not running afterward (the old `timeout` pause fails without a console, which left the service stopped).
+- Update check treats prereleases as older than the release (3.0.0-beta.1 < 3.0.0), so a beta tablet is still offered the final version.
+- Sessions page: Edit, Complete, Duplicate, and Delete in a row's menu did nothing with a mouse or finger. The page draws each session twice (portrait cards and the wide table) and the hidden copy closed the menu before the click landed.
+- System registry XML exported as plain `<Export><Controller>…` imported zero rows because the lenient parser upper-cases tag names.
+- A failed request or background task no longer closes the whole app; it is logged and the app keeps running.
+- Autosave failures on cabinets and equipment were silent; they now show and retry.
+- Downloaded sessions and cabinets kept their ids when the plain download path inserted them.
+- I&I PDFs no longer leave a Chrome process running when printing fails.
+- Customer links to site notes open the notes panel.
+- Report, cabinet, and I&I PDFs failed with "Failed to generate PDF" when the app ran on newer Node versions. PDFs now print by driving the installed Edge or Chrome directly, with no internet access and no extra library.
+
+### Removed
+- Unused demo report route, the node-tracker API (its table still syncs), the old report builders, and an unauthenticated diagnostics debug route.
+- Puppeteer dependency.
 
 ## [2.0.30] - 2026-11-11
 

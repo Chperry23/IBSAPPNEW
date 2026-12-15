@@ -5,9 +5,11 @@ const requireAuth = require('../middleware/auth');
 const {
   finalizeSessionNodeList,
   normalizeNodeNameKey,
+  customNodeIdentity,
 } = require('../utils/session-node-list');
 const { syncFieldsForInsert, softDeleteSyncRow } = require('../utils/sync-write-helper');
 const { candidateRawIds, resolveRegistryRowId } = require('../utils/node-assign-id');
+const { createRegistryCache, createDirectRegistry } = require('../utils/registry-cache');
 
 const ID_WORKSTATION = 1000000;
 
@@ -17,23 +19,17 @@ function hasStoredNodeName(name) {
 }
 
 /** Raw registry id for this customer. Ambiguous ids (same number in two tables) return null. */
-async function lookupCustomerRawNode(customerId, rawId, categoryHint) {
+async function lookupCustomerRawNode(customerId, rawId, categoryHint, registry = createDirectRegistry(db, customerId)) {
   const specs = [
-    { category: 'controller', table: 'sys_controllers', nodeType: 'Controller' },
-    { category: 'cioc', table: 'sys_charms_io_cards', nodeType: 'CIOC' },
-    { category: 'switch', table: 'sys_smart_switches', nodeType: 'Smart Network Devices' },
-    { category: 'workstation', table: 'sys_workstations', nodeType: null },
+    { category: 'controller', kind: 'controller', nodeType: 'Controller' },
+    { category: 'cioc', kind: 'cioc', nodeType: 'CIOC' },
+    { category: 'switch', kind: 'switch', nodeType: 'Smart Network Devices' },
+    { category: 'workstation', kind: 'workstation', nodeType: null },
   ];
   const hint = String(categoryHint || '').toLowerCase();
   const hits = [];
   for (const spec of specs) {
-    const row = spec.nodeType
-      ? await db.prepare(
-          `SELECT name FROM ${spec.table} WHERE id = ? AND customer_id = ? AND COALESCE(deleted, 0) = 0`
-        ).get([rawId, customerId])
-      : await db.prepare(
-          `SELECT name, type FROM ${spec.table} WHERE id = ? AND customer_id = ? AND COALESCE(deleted, 0) = 0`
-        ).get([rawId, customerId]);
+    const row = await registry.row(spec.kind, rawId, { live: true });
     if (!row || !hasStoredNodeName(row.name)) continue;
     hits.push({
       node_name: row.name,
@@ -65,7 +61,7 @@ function coalescePerformanceValue(maint) {
 }
 
 /** Resolve PM node_id (offset id) to a display node from registry or legacy nodes table */
-async function resolveRegistryNodeById(nodeId, customerId, hints = {}) {
+async function resolveRegistryNodeById(nodeId, customerId, hints = {}, registry = createDirectRegistry(db, customerId)) {
   const id = Number(nodeId);
   if (!Number.isFinite(id)) return null;
 
@@ -88,12 +84,7 @@ async function resolveRegistryNodeById(nodeId, customerId, hints = {}) {
 
   if (id >= ID_CIOC_PARTNER && id < ID_CIOC_PARTNER + 1000000) {
     const raw = id - ID_CIOC_PARTNER;
-    const row = await db.prepare(
-      `SELECT cio.*, cio.name as node_name, c.cabinet_name as assigned_cabinet_name
-       FROM sys_charms_io_cards cio
-       LEFT JOIN cabinets c ON cio.assigned_cabinet_id = c.id
-       WHERE cio.id = ? AND cio.customer_id = ?`
-    ).get([raw, customerId]);
+    const row = await registry.row('cioc', raw);
     if (row) {
       const nt = (row.node_name || '').toLowerCase();
       const nodeType = nt.includes('csls') || nt.includes('logic solver') ? 'CSLS' : 'CIOC';
@@ -102,12 +93,7 @@ async function resolveRegistryNodeById(nodeId, customerId, hints = {}) {
   }
   if (id >= ID_CIOC && id < ID_CIOC + 1000000) {
     const raw = id - ID_CIOC;
-    let row = await db.prepare(
-      `SELECT cio.*, cio.name as node_name, c.cabinet_name as assigned_cabinet_name
-       FROM sys_charms_io_cards cio
-       LEFT JOIN cabinets c ON cio.assigned_cabinet_id = c.id
-       WHERE cio.id = ? AND cio.customer_id = ? AND (cio.deleted IS NULL OR cio.deleted = 0)`
-    ).get([raw, customerId]);
+    const row = await registry.row('cioc', raw, { live: true });
     if (row) {
       const displayName = hints.node_name?.trim() || row.node_name;
       const nt = displayName.toLowerCase();
@@ -117,24 +103,14 @@ async function resolveRegistryNodeById(nodeId, customerId, hints = {}) {
   }
   if (id >= ID_CONTROLLER_PARTNER && id < ID_CONTROLLER_PARTNER + 1000000) {
     const raw = id - ID_CONTROLLER_PARTNER;
-    const row = await db.prepare(
-      `SELECT ctrl.*, ctrl.name as node_name, c.cabinet_name as assigned_cabinet_name
-       FROM sys_controllers ctrl
-       LEFT JOIN cabinets c ON ctrl.assigned_cabinet_id = c.id
-       WHERE ctrl.id = ? AND ctrl.customer_id = ?`
-    ).get([raw, customerId]);
+    const row = await registry.row('controller', raw);
     if (row) {
       return { ...base(row, 'controller', 'Controller', id), node_name: `${row.node_name}-partner` };
     }
   }
   if (id >= ID_CONTROLLER && id < ID_CONTROLLER + 1000000) {
     const raw = id - ID_CONTROLLER;
-    let row = await db.prepare(
-      `SELECT ctrl.*, ctrl.name as node_name, c.cabinet_name as assigned_cabinet_name
-       FROM sys_controllers ctrl
-       LEFT JOIN cabinets c ON ctrl.assigned_cabinet_id = c.id
-       WHERE ctrl.id = ? AND ctrl.customer_id = ? AND (ctrl.deleted IS NULL OR ctrl.deleted = 0)`
-    ).get([raw, customerId]);
+    const row = await registry.row('controller', raw, { live: true });
     if (row) {
       const displayName = hints.node_name?.trim() || row.node_name;
       return { ...base(row, 'controller', 'Controller', id), node_name: displayName };
@@ -142,36 +118,28 @@ async function resolveRegistryNodeById(nodeId, customerId, hints = {}) {
   }
   if (id >= ID_SWITCH && id < ID_SWITCH + 1000000) {
     const raw = id - ID_SWITCH;
-    const row = await db.prepare(
-      `SELECT sw.*, sw.name as node_name, c.cabinet_name as assigned_cabinet_name
-       FROM sys_smart_switches sw
-       LEFT JOIN cabinets c ON sw.assigned_cabinet_id = c.id
-       WHERE sw.id = ? AND sw.customer_id = ?`
-    ).get([raw, customerId]);
+    const row = await registry.row('switch', raw);
     if (row) return base(row, 'switch', 'Smart Network Devices', id);
   }
   if (id >= ID_WORKSTATION && id < ID_WORKSTATION + 1000000) {
     const raw = id - ID_WORKSTATION;
-    let row = await db.prepare(
-      `SELECT w.*, w.name as node_name, c.cabinet_name as assigned_cabinet_name
-       FROM sys_workstations w
-       LEFT JOIN cabinets c ON w.assigned_cabinet_id = c.id
-       WHERE w.id = ? AND w.customer_id = ? AND (w.deleted IS NULL OR w.deleted = 0)`
-    ).get([raw, customerId]);
+    const row = await registry.row('workstation', raw, { live: true });
     if (row) {
       const displayName = hints.node_name?.trim() || row.node_name;
       return { ...base(row, 'workstation', row.type || 'Workstation', id), node_name: displayName };
     }
   }
 
-  const legacy = await db.prepare(
-    'SELECT *, node_name FROM nodes WHERE id = ? AND customer_id = ?'
-  ).get([id, customerId]);
-  if (legacy) {
+  const legacy = await registry.row('legacy', id);
+  const hintedName = hasStoredNodeName(hints.node_name) ? String(hints.node_name).trim() : '';
+  const legacyAgrees = legacy && (
+    !hintedName || normalizeNodeNameKey(hintedName) === normalizeNodeNameKey(legacy.node_name)
+  );
+  if (legacy && legacyAgrees) {
     return {
       id: legacy.id,
-      node_name: legacy.node_name,
-      node_type: legacy.node_type,
+      node_name: hintedName || legacy.node_name,
+      node_type: hints.node_type || legacy.node_type,
       model: legacy.model,
       serial: legacy.serial,
       firmware: legacy.firmware,
@@ -211,7 +179,7 @@ async function resolveRegistryNodeById(nodeId, customerId, hints = {}) {
     return {
       id,
       node_name: String(hints.node_name).trim(),
-      node_type: hints.node_type || 'Controller',
+      node_type: hints.node_type || 'Unknown',
       model: null,
       serial: null,
       firmware: null,
@@ -225,7 +193,7 @@ async function resolveRegistryNodeById(nodeId, customerId, hints = {}) {
   // Older sessions stored the registry row number (47) instead of the screen id (2000047).
   // Only a row that belongs to this customer can supply the name.
   if (id > 0 && id < ID_WORKSTATION) {
-    const raw = await lookupCustomerRawNode(customerId, id, hints.node_category || hints.node_type);
+    const raw = await lookupCustomerRawNode(customerId, id, hints.node_category || hints.node_type, registry);
     if (raw) {
       return {
         id,
@@ -269,13 +237,13 @@ async function resolveRegistryNodeById(nodeId, customerId, hints = {}) {
   return null;
 }
 
-async function backfillMaintenanceNodeNames(sessionId, customerId) {
+async function backfillMaintenanceNodeNames(sessionId, customerId, registry = createRegistryCache(db, customerId)) {
   const rows = await db.prepare(
     `SELECT id, node_id, node_name FROM session_node_maintenance
      WHERE session_id = ? AND (node_name IS NULL OR TRIM(node_name) = '')`
   ).all([sessionId]);
   for (const row of rows) {
-    const resolved = await resolveRegistryNodeById(row.node_id, customerId);
+    const resolved = await resolveRegistryNodeById(row.node_id, customerId, {}, registry);
     const name = resolved?.node_name;
     if (!name || name.startsWith('Node ')) continue;
     await db.prepare(
@@ -286,7 +254,7 @@ async function backfillMaintenanceNodeNames(sessionId, customerId) {
   }
 }
 
-async function appendNodesFromSessionMaintenance(nodes, customerId, sessionId) {
+async function appendNodesFromSessionMaintenance(nodes, customerId, sessionId, registry = createRegistryCache(db, customerId)) {
   const maintRows = await db.prepare(
     `SELECT DISTINCT node_id, node_name, node_type
      FROM session_node_maintenance
@@ -299,7 +267,7 @@ async function appendNodesFromSessionMaintenance(nodes, customerId, sessionId) {
     const resolved = await resolveRegistryNodeById(m.node_id, customerId, {
       node_name: m.node_name,
       node_type: m.node_type,
-    });
+    }, registry);
     if (resolved) {
       nodes.push(resolved);
       existing.add(String(resolved.id));
@@ -340,8 +308,9 @@ async function loadSessionSnapshotNodes(sessionId) {
 }
 
 async function mergeMaintenanceNodesIntoList(nodes, customerId, sessionId) {
-  await backfillMaintenanceNodeNames(sessionId, customerId);
-  await appendNodesFromSessionMaintenance(nodes, customerId, sessionId);
+  const registry = createRegistryCache(db, customerId);
+  await backfillMaintenanceNodeNames(sessionId, customerId, registry);
+  await appendNodesFromSessionMaintenance(nodes, customerId, sessionId, registry);
 }
 
 /** Node ids in scope for a PM session — maintenance rows, cabinet JSON, registry assigned to session cabinets */
@@ -445,7 +414,8 @@ async function loadCabinetNodeHints(sessionId) {
 }
 
 async function buildSessionScopedNodeList(customerId, sessionId) {
-  await backfillMaintenanceNodeNames(sessionId, customerId);
+  const registry = createRegistryCache(db, customerId);
+  await backfillMaintenanceNodeNames(sessionId, customerId, registry);
 
   const maintRows = await db.prepare(
     `SELECT DISTINCT node_id, node_name, node_type FROM session_node_maintenance
@@ -465,7 +435,7 @@ async function buildSessionScopedNodeList(customerId, sessionId) {
       node_name: storedName,
       node_type: hints.node_type || cabinet.node_type,
       node_category: cabinet.node_category,
-    });
+    }, registry);
     if (resolved && hasStoredNodeName(resolved.node_name)) nodes.push(resolved);
   }
 
@@ -535,6 +505,7 @@ async function attachMaintenanceToNodes(nodes, sessionId, customerId) {
     }
   }
 
+  const registry = createRegistryCache(db, customerId);
   for (const node of nodes) {
     const name = node.node_name || '';
     if (!name.startsWith('Node ')) continue;
@@ -542,7 +513,7 @@ async function attachMaintenanceToNodes(nodes, sessionId, customerId) {
     const better = await resolveRegistryNodeById(node.id, customerId, {
       node_name: hints.node_name,
       node_type: hints.node_type,
-    });
+    }, registry);
     if (better?.node_name && !better.node_name.startsWith('Node ')) {
       node.node_name = better.node_name;
       node.node_type = better.node_type || node.node_type;
@@ -660,24 +631,44 @@ async function reconcileDuplicateMaintenance(sessionId, visibleNodes) {
   }
 }
 
-async function mergeCustomNodesForSession(nodes, sessionId) {
-  const customNodes = await db.prepare(`
-    SELECT n.id, n.node_name, n.node_type, n.model, n.serial, n.firmware, n.version,
-           'active' as status, n.redundant, n.customer_id, n.assigned_cabinet_id
-    FROM nodes n
-    INNER JOIN session_node_maintenance m ON m.node_id = n.id
+async function mergeCustomNodesForSession(nodes, sessionId, customerId) {
+  const rows = await db.prepare(`
+    SELECT m.node_id, m.node_name, m.node_type,
+           n.customer_id AS legacy_customer_id, n.node_name AS legacy_name, n.node_type AS legacy_type,
+           n.model, n.serial, n.firmware, n.version, n.redundant, n.assigned_cabinet_id
+    FROM session_node_maintenance m
+    LEFT JOIN nodes n ON n.id = m.node_id AND COALESCE(n.deleted, 0) = 0
     WHERE m.session_id = ? AND m.is_custom_node = 1 AND COALESCE(m.deleted, 0) != 1
-      AND COALESCE(n.deleted, 0) = 0
   `).all([sessionId]);
 
   const existingIds = new Set(nodes.map((n) => String(n.id)));
-  for (const cn of customNodes) {
-    if (!existingIds.has(String(cn.id))) {
-      nodes.push({ ...cn, node_category: 'legacy' });
-      existingIds.add(String(cn.id));
-    }
+  const listedNames = new Set(nodes.map((n) => normalizeNodeNameKey(n.node_name)).filter(Boolean));
+  let added = 0;
+  for (const row of rows) {
+    const cn = customNodeIdentity({
+      node_id: row.node_id,
+      node_name: row.node_name,
+      node_type: row.node_type,
+    }, row.legacy_name ? {
+      customer_id: row.legacy_customer_id,
+      node_name: row.legacy_name,
+      node_type: row.legacy_type,
+      model: row.model,
+      serial: row.serial,
+      firmware: row.firmware,
+      version: row.version,
+      redundant: row.redundant,
+      assigned_cabinet_id: row.assigned_cabinet_id,
+    } : null, customerId);
+    if (!cn || existingIds.has(String(cn.id))) continue;
+    const key = normalizeNodeNameKey(cn.node_name);
+    if (key && listedNames.has(key)) continue;
+    nodes.push(cn);
+    existingIds.add(String(cn.id));
+    if (key) listedNames.add(key);
+    added += 1;
   }
-  return customNodes.length;
+  return added;
 }
 
 /** Full customer topology from sys_* tables (System Registry import). */
@@ -880,7 +871,7 @@ router.get('/api/customers/:customerId/nodes', requireAuth, async (req, res) => 
         console.log('🔍 [NODES] Active session — loading full customer registry from System Registry');
         const nodes = await loadFullCustomerRegistryNodes(customerId);
         await mergeMaintenanceNodesIntoList(nodes, customerId, sessionId);
-        const customCount = await mergeCustomNodesForSession(nodes, sessionId);
+        const customCount = await mergeCustomNodesForSession(nodes, sessionId, customerId);
         if (customCount > 0) {
           console.log(`   🔧 Merged ${customCount} custom node(s) for session ${sessionId}`);
         }
@@ -895,7 +886,7 @@ router.get('/api/customers/:customerId/nodes', requireAuth, async (req, res) => 
 
       console.log('🔍 [NODES] Session-scoped node list (maintenance + cabinet assignments only)');
       const nodes = await buildSessionScopedNodeList(customerId, sessionId);
-      const customCount = await mergeCustomNodesForSession(nodes, sessionId);
+        const customCount = await mergeCustomNodesForSession(nodes, sessionId, customerId);
       if (customCount > 0) {
         console.log(`   🔧 Merged ${customCount} custom node(s) for session ${sessionId}`);
       }
@@ -1556,4 +1547,5 @@ router.delete('/api/nodes/:nodeId', requireAuth, async (req, res) => {
 
 module.exports = router;
 module.exports.syncCabinetAssignments = syncCabinetAssignments;
+module.exports.resolveRegistryNodeById = resolveRegistryNodeById;
 

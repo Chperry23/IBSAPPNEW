@@ -1,6 +1,10 @@
 import { useState, useEffect, useRef } from 'react';
 import { Link } from 'react-router-dom';
 import soundSystem from '../utils/sounds';
+import SaveStatus from './SaveStatus';
+import { confirmDialog } from './ConfirmDialog';
+import FlashMessage, { useFlashMessage } from './FlashMessage';
+import useSaveStatus from '../hooks/useSaveStatus';
 
 /** Model values stored for custom workstations (Add Custom Workstation). */
 const CUSTOM_WORKSTATION_MODEL = {
@@ -94,7 +98,7 @@ export default function NodeMaintenance({ sessionId, customerId, isCompleted }) 
   const [nodes, setNodes] = useState([]);
   const [maintenanceData, setMaintenanceData] = useState({});
   const [loading, setLoading] = useState(true);
-  const [message, setMessage] = useState(null);
+  const { message, showMessage, dismiss: dismissMessage } = useFlashMessage(3000);
   const [searchTerm, setSearchTerm] = useState('');
   const [saving, setSaving] = useState(false);
   const [saveTimeout, setSaveTimeout] = useState(null);
@@ -111,13 +115,22 @@ export default function NodeMaintenance({ sessionId, customerId, isCompleted }) 
   const maintSaveGenRef = useRef(0);
   const maintSaveChainRef = useRef(Promise.resolve());
   const maintDirtyRef = useRef(false);
+  const performSaveRef = useRef(null);
+  const saveState = useSaveStatus(() => performSaveRef.current && performSaveRef.current());
 
   useEffect(() => {
     loadData();
   }, [sessionId, customerId]);
 
   useEffect(() => {
+    const onHidden = () => {
+      if (document.visibilityState === 'hidden' && maintDirtyRef.current && performSaveRef.current) {
+        performSaveRef.current();
+      }
+    };
+    document.addEventListener('visibilitychange', onHidden);
     return () => {
+      document.removeEventListener('visibilitychange', onHidden);
       if (!maintDirtyRef.current || !sessionId) return;
       const snapshot = latestMaintRef.current;
       if (!snapshot || !Object.keys(snapshot).length) return;
@@ -201,11 +214,6 @@ export default function NodeMaintenance({ sessionId, customerId, isCompleted }) 
     }
   };
 
-  const showMessage = (text, type = 'info') => {
-    setMessage({ text, type });
-    setTimeout(() => setMessage(null), 3000);
-  };
-
   const autoSave = (nodeId, field, value, debounce = false) => {
     if (isCompleted) return;
 
@@ -258,6 +266,7 @@ export default function NodeMaintenance({ sessionId, customerId, isCompleted }) 
       if (gen !== maintSaveGenRef.current) return;
       const snapshot = latestMaintRef.current;
       setSaving(true);
+      saveState.begin();
       try {
         const response = await fetch(`/api/sessions/${sessionId}/node-maintenance`, {
           method: 'POST',
@@ -266,20 +275,33 @@ export default function NodeMaintenance({ sessionId, customerId, isCompleted }) 
           body: JSON.stringify(enrichMaintenancePayload(snapshot)),
         });
         if (response.ok) {
-          if (gen === maintSaveGenRef.current) maintDirtyRef.current = false;
+          if (gen === maintSaveGenRef.current) {
+            maintDirtyRef.current = false;
+            saveState.succeed();
+          }
         } else if (response.status === 401) {
-          showMessage('Session expired. Please refresh and login again.', 'error');
+          saveState.fail(new Error('You were signed out. Sign in again, then tap Retry.'));
         } else {
-          const errorText = await response.text();
-          console.error('Save failed:', response.status, errorText);
+          let detail = '';
+          try {
+            const body = await response.json();
+            detail = body.error || body.message || '';
+          } catch (_) { /* not JSON */ }
+          console.error('Save failed:', response.status, detail);
+          saveState.fail(new Error(detail || `The server answered ${response.status}.`));
         }
       } catch (error) {
         console.error('Auto-save error:', error);
+        saveState.fail(new Error('The tablet app is not responding. Your changes are still on screen.'));
       } finally {
         setSaving(false);
       }
     });
     return maintSaveChainRef.current;
+  };
+  performSaveRef.current = () => {
+    if (!maintDirtyRef.current) return Promise.resolve();
+    return performSave();
   };
 
   const bulkFieldApplicableControllers = (field) =>
@@ -490,7 +512,12 @@ export default function NodeMaintenance({ sessionId, customerId, isCompleted }) 
     const nodeId = typeof node === 'object' ? node.id : node;
     const nodeName = typeof node === 'object' ? node.node_name : null;
     const nodeType = typeof node === 'object' ? node.node_type : null;
-    if (!confirm('Remove this equipment from the PM session?')) {
+    if (!(await confirmDialog({
+      title: 'Remove equipment from this PM?',
+      message: `${nodeName || 'This equipment'} will be hidden from this session. You can restore it from "Removed equipment".`,
+      confirmLabel: 'Remove',
+      danger: true,
+    }))) {
       return;
     }
 
@@ -687,22 +714,17 @@ export default function NodeMaintenance({ sessionId, customerId, isCompleted }) 
       <div className="flex justify-between items-center py-3">
         <div>
           <h3 className="text-2xl font-bold text-gray-100">Equipment Maintenance Checklist</h3>
-          <p className="text-sm text-gray-400 mt-1">
-            {saving && 'Auto-saving...'}
-          </p>
         </div>
+        {!isCompleted && <SaveStatus {...saveState} onRetry={saveState.retryNow} />}
       </div>
-
-      {/* Message */}
-      {message && (
-        <div className={`px-4 py-3 rounded-lg ${
-            message.type === 'success' ? 'bg-green-900/50 text-green-200 border border-green-500' :
-            message.type === 'error' ? 'bg-red-900/50 text-red-200 border border-red-500' :
-            'bg-blue-900/50 text-blue-200 border border-blue-500'
-          }`}>
-          {message.text}
+      {!isCompleted && saveState.status === 'error' && (
+        <div className="fixed bottom-6 left-4 right-4 z-40 flex justify-center sm:left-auto sm:right-8">
+          <SaveStatus {...saveState} onRetry={saveState.retryNow} />
         </div>
       )}
+
+      {/* Message */}
+      <FlashMessage message={message} onDismiss={dismissMessage} />
 
       {/* Search */}
       <div className="card">
@@ -856,7 +878,7 @@ export default function NodeMaintenance({ sessionId, customerId, isCompleted }) 
                                 autoSave(controller.id, 'hf_updated', e.target.checked);
                               }}
                               disabled={isCompleted}
-                              className="w-4 h-4"
+                              className="touch-check"
                             />
                           </td>
                           <td className="px-3 py-2 text-center">
@@ -874,7 +896,7 @@ export default function NodeMaintenance({ sessionId, customerId, isCompleted }) 
                                   autoSave(controller.id, 'redundancy_checked', e.target.checked);
                                 }}
                                 disabled={isCompleted}
-                                className="w-4 h-4"
+                                className="touch-check"
                               />
                             )}
                           </td>
@@ -890,7 +912,7 @@ export default function NodeMaintenance({ sessionId, customerId, isCompleted }) 
                                 autoSave(controller.id, 'cold_restart_checked', e.target.checked);
                               }}
                               disabled={isCompleted}
-                              className="w-4 h-4"
+                              className="touch-check"
                             />
                           </td>
                           <td className="px-3 py-2 text-center">
@@ -910,7 +932,7 @@ export default function NodeMaintenance({ sessionId, customerId, isCompleted }) 
                                     autoSave(controller.id, 'has_io_errors', hasIo);
                                   }}
                                   disabled={isCompleted}
-                                  className="w-4 h-4"
+                                  className="touch-check"
                                 />
                               );
                             })()}
@@ -944,7 +966,7 @@ export default function NodeMaintenance({ sessionId, customerId, isCompleted }) 
                                 if (e.target.checked) soundSystem.playSuccess();
                               }}
                               disabled={isCompleted}
-                              className="w-5 h-5"
+                              className="touch-check"
                             />
                           </td>
                           {!isCompleted && (
@@ -1139,7 +1161,7 @@ export default function NodeMaintenance({ sessionId, customerId, isCompleted }) 
                                 autoSave(computer.id, 'dv_checked', e.target.checked);
                               }}
                               disabled={isCompleted}
-                              className="w-4 h-4"
+                              className="touch-check"
                             />
                           </td>
                           <td className="px-3 py-2 text-center">
@@ -1154,7 +1176,7 @@ export default function NodeMaintenance({ sessionId, customerId, isCompleted }) 
                                 autoSave(computer.id, 'os_checked', e.target.checked);
                               }}
                               disabled={isCompleted}
-                              className="w-4 h-4"
+                              className="touch-check"
                             />
                           </td>
                           <td className="px-3 py-2 text-center">
@@ -1169,7 +1191,7 @@ export default function NodeMaintenance({ sessionId, customerId, isCompleted }) 
                                 autoSave(computer.id, 'macafee_checked', e.target.checked);
                               }}
                               disabled={isCompleted}
-                              className="w-4 h-4"
+                              className="touch-check"
                             />
                           </td>
                           <td className="px-3 py-2 text-center">
@@ -1185,7 +1207,7 @@ export default function NodeMaintenance({ sessionId, customerId, isCompleted }) 
                                   autoSave(computer.id, 'hdd_replaced', e.target.checked);
                                 }}
                                 disabled={isCompleted}
-                                className="w-4 h-4"
+                                className="touch-check"
                               />
                               {maint.hdd_replaced && customerId && (
                                 <Link
@@ -1227,7 +1249,7 @@ export default function NodeMaintenance({ sessionId, customerId, isCompleted }) 
                                 if (e.target.checked) soundSystem.playSuccess();
                               }}
                               disabled={isCompleted}
-                              className="w-5 h-5"
+                              className="touch-check"
                             />
                           </td>
                           {!isCompleted && (
@@ -1443,7 +1465,7 @@ export default function NodeMaintenance({ sessionId, customerId, isCompleted }) 
                                 autoSave(switchNode.id, 'firmware_updated_checked', e.target.checked);
                               }}
                               disabled={isCompleted}
-                              className="w-4 h-4"
+                              className="touch-check"
                             />
                           </td>
                           <td className="px-3 py-2">
@@ -1475,7 +1497,7 @@ export default function NodeMaintenance({ sessionId, customerId, isCompleted }) 
                                 if (e.target.checked) soundSystem.playSuccess();
                               }}
                               disabled={isCompleted}
-                              className="w-5 h-5"
+                              className="touch-check"
                             />
                           </td>
                           {!isCompleted && (

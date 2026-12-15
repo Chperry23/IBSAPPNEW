@@ -106,7 +106,8 @@ async function performSystemRegistryImport(customerId, xmlData) {
     console.log('🔵 [SYSTEM REGISTRY] Root keys:', Object.keys(result));
     
     // Extract the root element - handle both formats
-    let root = result.Export || result.System || result;
+    // The lenient parser upper-cases tag names (<Export> arrives as EXPORT).
+    let root = result.Export || result.EXPORT || result.System || result.SYSTEM || result;
     
     // Check for DeltaV System Registration format
     // Structure: <registration><AutoData><DeltaVSystem>...
@@ -338,6 +339,11 @@ async function performSystemRegistryImport(customerId, xmlData) {
       'Workstation', 'Controller', 'SmartSwitch', 'IODevice', 'CharmsIOCard', 'Charm', 'AMSSystem',
       'UserInfo', 'EIOC', 'SZController', 'LocalSafetyNetworkBridge', 'CharmsSmartLogicSolver', 'Card'
     ];
+    for (const key of knownRootKeys) {
+      if (root[key] !== undefined) continue;
+      const match = Object.keys(root).find((k) => k.toLowerCase() === key.toLowerCase());
+      if (match) root[key] = root[match];
+    }
     const availableTables = Object.keys(root).filter(key => knownRootKeys.includes(key));
     console.log('🔵 [SYSTEM REGISTRY] Available table names:', availableTables);
     
@@ -957,6 +963,12 @@ async function performSystemRegistryImport(customerId, xmlData) {
     // so only move it when something in the registry actually changed.
     if (newCount + updatedCount + removedCount > 0) {
       await bumpRegistryVersion(db, customerId);
+    }
+    const importedRows = Object.values(stats).reduce((n, v) => n + (Number(v) || 0), 0);
+    if (importedRows > 0) {
+      await db.prepare(
+        'UPDATE customers SET registry_imported_at = CURRENT_TIMESTAMP, synced = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?'
+      ).run([customerId]);
     }
     const syncMarked = await markCustomerRegistryForSync(db, customerId);
     console.log(

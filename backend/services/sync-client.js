@@ -16,6 +16,7 @@ const {
 const { backfillTableUuids, backfillStringIdTableUuids, backfillMissingSessionUuids } = require('../utils/ensure-row-uuid');
 const { markCustomerRegistryForSync } = require('../utils/registry-version');
 const { latestChangesOnly, payloadMatchesLocal } = require('../utils/sync-pull');
+const { withoutEmptyNewColumns } = require('../utils/sync-compat');
 const { repairEmptyRegistryNames } = require('../utils/registry-name');
 const {
   migrateCabinetNamesIntoLocations,
@@ -182,6 +183,38 @@ class SyncClient {
     return body;
   }
 
+  /**
+   * PUT one upload chunk. Chunks are gzipped (JSON shrinks 5-10x) and sent as
+   * octet-stream so the server's upload route unzips them. An older server
+   * that cannot read gzip gets the same chunk as plain JSON instead.
+   */
+  async uploadChunk(token, index, body) {
+    const url = `${this.baseUrl}/sync/upload/${token}/${index}`;
+    const send = async (gzipped) => {
+      const res = await fetch(url, {
+        method: 'PUT',
+        headers: { 'Content-Type': gzipped ? 'application/octet-stream' : 'application/json' },
+        body: gzipped ? await gzip(Buffer.from(body, 'utf8')) : body,
+      });
+      const buf = Buffer.from(await res.arrayBuffer());
+      let json;
+      try {
+        json = JSON.parse(buf.toString('utf8'));
+      } catch (_) {
+        json = { success: false, error: `HTTP ${res.status}` };
+      }
+      return { ...json, __ok: res.ok, __status: res.status };
+    };
+    if (!this.uploadGzipUnsupported) {
+      const result = await send(true);
+      const unreadable = !result.__ok && /JSON|Unexpected token|unexpected end/i.test(String(result.error || ''));
+      if (!unreadable) return result;
+      console.log('📤 Server did not accept a gzipped chunk; sending uncompressed for this sync');
+      this.uploadGzipUnsupported = true;
+    }
+    return send(false);
+  }
+
   async testConnection() {
     if (!this.isEnabled()) {
       return { success: false, mode: 'legacy', error: 'SYNC_API_URL not configured' };
@@ -211,7 +244,7 @@ class SyncClient {
           `SELECT * FROM ${tableName} WHERE synced = 0 AND uuid IS NOT NULL AND TRIM(uuid) != ''`
         )
         .all([]);
-      if (rows.length) tables[tableName] = rows;
+      if (rows.length) tables[tableName] = rows.map((row) => withoutEmptyNewColumns(tableName, row));
     }
 
     if (Object.keys(tables).length > 0) {
@@ -329,13 +362,8 @@ class SyncClient {
     for (let i = 0; i < chunks.length; i++) {
       logChunkUpload(i, chunks.length, chunks[i]);
       const body = JSON.stringify({ tables: chunks[i] });
-      const res = await fetch(`${this.baseUrl}/sync/upload/${token}/${i}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body,
-      });
-      const buf = Buffer.from(await res.arrayBuffer());
-      const json = JSON.parse(buf.toString('utf8'));
+      const json = await this.uploadChunk(token, i, body);
+      const res = { ok: json.__ok, status: json.__status };
       if (!res.ok || !json.success) {
         const chunkDetail = Object.entries(chunks[i] || {})
           .filter(([, rows]) => rows?.length)
@@ -462,7 +490,9 @@ class SyncClient {
       return result;
     }
 
-    const cols = Object.keys(row).filter((k) => k !== 'id');
+    // A newer tablet may send columns this database does not have yet.
+    const known = new Set(await this.tableColumns(table_name));
+    const cols = Object.keys(row).filter((k) => k !== 'id' && (!known.size || known.has(k)));
     if (existing) {
       const sets = cols.map((c) => `${c} = ?`).join(', ');
       await this.localDb
@@ -473,7 +503,9 @@ class SyncClient {
       return { action: 'updated' };
     }
 
-    const insertCols = ['uuid', ...cols.filter((c) => c !== 'uuid')];
+    // Text-id tables (sessions, cabinets, ...) use the cloud id as their key; keep it on insert.
+    const keepId = STRING_ID_TABLES.has(table_name) && row.id != null && String(row.id).trim() !== '';
+    const insertCols = ['uuid', ...(keepId ? ['id'] : []), ...cols.filter((c) => c !== 'uuid')];
     const placeholders = insertCols.map(() => '?').join(', ');
     await this.localDb
       .prepare(
@@ -857,23 +889,31 @@ class SyncClient {
 
       const applyStarted = Date.now();
       let pageUnchanged = 0;
-      for (let i = 0; i < changes.length; i++) {
-        const change = changes[i];
-        const applied = await this.applyChange(change);
-        if (applied?.action === 'conflict') totalConflicts += 1;
-        else if (applied?.action === 'unchanged') {
-          totalUnchanged += 1;
-          pageUnchanged += 1;
-        } else totalPulled += 1;
-        if (onProgress && (i === 0 || (i + 1) % 25 === 0 || i === changes.length - 1)) {
-          onProgress({
-            phase: 'pull',
-            pulled: totalPulled,
-            batchSaved: i + 1,
-            batchTotal: changes.length,
-            cursor,
-          });
+      // One transaction per page: thousands of single-row commits are the slow part
+      // of a download. Rows already applied are kept if a later row fails.
+      const inTransaction = changes.length > 1
+        && await runSql(this.localDb, 'BEGIN IMMEDIATE').then(() => true, () => false);
+      try {
+        for (let i = 0; i < changes.length; i++) {
+          const change = changes[i];
+          const applied = await this.applyChange(change);
+          if (applied?.action === 'conflict') totalConflicts += 1;
+          else if (applied?.action === 'unchanged') {
+            totalUnchanged += 1;
+            pageUnchanged += 1;
+          } else totalPulled += 1;
+          if (onProgress && (i === 0 || (i + 1) % 25 === 0 || i === changes.length - 1)) {
+            onProgress({
+              phase: 'pull',
+              pulled: totalPulled,
+              batchSaved: i + 1,
+              batchTotal: changes.length,
+              cursor,
+            });
+          }
         }
+      } finally {
+        if (inTransaction) await runSql(this.localDb, 'COMMIT').catch(() => {});
       }
       for (const change of allChanges) {
         cursor = Math.max(cursor, Number(change.server_version) || 0);
@@ -911,6 +951,14 @@ class SyncClient {
       method: 'POST',
       body: JSON.stringify({ device_id: deviceId, cursor: newCursor }),
     });
+
+    try {
+      const { activateDueScheduledSessions } = require('../utils/session-schedule');
+      const opened = await activateDueScheduledSessions(this.localDb);
+      if (opened) console.log(`📥 Opened ${opened} downloaded scheduled PM session(s) that are now within a week`);
+    } catch (err) {
+      console.warn('Could not open scheduled sessions after download:', err.message);
+    }
 
     // Legacy timestamp pull only when explicitly requested. Normal tablets use the server cursor.
     let legacyReconciled = 0;

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Pause, Play, RotateCcw, Square, Users } from 'lucide-react';
 import api from '../services/api';
+import { confirmDialog } from './ConfirmDialog';
 
 function formatClock(totalSeconds) {
   const s = Math.max(0, Math.floor(Number(totalSeconds) || 0));
@@ -119,10 +120,24 @@ export default function SessionLaborTimer({ session, onUpdated, showMessage }) {
     setEditing(false);
   };
 
-  const resetTimer = () => {
-    if (!window.confirm('Reset the labor timer to 00:00:00?')) return;
+  const resetTimer = async () => {
+    if (!(await confirmDialog({
+      title: 'Reset the labor timer?',
+      message: 'The logged time goes back to 00:00:00.',
+      confirmLabel: 'Reset',
+      danger: true,
+    }))) return;
     callTimer('reset');
     setEditing(false);
+  };
+
+  const stopTimer = async () => {
+    if (!(await confirmDialog({
+      title: 'Stop the labor timer?',
+      message: 'Time stops counting. You can start it again or edit the time later.',
+      confirmLabel: 'Stop timer',
+    }))) return;
+    callTimer('stop');
   };
 
   if (!session) return null;
@@ -138,11 +153,11 @@ export default function SessionLaborTimer({ session, onUpdated, showMessage }) {
       </span>
       {running && (
         <>
-          <button type="button" className="btn btn-secondary btn-sm" disabled={busy} onClick={() => callTimer('pause')}>
+          <button type="button" className="btn btn-secondary min-h-11" disabled={busy} onClick={() => callTimer('pause')}>
             <Pause className="h-3.5 w-3.5" aria-hidden />
             Pause
           </button>
-          <button type="button" className="btn btn-secondary btn-sm" disabled={busy} onClick={() => callTimer('stop')}>
+          <button type="button" className="btn btn-secondary min-h-11" disabled={busy} onClick={stopTimer}>
             <Square className="h-3.5 w-3.5" aria-hidden />
             Stop
           </button>
@@ -151,7 +166,7 @@ export default function SessionLaborTimer({ session, onUpdated, showMessage }) {
       {!running && !completed && (
         <button
           type="button"
-          className="btn btn-primary btn-sm"
+          className="btn btn-primary min-h-11"
           disabled={busy}
           onClick={() => callTimer('start', { crew_count: crew })}
         >
@@ -160,26 +175,26 @@ export default function SessionLaborTimer({ session, onUpdated, showMessage }) {
         </button>
       )}
       {!running && !editing && (
-        <button type="button" className="btn btn-secondary btn-sm" disabled={busy} onClick={openEdit}>
+        <button type="button" className="btn btn-secondary min-h-11" disabled={busy} onClick={openEdit}>
           Edit time
         </button>
       )}
       {!running && (
-        <button type="button" className="btn btn-secondary btn-sm" disabled={busy} onClick={resetTimer}>
+        <button type="button" className="btn btn-secondary min-h-11" disabled={busy} onClick={resetTimer}>
           <RotateCcw className="h-3.5 w-3.5" aria-hidden />
           Reset
         </button>
       )}
       {editing && (
         <span className="flex items-center gap-1 text-xs text-gray-300">
-          <input type="number" min={0} className="form-input !min-h-8 w-14 !px-2 !py-1" value={editH} onChange={(e) => setEditH(e.target.value)} aria-label="Hours" />
+          <input type="number" inputMode="numeric" min={0} className="form-input !min-h-11 w-16 !px-2 text-base" value={editH} onChange={(e) => setEditH(e.target.value)} aria-label="Hours" />
           h
-          <input type="number" min={0} max={59} className="form-input !min-h-8 w-14 !px-2 !py-1" value={editM} onChange={(e) => setEditM(e.target.value)} aria-label="Minutes" />
+          <input type="number" inputMode="numeric" min={0} max={59} className="form-input !min-h-11 w-16 !px-2 text-base" value={editM} onChange={(e) => setEditM(e.target.value)} aria-label="Minutes" />
           m
-          <input type="number" min={0} max={59} className="form-input !min-h-8 w-14 !px-2 !py-1" value={editS} onChange={(e) => setEditS(e.target.value)} aria-label="Seconds" />
+          <input type="number" inputMode="numeric" min={0} max={59} className="form-input !min-h-11 w-16 !px-2 text-base" value={editS} onChange={(e) => setEditS(e.target.value)} aria-label="Seconds" />
           s
-          <button type="button" className="btn btn-primary btn-sm" disabled={busy} onClick={saveEdit}>Save</button>
-          <button type="button" className="btn btn-ghost btn-sm" disabled={busy} onClick={() => setEditing(false)}>Cancel</button>
+          <button type="button" className="btn btn-primary min-h-11" disabled={busy} onClick={saveEdit}>Save</button>
+          <button type="button" className="btn btn-ghost min-h-11" disabled={busy} onClick={() => setEditing(false)}>Cancel</button>
         </span>
       )}
       <label className="ml-1 flex items-center gap-1.5 text-xs text-gray-400">
@@ -187,9 +202,10 @@ export default function SessionLaborTimer({ session, onUpdated, showMessage }) {
         Crew
         <input
           type="number"
+          inputMode="numeric"
           min={1}
           max={50}
-          className="form-input !min-h-8 w-14 !px-2 !py-1 text-sm"
+          className="form-input !min-h-11 w-16 !px-2 text-base"
           value={crew}
           disabled={busy || completed}
           onChange={(e) => setCrew(Math.max(1, Math.min(50, parseInt(e.target.value, 10) || 1)))}

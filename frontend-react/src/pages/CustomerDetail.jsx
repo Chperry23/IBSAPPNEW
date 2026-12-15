@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useMemo, Fragment } from 'react';
+import { useState, useEffect, useRef, useMemo, Fragment, lazy, Suspense } from 'react';
 import { useParams, Link, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   Plus,
@@ -14,6 +14,7 @@ import {
   X,
   Copy,
   Check,
+  MoreHorizontal,
 } from 'lucide-react';
 import {
   ResponsiveContainer,
@@ -29,11 +30,16 @@ import {
 import Layout from '../components/Layout';
 import api from '../services/api';
 import soundSystem from '../utils/sounds';
-import { formatSessionNameWithLabel } from '../utils/sessionName';
-import DellPartsPanel from '../components/DellPartsPanel';
-import PowerSupplyTrends from '../components/PowerSupplyTrends';
-import SessionNodeScopePicker from '../components/SessionNodeScopePicker';
-
+import UpcomingSessions from '../components/UpcomingSessions';
+import { confirmDialog } from '../components/ConfirmDialog';
+import NewSessionDialog from '../components/NewSessionDialog';
+import { Modal } from '../components/ui';
+import ReportLoadingModal from '../components/ReportLoadingModal';
+import SessionTimeline from '../components/SessionTimeline';
+import { SCHEDULE_LEAD_DAYS, formatScheduledDate } from '../utils/sessionSchedule';
+const DellPartsPanel = lazy(() => import('../components/DellPartsPanel'));
+const PowerSupplyTrends = lazy(() => import('../components/PowerSupplyTrends'));
+const ControllerTrends = lazy(() => import('../components/ControllerTrends'));
 export default function CustomerDetail() {
   const { id } = useParams();
   const navigate = useNavigate();
@@ -42,9 +48,12 @@ export default function CustomerDetail() {
   const [sessions, setSessions] = useState([]);
   const [loading, setLoading] = useState(true);
   const [message, setMessage] = useState(null);
-  const [activeTab, setActiveTab] = useState(() =>
-    searchParams.get('tab') === 'parts' || searchParams.get('tab') === 'hdd' ? 'parts' : 'active'
-  );
+  const [activeTab, setActiveTab] = useState(() => {
+    const tab = searchParams.get('tab');
+    if (tab === 'parts' || tab === 'hdd') return 'parts';
+    if (tab === 'power' || tab === 'controllers') return tab;
+    return 'active';
+  });
   const [notes, setNotes] = useState([]);
   const [notesLoading, setNotesLoading] = useState(false);
   const [notesOpen, setNotesOpen] = useState(false);
@@ -55,12 +64,10 @@ export default function CustomerDetail() {
   const [showEditModal, setShowEditModal] = useState(false);
   const [showNewSessionModal, setShowNewSessionModal] = useState(false);
   const [newSessionType, setNewSessionType] = useState('pm');
-  const [newSessionDate, setNewSessionDate] = useState(() => new Date().toISOString().split('T')[0]);
-  const [newSessionSiteLabel, setNewSessionSiteLabel] = useState('');
-  const [newNodeScope, setNewNodeScope] = useState('all');
-  const [newNodeIds, setNewNodeIds] = useState([]);
-  const [dupNodeScope, setDupNodeScope] = useState('all');
-  const [dupNodeIds, setDupNodeIds] = useState([]);
+  // Session to open after the registry import chosen in the New PM dialog.
+  const [reportFor, setReportFor] = useState(null);
+  const [reportError, setReportError] = useState('');
+  const [openAfterImport, setOpenAfterImport] = useState(() => searchParams.get('next') || null);
   const [showEditSessionModal, setShowEditSessionModal] = useState(false);
   const [editingSession, setEditingSession] = useState(null);
   const [showSystemRegModal, setShowSystemRegModal] = useState(false);
@@ -72,7 +79,6 @@ export default function CustomerDetail() {
   const [hddLoading, setHddLoading] = useState(false);
   const [showDuplicateModal, setShowDuplicateModal] = useState(false);
   const [duplicatingSession, setDuplicatingSession] = useState(null);
-  const [duplicateProgress, setDuplicateProgress] = useState(false);
   const [showTrendPanel, setShowTrendPanel] = useState(false);
   const [metricHistory, setMetricHistory] = useState([]);
   const [metricHistoryLoading, setMetricHistoryLoading] = useState(false);
@@ -154,8 +160,12 @@ export default function CustomerDetail() {
       setActiveTab('parts');
       loadHddHistory();
     } else if (tab === 'notes') {
-      setActiveTab('notes');
+      // Site notes sit above the tabs now; open that panel.
+      setActiveTab('active');
+      setNotesOpen(true);
       loadNotes();
+    } else if (tab === 'power' || tab === 'controllers') {
+      setActiveTab(tab);
     }
   }, [searchParams, id]);
 
@@ -266,7 +276,7 @@ export default function CustomerDetail() {
   };
 
   const handleDeleteNote = async (noteId) => {
-    if (!confirm('Delete this note?')) return;
+    if (!(await confirmDialog({ title: 'Delete this site note?', confirmLabel: 'Delete note', danger: true }))) return;
     try {
       await api.deleteCustomerNote(id, noteId);
       setNotes(prev => prev.filter(n => n.id !== noteId));
@@ -390,6 +400,7 @@ export default function CustomerDetail() {
         setTimeout(() => {
           setShowSystemRegModal(false);
         }, 2000);
+        continueAfterImport();
       } else {
         soundSystem.playError();
         console.error('❌ Import failed:', result.error);
@@ -468,6 +479,7 @@ export default function CustomerDetail() {
         await loadCustomerData();
         await loadSystemRegSummary();
         await loadSystemRegStats();
+        continueAfterImport();
         return;
       }
 
@@ -511,51 +523,84 @@ export default function CustomerDetail() {
     }
   };
 
-  const handleCreateSession = async (e) => {
-    e.preventDefault();
-    if (newNodeScope === 'selected' && newNodeIds.length === 0) {
-      showMessage('Select at least one node, or choose include all nodes', 'error');
-      return;
+  const handleSessionCreated = ({ result, sessionId, scheduled, importRegistryNext }) => {
+    soundSystem.playSuccess();
+    setShowNewSessionModal(false);
+    setShowDuplicateModal(false);
+    setDuplicatingSession(null);
+    loadCustomerData();
+    const copied = result.copied?.cabinets ? ` ${result.copied.cabinets} cabinet${result.copied.cabinets === 1 ? '' : 's'} brought over.` : '';
+    if (scheduled) {
+      showMessage(
+        `PM scheduled for ${formatScheduledDate(result.session.scheduled_date)}. It opens for work ${SCHEDULE_LEAD_DAYS} days before.${copied}`,
+        'success'
+      );
+    } else {
+      showMessage(`"${result.session?.session_name}" created.${copied}`, 'success');
     }
-    const formData = new FormData(e.target);
-    const data = {
-      customer_id: id,
-      session_type: formData.get('session_type') || 'pm',
-      session_name: formatSessionNameWithLabel(
-        newSessionSiteLabel,
-        newSessionType,
-        newSessionDate
-      ),
-      node_scope: newNodeScope,
-      node_ids: newNodeScope === 'selected' ? newNodeIds : undefined,
-    };
-
-    console.log('Creating session with data:', data);
-
-    try {
-      const result = await api.createSession(data);
-      console.log('Session creation result:', result);
-      if (result.success) {
-        soundSystem.playSuccess();
-        setShowNewSessionModal(false);
-        setNewSessionSiteLabel('');
-        setNewNodeScope('all');
-        setNewNodeIds([]);
-        loadCustomerData();
-        showMessage(`${data.session_type?.toUpperCase() || 'Session'} created successfully`, 'success');
-        e.target.reset();
-      } else {
-        soundSystem.playError();
-        showMessage(result.error || 'Error creating session', 'error');
-      }
-    } catch (error) {
-      soundSystem.playError();
-      showMessage(error?.message || 'Error creating session', 'error');
+    if (importRegistryNext) {
+      setOpenAfterImport(scheduled ? null : sessionId);
+      setShowSystemRegModal(true);
+    } else if (!scheduled && sessionId) {
+      navigate(result.session?.session_type === 'ii' ? `/ii-session/${sessionId}` : `/session/${sessionId}`);
     }
   };
 
-  const activeSessions = sessions.filter(s => s.status !== 'completed');
-  const completedSessions = sessions.filter(s => s.status === 'completed');
+  /** After a registry import, continue to the PM that asked for it. */
+  const continueAfterImport = () => {
+    if (!openAfterImport) return;
+    const target = openAfterImport;
+    setOpenAfterImport(null);
+    setTimeout(() => navigate(`/session/${target}`), 1200);
+  };
+
+  useEffect(() => {
+    if (searchParams.get('import') === 'registry') setShowSystemRegModal(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const handleSessionReport = async (session) => {
+    setReportError('');
+    setReportFor(session);
+    try {
+      const result = await api.generateSessionPDF(session.id);
+      if (result.success) {
+        soundSystem.playSuccess();
+        setReportFor(null);
+      } else {
+        soundSystem.playError();
+        setReportError(result.error || 'Could not generate the report');
+      }
+    } catch {
+      soundSystem.playError();
+      setReportError('Could not generate the report');
+    }
+  };
+
+  const activeSessions = sessions.filter(s => (s.status || 'active') === 'active');
+  const scheduledSessions = sessions.filter(s => s.status === 'scheduled');
+  const completedSessions = sessions
+    .filter(s => s.status === 'completed')
+    .sort((a, b) => String(b.completed_at || b.created_at).localeCompare(String(a.completed_at || a.created_at)));
+  const lastCompletedSession = completedSessions[0] || null;
+  const nextScheduledSession = [...scheduledSessions].sort((a, b) => String(a.scheduled_date || '9999').localeCompare(String(b.scheduled_date || '9999')))[0] || null;
+
+  const handleMakeActive = async (session) => {
+    try {
+      const result = await api.activateSession(session.id);
+      if (result.success) {
+        soundSystem.playSuccess();
+        showMessage(`"${session.session_name}" is now active`, 'success');
+        await loadCustomerData();
+      } else {
+        soundSystem.playError();
+        showMessage(result.error || 'Could not make the session active', 'error');
+      }
+    } catch (error) {
+      soundSystem.playError();
+      showMessage(error?.message || 'Could not make the session active', 'error');
+    }
+  };
 
   if (loading) {
     return (
@@ -584,9 +629,6 @@ export default function CustomerDetail() {
     customer.alias ||
     customer.company_name ||
     customer.name;
-  const idSubtitle =
-    customer.dongle_id ||
-    (customer.alias && customer.name !== customer.alias ? customer.name : null);
 
   const copySiId = async () => {
     const value = String(customer.dongle_id || '').trim();
@@ -603,109 +645,121 @@ export default function CustomerDetail() {
 
   return (
     <Layout>
+      <ReportLoadingModal
+        open={Boolean(reportFor)}
+        title="Generating session report"
+        detail={reportFor?.session_name || ''}
+        error={reportError}
+        onClose={() => {
+          setReportFor(null);
+          setReportError('');
+        }}
+      />
+
       <div className="breadcrumb">
         <Link to="/customers">Customers</Link>
         <span className="mx-2">›</span>
         <span className="text-gray-200">{displayName}</span>
       </div>
 
-      <div className="page-header !flex-col !items-stretch gap-4">
-        <div className="min-w-0">
-          <h1 className="page-title whitespace-nowrap truncate" title={displayName}>
-            {displayName}
-          </h1>
-          {idSubtitle && idSubtitle !== displayName && (
-            <p className="mt-1 font-mono text-sm text-gray-400 whitespace-nowrap truncate flex items-center gap-2" title={idSubtitle}>
-              <span className="truncate">{customer.dongle_id ? `SI ID ${idSubtitle}` : idSubtitle}</span>
-              {customer.dongle_id && (
-                <button
-                  type="button"
-                  onClick={copySiId}
-                  className="shrink-0 inline-flex items-center gap-1 rounded border border-gray-600 px-1.5 py-0.5 text-[11px] text-gray-300 hover:bg-gray-700 hover:text-white"
-                  title="Copy SI ID"
-                >
-                  {copiedSiId ? <Check className="h-3.5 w-3.5 text-green-400" /> : <Copy className="h-3.5 w-3.5" />}
-                  {copiedSiId ? 'Copied' : 'Copy'}
-                </button>
-              )}
-            </p>
-          )}
-          {customer.location && (
-            <p className="page-subtitle flex items-center gap-1.5">
-              <MapPin className="h-4 w-4 shrink-0" aria-hidden />
-              <span className="truncate">{customer.location}</span>
-            </p>
-          )}
+      <header className="section-card mb-6 overflow-hidden animate-fadeIn">
+        <div className="flex flex-col gap-5 bg-gradient-to-r from-blue-600/10 via-transparent to-transparent p-5 lg:flex-row lg:items-start">
+          <div className="flex min-w-0 flex-1 items-start gap-4">
+            <div className="flex h-14 w-14 shrink-0 items-center justify-center rounded-xl bg-blue-600/20 text-lg font-bold text-blue-100">
+              {profileInitials(displayName)}
+            </div>
+            <div className="min-w-0">
+              <h1 className="truncate text-2xl font-bold tracking-tight text-white sm:text-3xl" title={displayName}>
+                {displayName}
+              </h1>
+              <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-gray-400">
+                {customer.name !== displayName && customer.name !== customer.dongle_id && (
+                  <span className="font-mono">{customer.name}</span>
+                )}
+                {customer.dongle_id && (
+                  <button
+                    type="button"
+                    onClick={copySiId}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-strong)] px-2 py-0.5 font-mono text-xs text-gray-300 hover:text-white"
+                    title="Copy SI ID"
+                  >
+                    SI {customer.dongle_id}
+                    {copiedSiId ? <Check className="h-3.5 w-3.5 text-green-400" aria-hidden /> : <Copy className="h-3.5 w-3.5" aria-hidden />}
+                  </button>
+                )}
+                {customer.location && (
+                  <span className="inline-flex items-center gap-1">
+                    <MapPin className="h-4 w-4 shrink-0" aria-hidden />
+                    {customer.location}
+                  </span>
+                )}
+              </div>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 lg:justify-end">
+            <button type="button" onClick={() => { setNewSessionType('pm'); setShowNewSessionModal(true); }} className="btn btn-primary">
+              <Plus className="h-4 w-4" aria-hidden />
+              New PM
+            </button>
+            <button type="button" onClick={() => setShowSystemRegModal(true)} className="btn btn-secondary">
+              <Upload className="h-4 w-4" aria-hidden />
+              Import registry
+            </button>
+            <button
+              type="button"
+              onClick={openTrendPanel}
+              className={`btn btn-secondary ${showTrendPanel ? 'ring-2 ring-blue-500/50 border-blue-500/60' : ''}`}
+              title="View site health score and errors over time"
+              aria-expanded={showTrendPanel}
+            >
+              <TrendingUp className="h-4 w-4" aria-hidden />
+              Trend
+            </button>
+            <details className="relative">
+              <summary className="btn btn-secondary cursor-pointer list-none" aria-label="More actions">
+                <MoreHorizontal className="h-4 w-4" aria-hidden />
+                More
+              </summary>
+              <div className="absolute right-0 z-30 mt-1 min-w-[14rem] overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-elevated)] py-1 shadow-xl shadow-black/50">
+                {[
+                  [Wrench, 'New I&I session', () => { setNewSessionType('ii'); setShowNewSessionModal(true); }],
+                  [Package, 'Import bundle (ZIP)', () => setShowImportBundleModal(true)],
+                  [Database, 'Manage nodes', () => navigate(`/system-registry/${customer.id}`)],
+                  [Pencil, 'Edit customer', () => setShowEditModal(true)],
+                ].map(([Icon, label, onClick]) => (
+                  <button
+                    key={label}
+                    type="button"
+                    className="flex min-h-11 w-full items-center gap-2.5 px-3 text-left text-sm text-gray-200 hover:bg-[var(--surface-hover)]"
+                    onClick={(e) => {
+                      e.currentTarget.closest('details')?.removeAttribute('open');
+                      onClick();
+                    }}
+                  >
+                    <Icon className="h-4 w-4 text-gray-400" aria-hidden />
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </details>
+          </div>
         </div>
-        <div className="page-actions !justify-start">
-          <button
-            type="button"
-            onClick={() => {
-              const today = new Date().toISOString().split('T')[0];
-              setNewSessionType('pm');
-              setNewSessionDate(today);
-              setNewSessionSiteLabel('');
-              setNewNodeScope('all');
-              setNewNodeIds([]);
-              setShowNewSessionModal(true);
-            }}
-            className="btn btn-primary"
-          >
-            <Plus className="h-4 w-4" aria-hidden />
-            New PM session
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              const today = new Date().toISOString().split('T')[0];
-              setNewSessionType('ii');
-              setNewSessionDate(today);
-              setNewSessionSiteLabel('');
-              setNewNodeScope('all');
-              setNewNodeIds([]);
-              setShowNewSessionModal(true);
-            }}
-            className="btn btn-warning"
-          >
-            <Wrench className="h-4 w-4" aria-hidden />
-            New I&amp;I
-          </button>
-          <button type="button" onClick={() => setShowSystemRegModal(true)} className="btn btn-secondary">
-            <Upload className="h-4 w-4" aria-hidden />
-            Import nodes
-          </button>
-          <button type="button" onClick={() => setShowImportBundleModal(true)} className="btn btn-secondary">
-            <Package className="h-4 w-4" aria-hidden />
-            Import bundle
-          </button>
-          <button
-            type="button"
-            onClick={() => navigate(`/system-registry/${customer.id}`)}
-            className="btn btn-secondary"
-          >
-            <Database className="h-4 w-4" aria-hidden />
-            Manage nodes
-          </button>
-          <button
-            type="button"
-            onClick={openTrendPanel}
-            className={`btn btn-secondary ${showTrendPanel ? 'ring-2 ring-blue-500/50 border-blue-500/60' : ''}`}
-            title="View site health score and errors over time"
-            aria-expanded={showTrendPanel}
-          >
-            <TrendingUp className="h-4 w-4" aria-hidden />
-            Trend
-            <ChevronDown
-              className={`h-3.5 w-3.5 transition-transform ${showTrendPanel ? 'rotate-180' : ''}`}
-              aria-hidden
-            />
-          </button>
-          <button type="button" onClick={() => setShowEditModal(true)} className="btn btn-secondary">
-            <Pencil className="h-4 w-4" aria-hidden />
-            Edit
-          </button>
+        <div className="grid grid-cols-2 gap-px border-t border-[var(--border-subtle)] bg-[var(--border-subtle)] sm:grid-cols-4">
+          {[
+            ['Last PM', lastCompletedSession ? profileDate(lastCompletedSession.completed_at || lastCompletedSession.created_at) : 'None yet'],
+            ['Next PM', nextScheduledSession ? formatScheduledDate(nextScheduledSession.scheduled_date) : activeSessions.length ? `${activeSessions.length} in progress` : 'Not scheduled'],
+            ['PM sessions', String(sessions.length)],
+            ['Registry', systemRegSummary
+              ? `${systemRegSummary.controllers || 0} controllers · ${systemRegSummary.workstations || 0} workstations`
+              : 'Not imported'],
+          ].map(([label, value]) => (
+            <div key={label} className="bg-[var(--surface)] px-5 py-3">
+              <div className="eyebrow">{label}</div>
+              <div className="mt-0.5 truncate text-sm font-medium text-gray-100">{value}</div>
+            </div>
+          ))}
         </div>
-      </div>
+      </header>
 
       {message && (
         <div
@@ -719,7 +773,7 @@ export default function CustomerDetail() {
       )}
 
       {showTrendPanel && (
-        <div className="card mb-8 animate-fadeIn">
+        <div className="section-card mb-8 animate-fadeIn">
           <div className="card-header flex items-center justify-between gap-3">
             <div>
               <h3 className="text-lg font-semibold text-gray-100">Site health trend</h3>
@@ -973,45 +1027,235 @@ export default function CustomerDetail() {
         </div>
       )}
 
-      <div className="mb-8 grid grid-cols-1 gap-6 lg:grid-cols-2">
-        <div className="card">
-          <div className="card-header">
-            <h3 className="text-lg font-semibold text-gray-100">Customer information</h3>
+      <div className="section-card mb-6 overflow-hidden">
+        <div className="flex items-center justify-between gap-3 border-b border-[var(--border-subtle)] px-5 py-3">
+          <div>
+            <h3 className="section-card-title">Site notes</h3>
+            <p className="text-xs text-gray-500">Access, hazards, and contacts. Read before starting a PM.</p>
           </div>
-          <div className="card-body space-y-3">
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={() => setNotesOpen((open) => !open)}
+          >
+            <ChevronDown className={`h-4 w-4 transition-transform ${notesOpen ? 'rotate-180' : ''}`} aria-hidden />
+            {notesOpen ? 'Collapse' : notes.length > 1 ? `Show all ${notes.length}` : 'Add or edit'}
+          </button>
+        </div>
+        <div className="space-y-3 p-4">
+          {notesLoading ? (
+            <p className="text-sm text-gray-400">Loading notes...</p>
+          ) : notes.length === 0 ? (
+            <p className="text-sm italic text-gray-500">No site notes yet.</p>
+          ) : (
+            notes.slice(0, 1).map((note) => (
+              <div key={note.id} className="rounded-lg border border-amber-700/40 bg-amber-950/20 p-3">
+                <p className="whitespace-pre-wrap text-gray-100">{note.note}</p>
+                <p className="mt-1 text-xs text-gray-500">
+                  {note.created_by ? `By ${note.created_by} · ` : ''}
+                  {new Date(note.created_at).toLocaleString()}
+                  {note.source === 'sharepoint' ? ' · SharePoint' : ''}
+                </p>
+              </div>
+            ))
+          )}
+          {!notesOpen && notes.length > 1 && (
+            <p className="text-xs text-gray-500">{notes.length - 1} more note{notes.length - 1 === 1 ? '' : 's'} collapsed.</p>
+          )}
+        </div>
+        {notesOpen && (
+          <div className="space-y-4 border-t border-[var(--border-subtle)] p-4">
+            <div className="flex flex-col gap-3 md:flex-row">
+              <div className="flex-1 space-y-2">
+                <label className="form-label">New site note</label>
+                <textarea
+                  className="form-input w-full"
+                  rows={3}
+                  placeholder="e.g. Customer is strict about blowing out computers. Main server room is in Building B."
+                  value={newNote}
+                  onChange={(e) => setNewNote(e.target.value)}
+                  onKeyDown={(e) => { if (e.key === 'Enter' && e.ctrlKey) handleAddNote(); }}
+                />
+                <button className="btn btn-primary" onClick={handleAddNote} disabled={savingNote || !newNote.trim()}>
+                  {savingNote ? 'Saving...' : '+ Add note'}
+                </button>
+              </div>
+              <div className="flex flex-col justify-start gap-2 md:w-48">
+                <label className="form-label">SharePoint</label>
+                <button
+                  className="btn btn-secondary flex items-center justify-center gap-2"
+                  onClick={handleSharePointSync}
+                  disabled={spSyncing}
+                  title="Pull latest notes from ECI SharePoint site notes list"
+                >
+                  {spSyncing ? 'Syncing...' : 'Sync from SharePoint'}
+                </button>
+                {spLastSync && <p className="text-center text-xs text-gray-500">Last sync: {spLastSync}</p>}
+              </div>
+            </div>
+            {notes.map((note) => (
+              <div key={`edit-${note.id}`} className="rounded-lg border border-gray-600 bg-gray-700 p-4">
+                {editingNote === note.id ? (
+                  <div className="space-y-2">
+                    <textarea className="form-input w-full" rows={3} value={editNoteText} onChange={(e) => setEditNoteText(e.target.value)} autoFocus />
+                    <div className="flex gap-2">
+                      <button className="btn btn-primary btn-sm" onClick={() => handleSaveEditNote(note.id)}>Save</button>
+                      <button className="btn btn-ghost btn-sm" onClick={() => { setEditingNote(null); setEditNoteText(''); }}>Cancel</button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex items-start justify-between gap-3">
+                    <p className="line-clamp-2 flex-1 text-sm text-gray-300">{note.note}</p>
+                    <button className="text-sm text-blue-400 hover:text-blue-300" onClick={() => { setEditingNote(note.id); setEditNoteText(note.note); }}>Edit</button>
+                    {note.source !== 'sharepoint' && (
+                      <button
+                        className="text-sm text-sky-400 hover:text-sky-300"
+                        onClick={async () => {
+                          try {
+                            const r = await api.request(`/api/sharepoint/push-note/${note.id}`, { method: 'POST' });
+                            if (r.success) { showMessage('Note pushed to SharePoint', 'success'); await loadNotes(); }
+                            else showMessage(r.error || 'Push failed', 'error');
+                          } catch (e) { showMessage('Push error: ' + e.message, 'error'); }
+                        }}
+                      >
+                        Push
+                      </button>
+                    )}
+                    <button className="text-sm text-red-400 hover:text-red-300" onClick={() => handleDeleteNote(note.id)}>Delete</button>
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      <div className="section-card mb-8 overflow-hidden">
+        <div className="border-b border-[var(--border-subtle)] px-3 pt-1">
+          <div className="tabs border-0">
+            <button type="button" onClick={() => setActiveTab('active')} className={`tab ${activeTab === 'active' ? 'tab-active' : ''}`}>
+              Active sessions ({activeSessions.length})
+              {scheduledSessions.length > 0 && (
+                <span className="ml-1 text-amber-300">+{scheduledSessions.length} upcoming</span>
+              )}
+            </button>
+            <button type="button" onClick={() => setActiveTab('completed')} className={`tab ${activeTab === 'completed' ? 'tab-active' : ''}`}>
+              Completed ({completedSessions.length})
+            </button>
+            <button type="button" onClick={() => setActiveTab('power')} className={`tab ${activeTab === 'power' ? 'tab-active' : ''}`}>
+              Power supplies
+            </button>
+            <button type="button" onClick={() => setActiveTab('controllers')} className={`tab ${activeTab === 'controllers' ? 'tab-active' : ''}`}>
+              Controller trends
+            </button>
+            <button type="button" onClick={openPartsTab} className={`tab ${activeTab === 'parts' ? 'tab-active' : ''}`}>
+              Dell Parts
+            </button>
+          </div>
+        </div>
+        {/* Dell Parts Panel */}
+        {activeTab === 'parts' && (
+          <Suspense fallback={<div className="p-6 text-sm text-gray-400">Loading…</div>}>
+            <DellPartsPanel
+              customerId={id}
+              initialNodeId={partsNodeId}
+              hddHistory={hddHistory}
+              hddLoading={hddLoading}
+              showMessage={showMessage}
+            />
+          </Suspense>
+        )}
+
+        {activeTab === 'power' && (
+          <Suspense fallback={<div className="p-6 text-sm text-gray-400">Loading…</div>}>
+            <PowerSupplyTrends customerId={id} />
+          </Suspense>
+        )}
+
+        {activeTab === 'controllers' && (
+          <Suspense fallback={<div className="p-6 text-sm text-gray-400">Loading…</div>}>
+            <ControllerTrends customerId={id} />
+          </Suspense>
+        )}
+
+        {activeTab === 'active' && scheduledSessions.length > 0 && (
+          <div className="p-4 pb-0">
+            <UpcomingSessions sessions={scheduledSessions} onMakeActive={handleMakeActive} />
+          </div>
+        )}
+
+        {['active', 'completed'].includes(activeTab) && (
+          <SessionTimeline
+            sessions={activeTab === 'active' ? activeSessions : completedSessions}
+            kind={activeTab}
+            onEdit={(session) => { setEditingSession(session); setShowEditSessionModal(true); }}
+            onDuplicate={(session) => { setDuplicatingSession(session); setShowDuplicateModal(true); }}
+            onReport={handleSessionReport}
+            onComplete={async (session) => {
+              if (!(await confirmDialog({
+                title: 'Complete this session?',
+                message: `"${session.session_name}" will be locked and its equipment snapshot saved.`,
+                confirmLabel: 'Complete session',
+              }))) return;
+              try {
+                const result = await api.completeSession(session.id);
+                if (result.success) {
+                  soundSystem.playSuccess();
+                  loadCustomerData();
+                  showMessage('Session completed', 'success');
+                } else {
+                  soundSystem.playError();
+                  showMessage('Error completing session', 'error');
+                }
+              } catch {
+                soundSystem.playError();
+                showMessage('Error completing session', 'error');
+              }
+            }}
+            onNew={() => { setNewSessionType('pm'); setShowNewSessionModal(true); }}
+          />
+        )}
+      </div>
+
+      <div className="mb-8 grid grid-cols-1 gap-6 lg:grid-cols-2">
+        <div className="section-card">
+          <div className="section-card-header">
+            <h3 className="section-card-title">Customer information</h3>
+          </div>
+          <div className="section-card-body space-y-3">
             {customer.alias && (
               <div>
-                <div className="text-xs text-gray-500 uppercase">Alias</div>
+                <div className="eyebrow">Alias</div>
                 <div className="text-gray-200 font-medium">{customer.alias}</div>
               </div>
             )}
             {customer.company_name && (
               <div>
-                <div className="text-xs text-gray-500 uppercase">Company Name</div>
+                <div className="eyebrow">Company Name</div>
                 <div className="text-gray-200">{customer.company_name}</div>
               </div>
             )}
             {customer.contact_person && (
               <div>
-                <div className="text-xs text-gray-500 uppercase">Contact Person</div>
+                <div className="eyebrow">Contact Person</div>
                 <div className="text-gray-200">{customer.contact_person}</div>
               </div>
             )}
             {customer.email && (
               <div>
-                <div className="text-xs text-gray-500 uppercase">Email</div>
+                <div className="eyebrow">Email</div>
                 <div className="text-gray-200">{customer.email}</div>
               </div>
             )}
             {customer.phone && (
               <div>
-                <div className="text-xs text-gray-500 uppercase">Phone</div>
+                <div className="eyebrow">Phone</div>
                 <div className="text-gray-200">{customer.phone}</div>
               </div>
             )}
             {(customer.street_address || customer.city || customer.state || customer.zip || customer.country) ? (
               <div>
-                <div className="text-xs text-gray-500 uppercase">Address</div>
+                <div className="eyebrow">Address</div>
                 <div className="text-gray-200 text-sm">
                   {customer.street_address && <div>{customer.street_address}</div>}
                   {(customer.city || customer.state || customer.zip) && (
@@ -1025,7 +1269,7 @@ export default function CustomerDetail() {
               </div>
             ) : customer.address ? (
               <div>
-                <div className="text-xs text-gray-500 uppercase">Address</div>
+                <div className="eyebrow">Address</div>
                 <div className="text-gray-200">{customer.address}</div>
               </div>
             ) : null}
@@ -1048,14 +1292,14 @@ export default function CustomerDetail() {
             )}
             {customer.contact_info && (
               <div>
-                <div className="text-xs text-gray-500 uppercase">Additional Info</div>
+                <div className="eyebrow">Additional Info</div>
                 <div className="text-gray-200 text-sm">{customer.contact_info}</div>
               </div>
             )}
             {(customer.system_username || customer.system_password) && (
               <div className="border-t border-[var(--border-subtle)] pt-3">
                 <div className="flex items-center justify-between mb-2">
-                  <div className="text-xs text-gray-500 uppercase">System Credentials</div>
+                  <div className="eyebrow">System Credentials</div>
                   <button
                     onClick={() => setShowSystemPassword(p => !p)}
                     className="text-xs text-blue-400 hover:text-blue-300 flex items-center gap-1"
@@ -1083,11 +1327,11 @@ export default function CustomerDetail() {
           </div>
         </div>
 
-        <div className="card">
-          <div className="card-header">
-            <h3 className="text-lg font-semibold text-gray-100">Statistics</h3>
+        <div className="section-card">
+          <div className="section-card-header">
+            <h3 className="section-card-title">Statistics</h3>
           </div>
-          <div className="card-body">
+          <div className="section-card-body">
             <div className="grid grid-cols-2 gap-4">
               <div className="rounded-lg bg-[var(--surface-inset)] p-4 text-center">
                 <div className="text-3xl font-bold text-white">{sessions.length}</div>
@@ -1205,10 +1449,10 @@ export default function CustomerDetail() {
       </div>
 
       {/* Workstations + Dell warranty */}
-      <div className="card mb-8">
-        <div className="card-header flex flex-wrap items-center justify-between gap-3">
+      <div className="section-card mb-8 overflow-hidden">
+        <div className="section-card-header">
           <div>
-            <h3 className="text-lg font-semibold text-gray-100">Workstations &amp; Dell warranty</h3>
+            <h3 className="section-card-title">Workstations &amp; Dell warranty</h3>
             <p className="text-xs text-gray-500 mt-0.5">
               Registry workstations · cached Dell warranty (Refresh pulls live from TechDirect)
               {wsWarranty?.checked_at && (
@@ -1343,781 +1587,346 @@ export default function CustomerDetail() {
         </div>
       </div>
 
-      <div className="card">
-        <div className="flex items-center justify-between gap-3 border-b border-[var(--border-subtle)] px-4 py-3">
-          <div>
-            <h3 className="text-base font-semibold text-gray-100">Site notes</h3>
-            <p className="text-xs text-gray-500">Shown here so they are not buried under the session list.</p>
-          </div>
-          <button
-            type="button"
-            className="btn btn-secondary btn-sm"
-            onClick={() => setNotesOpen((open) => !open)}
-          >
-            <ChevronDown className={`h-4 w-4 transition-transform ${notesOpen ? 'rotate-180' : ''}`} aria-hidden />
-            {notesOpen ? 'Collapse' : notes.length > 1 ? `Show all ${notes.length}` : 'Add or edit'}
-          </button>
-        </div>
-        <div className="space-y-3 p-4">
-          {notesLoading ? (
-            <p className="text-sm text-gray-400">Loading notes...</p>
-          ) : notes.length === 0 ? (
-            <p className="text-sm italic text-gray-500">No site notes yet.</p>
-          ) : (
-            notes.slice(0, 1).map((note) => (
-              <div key={note.id} className="rounded-lg border border-amber-700/40 bg-amber-950/20 p-3">
-                <p className="whitespace-pre-wrap text-gray-100">{note.note}</p>
-                <p className="mt-1 text-xs text-gray-500">
-                  {note.created_by ? `By ${note.created_by} · ` : ''}
-                  {new Date(note.created_at).toLocaleString()}
-                  {note.source === 'sharepoint' ? ' · SharePoint' : ''}
-                </p>
-              </div>
-            ))
-          )}
-          {!notesOpen && notes.length > 1 && (
-            <p className="text-xs text-gray-500">{notes.length - 1} more note{notes.length - 1 === 1 ? '' : 's'} collapsed.</p>
-          )}
-        </div>
-        {notesOpen && (
-          <div className="space-y-4 border-t border-[var(--border-subtle)] p-4">
-            <div className="flex flex-col gap-3 md:flex-row">
-              <div className="flex-1 space-y-2">
-                <label className="form-label">New site note</label>
-                <textarea
-                  className="form-input w-full"
-                  rows={3}
-                  placeholder="e.g. Customer is strict about blowing out computers. Main server room is in Building B."
-                  value={newNote}
-                  onChange={(e) => setNewNote(e.target.value)}
-                  onKeyDown={(e) => { if (e.key === 'Enter' && e.ctrlKey) handleAddNote(); }}
-                />
-                <button className="btn btn-primary" onClick={handleAddNote} disabled={savingNote || !newNote.trim()}>
-                  {savingNote ? 'Saving...' : '+ Add note'}
-                </button>
-              </div>
-              <div className="flex flex-col justify-start gap-2 md:w-48">
-                <label className="form-label">SharePoint</label>
-                <button
-                  className="btn btn-secondary flex items-center justify-center gap-2"
-                  onClick={handleSharePointSync}
-                  disabled={spSyncing}
-                  title="Pull latest notes from ECI SharePoint site notes list"
-                >
-                  {spSyncing ? 'Syncing...' : 'Sync from SharePoint'}
-                </button>
-                {spLastSync && <p className="text-center text-xs text-gray-500">Last sync: {spLastSync}</p>}
-              </div>
-            </div>
-            {notes.map((note) => (
-              <div key={`edit-${note.id}`} className="rounded-lg border border-gray-600 bg-gray-700 p-4">
-                {editingNote === note.id ? (
-                  <div className="space-y-2">
-                    <textarea className="form-input w-full" rows={3} value={editNoteText} onChange={(e) => setEditNoteText(e.target.value)} autoFocus />
-                    <div className="flex gap-2">
-                      <button className="btn btn-primary btn-sm" onClick={() => handleSaveEditNote(note.id)}>Save</button>
-                      <button className="btn btn-ghost btn-sm" onClick={() => { setEditingNote(null); setEditNoteText(''); }}>Cancel</button>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="flex items-start justify-between gap-3">
-                    <p className="line-clamp-2 flex-1 text-sm text-gray-300">{note.note}</p>
-                    <button className="text-sm text-blue-400 hover:text-blue-300" onClick={() => { setEditingNote(note.id); setEditNoteText(note.note); }}>Edit</button>
-                    {note.source !== 'sharepoint' && (
-                      <button
-                        className="text-sm text-sky-400 hover:text-sky-300"
-                        onClick={async () => {
-                          try {
-                            const r = await api.request(`/api/sharepoint/push-note/${note.id}`, { method: 'POST' });
-                            if (r.success) { showMessage('Note pushed to SharePoint', 'success'); await loadNotes(); }
-                            else showMessage(r.error || 'Push failed', 'error');
-                          } catch (e) { showMessage('Push error: ' + e.message, 'error'); }
-                        }}
-                      >
-                        Push
-                      </button>
-                    )}
-                    <button className="text-sm text-red-400 hover:text-red-300" onClick={() => handleDeleteNote(note.id)}>Delete</button>
-                  </div>
-                )}
-              </div>
-            ))}
-          </div>
-        )}
-        <div className="card-header !pb-0">
-          <div className="tabs border-0">
-            <button type="button" onClick={() => setActiveTab('active')} className={`tab ${activeTab === 'active' ? 'tab-active' : ''}`}>
-              Active sessions ({activeSessions.length})
-            </button>
-            <button type="button" onClick={() => setActiveTab('completed')} className={`tab ${activeTab === 'completed' ? 'tab-active' : ''}`}>
-              Completed ({completedSessions.length})
-            </button>
-            <button type="button" onClick={() => setActiveTab('power')} className={`tab ${activeTab === 'power' ? 'tab-active' : ''}`}>
-              Power supplies
-            </button>
-            <button type="button" onClick={openPartsTab} className={`tab ${activeTab === 'parts' ? 'tab-active' : ''}`}>
-              Dell Parts
-            </button>
-          </div>
-        </div>
-        {/* Dell Parts Panel */}
-        {activeTab === 'parts' && (
-          <DellPartsPanel
-            customerId={id}
-            initialNodeId={partsNodeId}
-            hddHistory={hddHistory}
-            hddLoading={hddLoading}
-            showMessage={showMessage}
-          />
-        )}
-
-        {activeTab === 'power' && (
-          <PowerSupplyTrends customerId={id} />
-        )}
-
-        <div className="overflow-x-auto" style={{ display: (activeTab === 'parts' || activeTab === 'power') ? 'none' : undefined }}>
-          <table className="table-dark">
-            <thead>
-              <tr>
-                <th>Session Name</th>
-                <th>Type</th>
-                <th>Created</th>
-                {activeTab === 'completed' && <th>Completed</th>}
-                <th>Cabinets</th>
-                <th>Actions</th>
-              </tr>
-            </thead>
-            <tbody>
-              {(activeTab === 'active' ? activeSessions : completedSessions).length === 0 ? (
-                <tr>
-                  <td colSpan={activeTab === 'completed' ? 6 : 5} className="text-center py-12 text-gray-400">
-                    No {activeTab} sessions found.
-                  </td>
-                </tr>
-              ) : (
-                (activeTab === 'active' ? activeSessions : completedSessions).map((session) => (
-                  <tr key={session.id}>
-                    <td className="font-medium text-gray-200">
-                      <div>{session.session_name}</div>
-                      <div className="mt-1 flex flex-wrap gap-1">
-                        {session.node_scope === 'selected' && (
-                          <span className="badge badge-blue text-[10px]">Partial nodes</span>
-                        )}
-                        {Number(session.location_count) > 0 && (
-                          <span className="badge badge-gray text-[10px]">
-                            {session.location_count} location{Number(session.location_count) !== 1 ? 's' : ''}
-                          </span>
-                        )}
-                        {Number(session.site_notes_count) > 0 && (
-                          <span className="badge badge-yellow text-[10px]">Site notes</span>
-                        )}
-                      </div>
-                    </td>
-                    <td>
-                      <span className="badge badge-blue">
-                        {(session.session_type || 'PM').toUpperCase()}
-                      </span>
-                    </td>
-                    <td>{new Date(session.created_at).toLocaleDateString()}</td>
-                    {activeTab === 'completed' && (
-                      <td>{session.completed_at ? new Date(session.completed_at).toLocaleDateString() : 'N/A'}</td>
-                    )}
-                    <td>
-                      {(() => {
-                        const total     = session.cabinet_count || 0;
-                        const done      = session.completed_cabinet_count || 0;
-                        const completed = session.status === 'completed';
-                        if (total === 0) {
-                          return (
-                            <div className="min-w-[80px]">
-                              <div className="flex justify-between text-xs text-gray-400 mb-1">
-                                <span>0 / 0</span>
-                                <span className={completed ? 'text-green-400' : 'text-gray-500'}>{completed ? '100%' : '—'}</span>
-                              </div>
-                              <div className="w-full bg-gray-700 rounded-full h-1.5">
-                                <div className={`h-1.5 rounded-full ${completed ? 'bg-green-500 w-full' : 'w-0'}`} />
-                              </div>
-                            </div>
-                          );
-                        }
-                        const pct     = Math.round((done / total) * 100);
-                        const allDone = done === total;
-                        return (
-                          <div className="min-w-[80px]">
-                            <div className="flex justify-between text-xs text-gray-400 mb-1">
-                              <span>{done} / {total}</span>
-                              <span className={allDone ? 'text-green-400' : ''}>{pct}%</span>
-                            </div>
-                            <div className="w-full bg-gray-700 rounded-full h-1.5">
-                              <div
-                                className={`h-1.5 rounded-full transition-all ${allDone ? 'bg-green-500' : 'bg-blue-500'}`}
-                                style={{ width: `${pct}%` }}
-                              />
-                            </div>
-                          </div>
-                        );
-                      })()}
-                    </td>
-                    <td>
-                      <div className="flex gap-3 flex-wrap">
-                        <Link
-                          to={`/session/${session.id}`}
-                          className="text-blue-400 hover:text-blue-300 font-medium"
-                        >
-                          Open
-                        </Link>
-                        <button
-                          onClick={() => {
-                            setEditingSession(session);
-                            setShowEditSessionModal(true);
-                          }}
-                          className="text-gray-400 hover:text-gray-300 font-medium"
-                        >
-                          Edit
-                        </button>
-                        <button
-                          onClick={() => {
-                            setDuplicatingSession(session);
-                            setDupNodeScope('all');
-                            setDupNodeIds([]);
-                            setShowDuplicateModal(true);
-                          }}
-                          className="text-yellow-400 hover:text-yellow-300 font-medium"
-                        >
-                          Duplicate
-                        </button>
-                        {activeTab === 'active' && (
-                          <button
-                            onClick={async () => {
-                              if (!confirm(`Mark "${session.session_name}" as completed?`)) return;
-                              try {
-                                const result = await api.completeSession(session.id);
-                                if (result.success) {
-                                  soundSystem.playSuccess();
-                                  loadCustomerData();
-                                  showMessage('Session completed', 'success');
-                                } else {
-                                  soundSystem.playError();
-                                  showMessage('Error completing session', 'error');
-                                }
-                              } catch (error) {
-                                soundSystem.playError();
-                                showMessage('Error completing session', 'error');
-                              }
-                            }}
-                            className="text-green-400 hover:text-green-300 font-medium"
-                          >
-                            Complete
-                          </button>
-                        )}
-                      </div>
-                    </td>
-                  </tr>
-                ))
-              )}
-            </tbody>
-          </table>
-        </div>
-      </div>
-
       {/* Edit Customer Modal */}
       {showEditModal && (
-        <div className="modal-backdrop">
-          <div className="bg-gray-800 rounded-lg shadow-2xl max-w-2xl w-full mx-4 border border-gray-700">
-            <div className="px-6 py-4 border-b border-gray-700 flex justify-between items-center">
-              <h3 className="text-lg font-semibold text-gray-100">Edit Customer</h3>
+        <Modal
+          title="Edit customer"
+          icon={Pencil}
+          size="lg"
+          onClose={() => setShowEditModal(false)}
+          footer={(
+            <>
               <button
+                type="button"
                 onClick={() => setShowEditModal(false)}
-                className="text-gray-400 hover:text-gray-200 text-2xl"
+                className="btn btn-secondary"
               >
-                ×
+                Cancel
               </button>
-            </div>
-            <form onSubmit={handleUpdateCustomer}>
-              <div className="px-6 py-4 space-y-4 max-h-[70vh] overflow-y-auto">
-                <div>
-                  <label className="form-label">Customer Name *</label>
-                  <input
-                    type="text"
-                    name="name"
-                    required
-                    defaultValue={customer.name}
-                    className="form-input"
-                  />
-                </div>
-                <div>
-                  <label className="form-label">Alias</label>
-                  <input
-                    type="text"
-                    name="alias"
-                    defaultValue={customer.alias}
-                    className="form-input"
-                    placeholder="Short name for search and cards"
-                  />
-                </div>
-                <div>
-                  <label className="form-label">Location</label>
-                  <input
-                    type="text"
-                    name="location"
-                    defaultValue={customer.location}
-                    className="form-input"
-                  />
-                </div>
-                <div>
-                  <label className="form-label">Contact Info</label>
-                  <textarea
-                    name="contact_info"
-                    rows="3"
-                    defaultValue={customer.contact_info}
-                    className="form-textarea"
-                  ></textarea>
-                </div>
-                <div>
-                  <label className="form-label">Contact Person</label>
-                  <input
-                    type="text"
-                    name="contact_person"
-                    defaultValue={customer.contact_person}
-                    className="form-input"
-                  />
-                </div>
-                <div>
-                  <label className="form-label">Email</label>
-                  <input
-                    type="email"
-                    name="email"
-                    defaultValue={customer.email}
-                    className="form-input"
-                  />
-                </div>
-                <div>
-                  <label className="form-label">Phone</label>
-                  <input
-                    type="tel"
-                    name="phone"
-                    defaultValue={customer.phone}
-                    className="form-input"
-                  />
-                </div>
-                <div>
-                  <label className="form-label">Address (general)</label>
-                  <textarea
-                    name="address"
-                    rows="2"
-                    defaultValue={customer.address}
-                    className="form-textarea"
-                  ></textarea>
-                </div>
-
-                {/* System Registry Address Fields */}
-                <div className="pt-4 border-t border-gray-600">
-                  <h4 className="text-gray-300 font-medium mb-3">System Registry Info</h4>
-                  <p className="text-xs text-gray-500 mb-3">These fields are auto-populated from System Registry XML imports, but can be edited manually.</p>
-                  <div className="space-y-4">
-                    <div>
-                      <label className="form-label">Company Name</label>
-                      <input type="text" name="company_name" defaultValue={customer.company_name} className="form-input" />
-                    </div>
-                    <div className="grid grid-cols-2 gap-3">
-                      <div>
-                        <label className="form-label">Street Address</label>
-                        <input type="text" name="street_address" defaultValue={customer.street_address} className="form-input" />
-                      </div>
-                      <div>
-                        <label className="form-label">City</label>
-                        <input type="text" name="city" defaultValue={customer.city} className="form-input" />
-                      </div>
-                    </div>
-                    <div className="grid grid-cols-3 gap-3">
-                      <div>
-                        <label className="form-label">State</label>
-                        <input type="text" name="state" defaultValue={customer.state} className="form-input" />
-                      </div>
-                      <div>
-                        <label className="form-label">Zip</label>
-                        <input type="text" name="zip" defaultValue={customer.zip} className="form-input" />
-                      </div>
-                      <div>
-                        <label className="form-label">Country</label>
-                        <input type="text" name="country" defaultValue={customer.country} className="form-input" />
-                      </div>
-                    </div>
-                    <div>
-                      <label className="form-label">Dongle ID</label>
-                      <input type="text" name="dongle_id" defaultValue={customer.dongle_id} className="form-input font-mono" />
-                    </div>
-                  </div>
-                </div>
-
-                {/* System Credentials Section */}
-                <div className="pt-4 border-t border-gray-600">
-                  <h4 className="text-gray-300 font-medium mb-3">System Login Credentials</h4>
-                  <div className="space-y-4">
-                    <div>
-                      <label className="form-label">System Username</label>
-                      <input
-                        type="text"
-                        name="system_username"
-                        defaultValue={customer.system_username}
-                        className="form-input"
-                        placeholder="e.g., admin, operator"
-                      />
-                      <p className="text-xs text-gray-400 mt-1">Username for accessing customer's DeltaV system</p>
-                    </div>
-                    <div>
-                      <label className="form-label">System Password</label>
-                      <input
-                        type="password"
-                        name="system_password"
-                        defaultValue={customer.system_password}
-                        className="form-input"
-                        placeholder="Enter system password"
-                      />
-                      <p className="text-xs text-gray-400 mt-1">Password for accessing customer's DeltaV system</p>
-                    </div>
-                  </div>
-                </div>
-              </div>
-              <div className="px-6 py-4 border-t border-gray-700 flex justify-end gap-3">
-                <button
-                  type="button"
-                  onClick={() => setShowEditModal(false)}
-                  className="btn btn-secondary"
-                >
-                  Cancel
-                </button>
-                <button type="submit" className="btn btn-primary">
-                  Update Customer
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
-
-      {/* New Session Modal */}
-      {showNewSessionModal && (
-        <div className="modal-backdrop">
-          <div className="bg-gray-800 rounded-lg shadow-2xl max-w-2xl w-full mx-4 border border-gray-700 max-h-[90vh] overflow-y-auto">
-            <div className="px-6 py-4 border-b border-gray-700 flex justify-between items-center">
-              <h3 className="text-lg font-semibold text-gray-100">Create New Session</h3>
-              <button
-                onClick={() => {
-                  setShowNewSessionModal(false);
-                  setNewNodeScope('all');
-                  setNewNodeIds([]);
-                }}
-                className="text-gray-400 hover:text-gray-200 text-2xl"
-              >
-                ×
+              <button type="submit" form="edit-customer-form" className="btn btn-primary">
+                Update Customer
               </button>
-            </div>
-            <form onSubmit={handleCreateSession}>
-              <div className="px-6 py-4 space-y-4">
-                <div>
-                  <label className="form-label">Session Type *</label>
-                  <select
-                    name="session_type"
-                    required
-                    value={newSessionType}
-                    onChange={e => setNewSessionType(e.target.value)}
-                    className="form-select"
-                  >
-                    <option value="pm">PM - Preventive Maintenance</option>
-                    <option value="ii">I&amp;I - Installation &amp; Integration</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="form-label">Site / session label</label>
-                  <input
-                    type="text"
-                    className="form-input"
-                    placeholder="e.g. Sherwood — Area 1"
-                    value={newSessionSiteLabel}
-                    onChange={(e) => setNewSessionSiteLabel(e.target.value)}
-                    autoComplete="off"
-                  />
-                  <p className="text-xs text-gray-500 mt-1">
-                    Optional. For split sites use the area in the name, e.g.{' '}
-                    <strong className="text-gray-400">Area 1 PM-3/5/2026</strong>
-                  </p>
-                </div>
-                <div>
-                  <label className="form-label">Session Date *</label>
-                  <input
-                    type="date"
-                    name="session_date"
-                    required
-                    value={newSessionDate}
-                    onChange={e => setNewSessionDate(e.target.value)}
-                    className="form-input"
-                  />
-                </div>
-                <div>
-                  <label className="form-label">Full session name (preview)</label>
-                  <input
-                    type="text"
-                    readOnly
-                    value={formatSessionNameWithLabel(
-                      newSessionSiteLabel,
-                      newSessionType,
-                      newSessionDate
-                    )}
-                    className="form-input bg-gray-700 cursor-default"
-                  />
-                </div>
-                {notes.length > 0 && (
-                  <div className="rounded-lg border border-amber-600/50 bg-amber-950/40 px-3 py-2.5 text-sm text-amber-100">
-                    <p className="font-medium text-amber-200">Please check site notes before beginning PM</p>
-                    <p className="mt-1 text-xs text-amber-100/80">
-                      This customer has {notes.length} site note{notes.length !== 1 ? 's' : ''} (access, hazards, contacts, etc.).
-                    </p>
-                    <button
-                      type="button"
-                      className="mt-2 text-xs font-medium text-amber-300 underline hover:text-amber-200"
-                      onClick={() => {
-                        setShowNewSessionModal(false);
-                        setActiveTab('notes');
-                        setSearchParams((prev) => {
-                          const next = new URLSearchParams(prev);
-                          next.set('tab', 'notes');
-                          return next;
-                        });
-                      }}
-                    >
-                      View site notes
-                    </button>
-                  </div>
-                )}
-                <SessionNodeScopePicker
-                  customerId={id}
-                  mode={newNodeScope}
-                  onModeChange={setNewNodeScope}
-                  selectedIds={newNodeIds}
-                  onSelectedIdsChange={setNewNodeIds}
+            </>
+          )}
+        >
+          <form id="edit-customer-form" onSubmit={handleUpdateCustomer}>
+            <div className="space-y-4">
+              <div>
+                <label className="form-label">Customer Name *</label>
+                <input
+                  type="text"
+                  name="name"
+                  required
+                  defaultValue={customer.name}
+                  className="form-input"
                 />
               </div>
-              <div className="px-6 py-4 border-t border-gray-700 flex justify-end gap-3">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShowNewSessionModal(false);
-                    setNewSessionType('pm');
-                    setNewSessionDate(new Date().toISOString().split('T')[0]);
-                    setNewSessionSiteLabel('');
-                    setNewNodeScope('all');
-                    setNewNodeIds([]);
-                  }}
-                  className="btn btn-secondary"
-                >
-                  Cancel
-                </button>
-                <button type="submit" className="btn btn-primary">
-                  Create Session
-                </button>
+              <div>
+                <label className="form-label">Alias</label>
+                <input
+                  type="text"
+                  name="alias"
+                  defaultValue={customer.alias}
+                  className="form-input"
+                  placeholder="Short name for search and cards"
+                />
               </div>
-            </form>
-          </div>
-        </div>
+              <div>
+                <label className="form-label">Location</label>
+                <input
+                  type="text"
+                  name="location"
+                  defaultValue={customer.location}
+                  className="form-input"
+                />
+              </div>
+              <div>
+                <label className="form-label">Contact Info</label>
+                <textarea
+                  name="contact_info"
+                  rows="3"
+                  defaultValue={customer.contact_info}
+                  className="form-textarea"
+                ></textarea>
+              </div>
+              <div>
+                <label className="form-label">Contact Person</label>
+                <input
+                  type="text"
+                  name="contact_person"
+                  defaultValue={customer.contact_person}
+                  className="form-input"
+                />
+              </div>
+              <div>
+                <label className="form-label">Email</label>
+                <input
+                  type="email"
+                  name="email"
+                  defaultValue={customer.email}
+                  className="form-input"
+                />
+              </div>
+              <div>
+                <label className="form-label">Phone</label>
+                <input
+                  type="tel"
+                  name="phone"
+                  defaultValue={customer.phone}
+                  className="form-input"
+                />
+              </div>
+              <div>
+                <label className="form-label">Address (general)</label>
+                <textarea
+                  name="address"
+                  rows="2"
+                  defaultValue={customer.address}
+                  className="form-textarea"
+                ></textarea>
+              </div>
+
+              {/* System Registry Address Fields */}
+              <div className="pt-4 border-t border-gray-600">
+                <h4 className="text-gray-300 font-medium mb-3">System Registry Info</h4>
+                <p className="text-xs text-gray-500 mb-3">These fields are auto-populated from System Registry XML imports, but can be edited manually.</p>
+                <div className="space-y-4">
+                  <div>
+                    <label className="form-label">Company Name</label>
+                    <input type="text" name="company_name" defaultValue={customer.company_name} className="form-input" />
+                  </div>
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="form-label">Street Address</label>
+                      <input type="text" name="street_address" defaultValue={customer.street_address} className="form-input" />
+                    </div>
+                    <div>
+                      <label className="form-label">City</label>
+                      <input type="text" name="city" defaultValue={customer.city} className="form-input" />
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-3 gap-3">
+                    <div>
+                      <label className="form-label">State</label>
+                      <input type="text" name="state" defaultValue={customer.state} className="form-input" />
+                    </div>
+                    <div>
+                      <label className="form-label">Zip</label>
+                      <input type="text" name="zip" defaultValue={customer.zip} className="form-input" />
+                    </div>
+                    <div>
+                      <label className="form-label">Country</label>
+                      <input type="text" name="country" defaultValue={customer.country} className="form-input" />
+                    </div>
+                  </div>
+                  <div>
+                    <label className="form-label">Dongle ID</label>
+                    <input type="text" name="dongle_id" defaultValue={customer.dongle_id} className="form-input font-mono" />
+                  </div>
+                </div>
+              </div>
+
+              {/* System Credentials Section */}
+              <div className="pt-4 border-t border-gray-600">
+                <h4 className="text-gray-300 font-medium mb-3">System Login Credentials</h4>
+                <div className="space-y-4">
+                  <div>
+                    <label className="form-label">System Username</label>
+                    <input
+                      type="text"
+                      name="system_username"
+                      defaultValue={customer.system_username}
+                      className="form-input"
+                      placeholder="e.g., admin, operator"
+                    />
+                    <p className="text-xs text-gray-400 mt-1">Username for accessing customer's DeltaV system</p>
+                  </div>
+                  <div>
+                    <label className="form-label">System Password</label>
+                    <input
+                      type="password"
+                      name="system_password"
+                      defaultValue={customer.system_password}
+                      className="form-input"
+                      placeholder="Enter system password"
+                    />
+                    <p className="text-xs text-gray-400 mt-1">Password for accessing customer's DeltaV system</p>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </form>
+        </Modal>
+      )}
+
+      {/* New PM / I&I and Duplicate */}
+      {(showNewSessionModal || (showDuplicateModal && duplicatingSession)) && (
+        <NewSessionDialog
+          open
+          customerId={id}
+          customerName={displayName}
+          defaultType={newSessionType}
+          duplicateFrom={showDuplicateModal ? duplicatingSession : null}
+          onClose={() => {
+            setShowNewSessionModal(false);
+            setShowDuplicateModal(false);
+            setDuplicatingSession(null);
+          }}
+          onViewNotes={() => {
+            setShowNewSessionModal(false);
+            setShowDuplicateModal(false);
+            setNotesOpen(true);
+            setSearchParams((prev) => {
+              const next = new URLSearchParams(prev);
+              next.set('tab', 'notes');
+              return next;
+            });
+          }}
+          onCreated={handleSessionCreated}
+        />
       )}
 
       {/* Customer import bundle ZIP (registration + FHX workbook) */}
       {showImportBundleModal && (
-        <div className="modal-backdrop">
-          <div className="bg-gray-800 rounded-lg shadow-2xl max-w-2xl w-full mx-4 border border-gray-700">
-            <div className="px-6 py-4 border-b border-gray-700 flex justify-between items-center">
-              <h3 className="text-lg font-semibold text-gray-100">📦 Import customer bundle</h3>
+        <Modal
+          title="Import customer bundle"
+          icon={Package}
+          size="lg"
+          onClose={() => { setShowImportBundleModal(false); }}
+          footer={(
+            <>
               <button
                 type="button"
-                onClick={() => { setShowImportBundleModal(false); }}
-                className="text-gray-400 hover:text-gray-200 text-2xl"
+                onClick={() => setShowImportBundleModal(false)}
+                className="btn btn-secondary"
               >
-                ×
+                Cancel
               </button>
+              <button type="submit" form="bundle-import-form" className="btn btn-primary" disabled={bundleImporting}>
+                {bundleImporting ? 'Importing…' : 'Upload bundle'}
+              </button>
+            </>
+          )}
+        >
+          <form id="bundle-import-form" onSubmit={handleCustomerBundleImport}>
+            <div className="space-y-4">
+              <div className="rounded-lg border border-violet-500/40 bg-violet-950/40 p-3 text-sm text-violet-100 space-y-2">
+                <p>
+                  Upload a ZIP in <strong className="text-violet-200">cabinet-pm-customer-import-bundle/v1</strong>{' '}
+                  form: optionally <code className="text-xs bg-black/30 px-1 rounded">registration/SystemRegistration.xml</code>,{' '}
+                  plus <code className="text-xs bg-black/30 px-1 rounded">fhx/AllExtracts.xlsx</code> from FHXWEBAPP’s Cabinet bundle download.
+                </p>
+                <p className="text-violet-200/90">
+                  Order: registration import runs first, then FHX replaces this customer’s simple I/O and charm rows from the workbook and loads module tables (<code className="text-xs bg-black/30 px-1 rounded">dv_*</code>).
+                </p>
+              </div>
+              <div className="rounded-lg border border-amber-600/40 bg-amber-950/30 p-3 text-xs text-amber-100">
+                Re-importing FHX overwrites cabinet-scoped simple I/O and charm linkage derived from SIMPLE_IO / CHARMS. Confirm cabinet assignments if those keys moved.
+              </div>
+              <div>
+                <label className="form-label">Bundle ZIP</label>
+                <input
+                  ref={bundleZipInputRef}
+                  type="file"
+                  name="bundle_zip"
+                  accept=".zip,application/zip"
+                  className="form-input"
+                />
+              </div>
             </div>
-            <form onSubmit={handleCustomerBundleImport}>
-              <div className="px-6 py-4 space-y-4">
-                <div className="rounded-lg border border-violet-500/40 bg-violet-950/40 p-3 text-sm text-violet-100 space-y-2">
-                  <p>
-                    Upload a ZIP in <strong className="text-violet-200">cabinet-pm-customer-import-bundle/v1</strong>{' '}
-                    form: optionally <code className="text-xs bg-black/30 px-1 rounded">registration/SystemRegistration.xml</code>,{' '}
-                    plus <code className="text-xs bg-black/30 px-1 rounded">fhx/AllExtracts.xlsx</code> from FHXWEBAPP’s Cabinet bundle download.
-                  </p>
-                  <p className="text-violet-200/90">
-                    Order: registration import runs first, then FHX replaces this customer’s simple I/O and charm rows from the workbook and loads module tables (<code className="text-xs bg-black/30 px-1 rounded">dv_*</code>).
-                  </p>
-                </div>
-                <div className="rounded-lg border border-amber-600/40 bg-amber-950/30 p-3 text-xs text-amber-100">
-                  Re-importing FHX overwrites cabinet-scoped simple I/O and charm linkage derived from SIMPLE_IO / CHARMS. Confirm cabinet assignments if those keys moved.
-                </div>
-                <div>
-                  <label className="form-label">Bundle ZIP</label>
-                  <input
-                    ref={bundleZipInputRef}
-                    type="file"
-                    name="bundle_zip"
-                    accept=".zip,application/zip"
-                    className="form-input"
-                  />
-                </div>
-              </div>
-              <div className="px-6 py-4 border-t border-gray-700 flex justify-end gap-3">
-                <button
-                  type="button"
-                  onClick={() => setShowImportBundleModal(false)}
-                  className="btn btn-secondary"
-                >
-                  Cancel
-                </button>
-                <button type="submit" className="btn btn-primary" disabled={bundleImporting}>
-                  {bundleImporting ? 'Importing…' : 'Upload bundle'}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
+          </form>
+        </Modal>
       )}
 
       {/* System Registry Import Modal */}
       {showSystemRegModal && (
-        <div className="modal-backdrop">
-          <div className="bg-gray-800 rounded-lg shadow-2xl max-w-lg w-full mx-4 border border-gray-700 max-h-[90vh] overflow-y-auto">
-            <div className="px-5 py-3 border-b border-gray-700 flex justify-between items-center">
-              <h3 className="text-base font-semibold text-gray-100">Import System Registry XML</h3>
+        <Modal
+          title="Import system registry (XML)"
+          icon={Database}
+          size="md"
+          onClose={() => setShowSystemRegModal(false)}
+          footer={(
+            <>
               <button
+                type="button"
                 onClick={() => setShowSystemRegModal(false)}
-                className="text-gray-400 hover:text-gray-200 text-xl leading-none"
+                className="btn btn-secondary"
               >
-                ×
+                Cancel
               </button>
-            </div>
-            <form onSubmit={handleSystemRegImport}>
-              <div className="px-5 py-3 space-y-3">
-                {systemRegSummary && (
-                  <div className={`border rounded-lg p-3 text-sm ${
-                    (systemRegSummary.workstations > 0 || systemRegSummary.controllers > 0 || systemRegSummary.smartSwitches > 0)
-                      ? 'bg-blue-900/30 border-blue-500'
-                      : 'bg-gray-700/30 border-gray-600'
-                  }`}>
-                    <div className="font-medium text-gray-200 mb-1.5">Current registry</div>
-                    <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 text-gray-300 text-xs">
-                      <div>WS <strong>{systemRegSummary.workstations || 0}</strong></div>
-                      <div>Ctrl <strong>{systemRegSummary.controllers || 0}</strong></div>
-                      <div>Switch <strong>{systemRegSummary.smartSwitches || 0}</strong></div>
-                      <div>I/O <strong>{systemRegSummary.ioDevices || 0}</strong></div>
-                      <div>CIOC <strong>{systemRegSummary.charmsIOCards || 0}</strong></div>
-                      <div>Charm <strong>{systemRegSummary.charms || 0}</strong></div>
-                    </div>
-                    {(systemRegSummary.workstations > 0 || systemRegSummary.controllers > 0) && (
-                      <p className="text-[11px] text-blue-200/90 mt-2 pt-2 border-t border-blue-700/50">
-                        Re-import updates matching names; cabinet assignments are preserved.
-                      </p>
-                    )}
+              <button type="submit" form="registry-import-form" className="btn btn-primary">
+                Import registry
+              </button>
+            </>
+          )}
+        >
+          <form id="registry-import-form" onSubmit={handleSystemRegImport}>
+            <div className="space-y-3">
+              {systemRegSummary && (
+                <div className={`border rounded-lg p-3 text-sm ${
+                  (systemRegSummary.workstations > 0 || systemRegSummary.controllers > 0 || systemRegSummary.smartSwitches > 0)
+                    ? 'bg-blue-900/30 border-blue-500'
+                    : 'bg-gray-700/30 border-gray-600'
+                }`}>
+                  <div className="font-medium text-gray-200 mb-1.5">Current registry</div>
+                  <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 text-gray-300 text-xs">
+                    <div>WS <strong>{systemRegSummary.workstations || 0}</strong></div>
+                    <div>Ctrl <strong>{systemRegSummary.controllers || 0}</strong></div>
+                    <div>Switch <strong>{systemRegSummary.smartSwitches || 0}</strong></div>
+                    <div>I/O <strong>{systemRegSummary.ioDevices || 0}</strong></div>
+                    <div>CIOC <strong>{systemRegSummary.charmsIOCards || 0}</strong></div>
+                    <div>Charm <strong>{systemRegSummary.charms || 0}</strong></div>
                   </div>
-                )}
-
-                <div>
-                  <label className="form-label text-sm">XML file</label>
-                  <input
-                    type="file"
-                    name="xml_file"
-                    accept=".xml"
-                    className="form-input text-sm"
-                  />
-                  <p className="text-xs text-gray-500 mt-1">DeltaV System Registry export</p>
+                  {(systemRegSummary.workstations > 0 || systemRegSummary.controllers > 0) && (
+                    <p className="text-[11px] text-blue-200/90 mt-2 pt-2 border-t border-blue-700/50">
+                      Re-import updates matching names; cabinet assignments are preserved.
+                    </p>
+                  )}
                 </div>
+              )}
 
-                <p className="text-[11px] text-amber-200/90 bg-amber-950/25 border border-amber-600/30 rounded px-2 py-1.5">
-                  Root elements must match exactly: Workstation, Controller, SmartSwitch, IODevice, CharmsIOCard, Charm, AMSSystem. See{' '}
-                  <code className="bg-black/30 px-0.5 rounded text-[10px]">sample-system-registry.xml</code>.
-                </p>
+              <div>
+                <label className="form-label text-sm">XML file</label>
+                <input
+                  type="file"
+                  name="xml_file"
+                  accept=".xml"
+                  className="form-input text-sm"
+                />
+                <p className="text-xs text-gray-500 mt-1">DeltaV System Registry export</p>
               </div>
-              <div className="px-5 py-3 border-t border-gray-700 flex justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={() => setShowSystemRegModal(false)}
-                  className="btn btn-secondary"
-                >
-                  Cancel
-                </button>
-                <button type="submit" className="btn btn-primary">
-                  📋 Import Nodes (XML)
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
+
+              <p className="text-[11px] text-amber-200/90 bg-amber-950/25 border border-amber-600/30 rounded px-2 py-1.5">
+                Root elements must match exactly: Workstation, Controller, SmartSwitch, IODevice, CharmsIOCard, Charm, AMSSystem. See{' '}
+                <code className="bg-black/30 px-0.5 rounded text-[10px]">sample-system-registry.xml</code>.
+              </p>
+            </div>
+          </form>
+        </Modal>
       )}
 
       {/* Edit Session Modal */}
       {showEditSessionModal && editingSession && (
-        <div className="modal-backdrop">
-          <div className="bg-gray-800 rounded-lg shadow-2xl max-w-md w-full mx-4 border border-gray-700">
-            <div className="px-6 py-4 border-b border-gray-700 flex justify-between items-center">
-              <h3 className="text-lg font-semibold text-gray-100">Edit Session</h3>
-              <button
-                onClick={() => {
-                  setShowEditSessionModal(false);
-                  setEditingSession(null);
-                }}
-                className="text-gray-400 hover:text-gray-200 text-2xl"
-              >
-                ×
-              </button>
-            </div>
-            <form
-              onSubmit={async (e) => {
-                e.preventDefault();
-                const formData = new FormData(e.target);
-                const data = Object.fromEntries(formData);
-
-                try {
-                  const result = await api.updateSession(editingSession.id, data);
-                  if (result.success) {
-                    soundSystem.playSuccess();
-                    setShowEditSessionModal(false);
-                    setEditingSession(null);
-                    loadCustomerData();
-                    showMessage('Session updated successfully', 'success');
-                  } else {
-                    soundSystem.playError();
-                    showMessage(result.error || 'Error updating session', 'error');
-                  }
-                } catch (error) {
-                  soundSystem.playError();
-                  showMessage('Error updating session', 'error');
-                }
-              }}
-            >
-              <div className="px-6 py-4 space-y-4">
-                <div>
-                  <label className="form-label">Session Name *</label>
-                  <input
-                    type="text"
-                    name="session_name"
-                    required
-                    defaultValue={editingSession.session_name}
-                    className="form-input"
-                  />
-                </div>
-                <div>
-                  <label className="form-label">Status</label>
-                  <select
-                    name="status"
-                    defaultValue={editingSession.status || 'active'}
-                    className="form-select"
-                  >
-                    <option value="active">Active</option>
-                    <option value="completed">Completed</option>
-                  </select>
-                </div>
-              </div>
-              <div className="px-6 py-4 border-t border-gray-700 flex justify-between">
+        <Modal
+          title="Edit session"
+          icon={Pencil}
+          size="sm"
+          onClose={() => {
+            setShowEditSessionModal(false);
+            setEditingSession(null);
+          }}
+          footer={(
+            <>
+              <div className="flex w-full flex-wrap items-center justify-between gap-3">
                 <button
                   type="button"
                   onClick={async () => {
-                    if (!confirm(`Delete "${editingSession.session_name}" and all associated data?`)) return;
+                    if (!(await confirmDialog({
+                      title: 'Delete this session?',
+                      message: `"${editingSession.session_name}" and all of its cabinets, equipment checks, I/O errors, and notes will be deleted.`,
+                      confirmLabel: 'Delete session',
+                      danger: true,
+                    }))) return;
                     try {
                       const result = await api.deleteSession(editingSession.id);
                       if (result.success) {
@@ -2150,127 +1959,76 @@ export default function CustomerDetail() {
                   >
                     Cancel
                   </button>
-                  <button type="submit" className="btn btn-primary">
+                  <button type="submit" form="edit-session-form" className="btn btn-primary">
                     Save Changes
                   </button>
                 </div>
               </div>
-            </form>
-          </div>
-        </div>
-      )}
-      {/* Duplicate Session Modal */}
-      {showDuplicateModal && duplicatingSession && (
-        <div className="modal-backdrop">
-          <div className="bg-gray-800 rounded-lg shadow-2xl max-w-2xl w-full mx-4 border border-gray-700 max-h-[90vh] overflow-y-auto">
-            <div className="px-6 py-4 border-b border-gray-700 flex justify-between items-center">
-              <h3 className="text-lg font-semibold text-gray-100">Duplicate Session</h3>
-              <button
-                onClick={() => {
-                  setShowDuplicateModal(false);
-                  setDuplicatingSession(null);
-                  setDupNodeScope('all');
-                  setDupNodeIds([]);
-                }}
-                className="text-gray-400 hover:text-gray-200 text-2xl"
-              >&times;</button>
-            </div>
-            <div className="px-6 py-4 space-y-4">
-              <p className="text-gray-300">
-                Duplicating: <strong className="text-white">{duplicatingSession.session_name}</strong>
-              </p>
+            </>
+          )}
+        >
+          <form id="edit-session-form"
+            onSubmit={async (e) => {
+              e.preventDefault();
+              const formData = new FormData(e.target);
+              const data = Object.fromEntries(formData);
 
-              <SessionNodeScopePicker
-                customerId={id}
-                sessionId={duplicatingSession.id}
-                mode={dupNodeScope}
-                onModeChange={setDupNodeScope}
-                selectedIds={dupNodeIds}
-                onSelectedIdsChange={setDupNodeIds}
-                allLabel="Include all nodes from this session"
-                selectedLabel="Include only specific ones from this session"
-                hint="“All” keeps the same node set as the source (including a prior custom scope). Checklist answers still clear."
-              />
-              
-              <div className="bg-green-900/30 border border-green-700/50 rounded-lg p-3">
-                <p className="text-sm font-medium text-green-300 mb-2">What gets KEPT:</p>
-                <ul className="text-sm text-green-200/80 space-y-1">
-                  <li>- All cabinets and racks</li>
-                  <li>- Controller / CIOC assignments to cabinets</li>
-                  <li>- Workstation assignments to racks</li>
-                  <li>- Network switch assignments</li>
-                  <li>- Distribution blocks (names and metadata; readings cleared)</li>
-                  <li>- Diodes (custom names; readings cleared)</li>
-                  <li>- Media converters and carrier/baseplates (custom names; readings cleared)</li>
-                  <li>- Location assignments</li>
-                </ul>
+              try {
+                const result = await api.updateSession(editingSession.id, data);
+                if (result.success) {
+                  soundSystem.playSuccess();
+                  setShowEditSessionModal(false);
+                  setEditingSession(null);
+                  loadCustomerData();
+                  showMessage('Session updated successfully', 'success');
+                } else {
+                  soundSystem.playError();
+                  showMessage(result.error || 'Error updating session', 'error');
+                }
+              } catch (error) {
+                soundSystem.playError();
+                showMessage('Error updating session', 'error');
+              }
+            }}
+          >
+            <div className="space-y-4">
+              <div>
+                <label className="form-label">Session Name *</label>
+                <input
+                  type="text"
+                  name="session_name"
+                  required
+                  defaultValue={editingSession.session_name}
+                  className="form-input"
+                />
               </div>
-              
-              <div className="bg-red-900/30 border border-red-700/50 rounded-lg p-3">
-                <p className="text-sm font-medium text-red-300 mb-2">What gets CLEARED:</p>
-                <ul className="text-sm text-red-200/80 space-y-1">
-                  <li>- Power supply readings (reset to pass)</li>
-                  <li>- Distribution block DC readings / pass-fail status (reset)</li>
-                  <li>- Diode readings (reset to pass)</li>
-                  <li>- Media converter and carrier/baseplate readings (reset to pass)</li>
-                  <li>- Inspection pass/fail data (reset to pass)</li>
-                  <li>- Node troubleshooting / maintenance checks</li>
-                  <li>- I/O error diagnostics</li>
-                </ul>
+              <div>
+                <label className="form-label">Status</label>
+                <select
+                  name="status"
+                  defaultValue={editingSession.status || 'active'}
+                  className="form-select"
+                >
+                  <option value="active">Active</option>
+                  <option value="completed">Completed</option>
+                </select>
               </div>
             </div>
-            <div className="px-6 py-4 border-t border-gray-700 flex justify-end gap-3">
-              <button
-                onClick={() => {
-                  setShowDuplicateModal(false);
-                  setDuplicatingSession(null);
-                  setDupNodeScope('all');
-                  setDupNodeIds([]);
-                }}
-                className="btn btn-secondary"
-              >
-                Cancel
-              </button>
-              <button
-                disabled={duplicateProgress}
-                onClick={async () => {
-                  if (dupNodeScope === 'selected' && dupNodeIds.length === 0) {
-                    showMessage('Select at least one node, or include all from this session', 'error');
-                    return;
-                  }
-                  setDuplicateProgress(true);
-                  try {
-                    const result = await api.duplicateSession(duplicatingSession.id, {
-                      node_scope: dupNodeScope,
-                      node_ids: dupNodeScope === 'selected' ? dupNodeIds : undefined,
-                    });
-                    if (result.success) {
-                      soundSystem.playSuccess();
-                      showMessage('Session duplicated successfully! Cabinets and assignments preserved.', 'success');
-                      setShowDuplicateModal(false);
-                      setDuplicatingSession(null);
-                      setDupNodeScope('all');
-                      setDupNodeIds([]);
-                      loadCustomerData();
-                    } else {
-                      soundSystem.playError();
-                      showMessage(result.error || 'Error duplicating session', 'error');
-                    }
-                  } catch (error) {
-                    soundSystem.playError();
-                    showMessage(error?.message || 'Error duplicating session', 'error');
-                  } finally {
-                    setDuplicateProgress(false);
-                  }
-                }}
-                className="btn btn-primary"
-              >
-                {duplicateProgress ? 'Duplicating...' : 'Duplicate Session'}
-              </button>
-            </div>
-          </div>
-        </div>
+          </form>
+        </Modal>
       )}
     </Layout>
   );
+}
+
+function profileInitials(name) {
+  const words = String(name || '').replace(/[^A-Za-z0-9 ]/g, ' ').split(/\s+/).filter(Boolean);
+  return (words.length > 1 ? words[0][0] + words[1][0] : (words[0] || '?').slice(0, 2)).toUpperCase();
+}
+
+function profileDate(value) {
+  if (!value) return '';
+  const d = new Date(String(value).replace(' ', 'T'));
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
 }

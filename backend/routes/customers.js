@@ -5,6 +5,7 @@ const requireAuth = require('../middleware/auth');
 const { v4: uuidv4 } = require('uuid');
 const { syncFieldsForInsert, afterSyncableWrite, softDeleteSyncRow } = require('../utils/sync-write-helper');
 const { cleanControllerName, applyNodeNames, groupPowerSupplyVisits } = require('../utils/power-supply-history');
+const { listStartOptions } = require('../services/session-copy');
 
 async function softDeleteMatching(table, whereSql, params) {
   const rows = await db.prepare(
@@ -37,7 +38,8 @@ router.get('/with-counts', requireAuth, async (req, res) => {
     const customersWithCounts = await db.prepare(`
       SELECT c.*, 
              COUNT(s.id) as session_count,
-             COUNT(CASE WHEN s.status != 'completed' THEN 1 END) as active_sessions
+             COUNT(CASE WHEN COALESCE(s.status, 'active') = 'active' THEN 1 END) as active_sessions,
+             COUNT(CASE WHEN s.status = 'scheduled' THEN 1 END) as scheduled_sessions
       FROM customers c
       LEFT JOIN sessions s ON c.id = s.customer_id AND (s.deleted IS NULL OR s.deleted = 0)
       WHERE COALESCE(c.deleted, 0) = 0
@@ -241,6 +243,16 @@ router.get('/:customerId/metric-history', requireAuth, async (req, res) => {
 });
 
 // Get PM sessions for a customer
+// Previous PMs a new PM can start from, plus registry counts for the New PM dialog
+router.get('/:customerId/pm-start-options', requireAuth, async (req, res) => {
+  try {
+    res.json(await listStartOptions(req.params.customerId));
+  } catch (error) {
+    console.error('PM start options error:', error);
+    res.status(500).json({ error: 'Database error' });
+  }
+});
+
 router.get('/:customerId/sessions', requireAuth, async (req, res) => {
   const customerId = parseInt(req.params.customerId);
   
@@ -427,6 +439,66 @@ router.get('/:customerId/power-supply-history', requireAuth, async (req, res) =>
     res.json({ cabinets });
   } catch (error) {
     console.error('Power supply history error:', error);
+    res.status(500).json({ error: 'Database error' });
+  }
+});
+
+/**
+ * Controller free time / performance index per controller across this
+ * customer's PMs, for spotting a controller that is slowly losing headroom.
+ */
+router.get('/:customerId/controller-history', requireAuth, async (req, res) => {
+  const customerId = parseInt(req.params.customerId, 10);
+  try {
+    const rows = await db.prepare(`
+      SELECT s.id AS session_id, s.session_name, s.status, s.created_at, s.completed_at,
+             m.node_name, m.node_type, m.performance_type, m.performance_value, m.free_time
+      FROM session_node_maintenance m
+      JOIN sessions s ON s.id = m.session_id
+      WHERE s.customer_id = ? AND COALESCE(s.deleted, 0) = 0 AND COALESCE(m.deleted, 0) = 0
+        AND m.node_name IS NOT NULL AND TRIM(m.node_name) != ''
+      ORDER BY COALESCE(s.completed_at, s.created_at) ASC
+    `).all([customerId]);
+
+    const byName = new Map();
+    for (const row of rows) {
+      const raw = row.performance_value != null && String(row.performance_value).trim() !== ''
+        ? row.performance_value
+        : row.free_time;
+      const value = Number(raw);
+      if (!Number.isFinite(value)) continue;
+      const name = String(row.node_name).trim();
+      if (/^node \d+$/i.test(name) || name.toLowerCase().endsWith('-partner')) continue;
+      const type = row.performance_type === 'perf_index' || (value <= 5 && row.performance_type !== 'free_time')
+        ? 'perf_index'
+        : 'free_time';
+      const key = `${name.toLowerCase()}|${type}`;
+      const entry = byName.get(key) || { name, node_type: row.node_type || 'Controller', type, points: [] };
+      entry.points.push({
+        session_id: row.session_id,
+        session_name: row.session_name,
+        date: row.completed_at || row.created_at,
+        value,
+      });
+      byName.set(key, entry);
+    }
+
+    const controllers = [...byName.values()].map((entry) => {
+      const first = entry.points[0]?.value;
+      const last = entry.points[entry.points.length - 1]?.value;
+      const minimum = entry.type === 'perf_index' ? 2 : 20;
+      return {
+        ...entry,
+        latest: last,
+        change: entry.points.length > 1 ? Math.round((last - first) * 10) / 10 : null,
+        below_minimum: last != null && last < minimum,
+        minimum,
+      };
+    }).sort((a, b) => a.name.localeCompare(b.name));
+
+    res.json({ controllers });
+  } catch (error) {
+    console.error('Controller history error:', error);
     res.status(500).json({ error: 'Database error' });
   }
 });

@@ -850,6 +850,28 @@ function initializeDatabase() {
       addColumnIfNotExists('sessions', 'timer_started_at', 'DATETIME');
       addColumnIfNotExists('sessions', 'timer_running', 'INTEGER DEFAULT 0');
       addColumnIfNotExists('sessions', 'crew_count', 'INTEGER DEFAULT 1');
+      addColumnIfNotExists('sessions', 'scheduled_date', 'TEXT');
+      // Customer sign-off captured when a PM is completed (printed on the report).
+      addColumnIfNotExists('sessions', 'customer_signoff_name', 'TEXT');
+      addColumnIfNotExists('sessions', 'customer_signoff_title', 'TEXT');
+      addColumnIfNotExists('sessions', 'customer_signature', 'TEXT');
+      addColumnIfNotExists('sessions', 'customer_signed_at', 'DATETIME');
+      // JSON array of technician names printed as "Prepared by" on the report.
+      addColumnIfNotExists('sessions', 'prepared_by', 'TEXT');
+      // Last successful system registry import (shown when starting a new PM).
+      addColumnIfNotExists('customers', 'registry_imported_at', 'DATETIME');
+
+      // Cabinet photos stay on this tablet (not synced); they print in the PM report.
+      db.run(`CREATE TABLE IF NOT EXISTS cabinet_photos (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        cabinet_id TEXT NOT NULL,
+        caption TEXT,
+        mime_type TEXT DEFAULT 'image/jpeg',
+        data TEXT NOT NULL,
+        deleted INTEGER DEFAULT 0,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+      )`);
+      db.run(`CREATE INDEX IF NOT EXISTS idx_cabinet_photos_cabinet ON cabinet_photos(cabinet_id)`);
 
       // Cabinets table
       addColumnIfNotExists('cabinets', 'uuid', 'TEXT');
@@ -1449,10 +1471,13 @@ function initializeDatabase() {
 
       // One-time cleanup: remove sys_charms rows where every data field is
       // "Not available" or blank — these are empty hardware slots with no real
-      // device installed and only waste space.
+      // device installed and only waste space. Imports already skip these, so
+      // after it has run once the full-table scan is skipped on later starts.
+      db.run(`CREATE TABLE IF NOT EXISTS app_meta (key TEXT PRIMARY KEY, value TEXT, updated_at DATETIME DEFAULT CURRENT_TIMESTAMP)`);
       db.run(
         `DELETE FROM sys_charms
-         WHERE (model      IS NULL OR LOWER(TRIM(model))             IN ('', 'not available'))
+         WHERE NOT EXISTS (SELECT 1 FROM app_meta WHERE key = 'charm_empty_cleanup_done')
+           AND (model      IS NULL OR LOWER(TRIM(model))             IN ('', 'not available'))
            AND (software_revision IS NULL OR LOWER(TRIM(software_revision)) IN ('', 'not available'))
            AND (hardware_revision IS NULL OR LOWER(TRIM(hardware_revision)) IN ('', 'not available'))
            AND (serial_number    IS NULL OR LOWER(TRIM(serial_number))      IN ('', 'not available'))`,
@@ -1462,6 +1487,7 @@ function initializeDatabase() {
           }
         }
       );
+      db.run(`INSERT OR IGNORE INTO app_meta (key, value) VALUES ('charm_empty_cleanup_done', '1')`);
 
       // customer_id indexes for System Registry overview (GROUP BY / per-customer counts)
       const sysCustomerIdIndexTables = [
@@ -1645,11 +1671,29 @@ async function migrateCabinetNamesIntoLocations() {
 function installSyncLookupIndexes() {
   const { SYNC_TABLES } = require('../services/sync-tables');
   const indexes = SYNC_TABLES.map((table) => [`idx_${table}_uuid`, table, '(uuid)']);
+  // Upload scans every synced table for synced = 0. A partial index keeps that
+  // lookup to the handful of pending rows instead of the whole table.
+  for (const table of SYNC_TABLES) {
+    indexes.push([`idx_${table}_pending`, table, '(uuid) WHERE synced = 0']);
+  }
   indexes.push(
     ['idx_session_node_maintenance_session_node', 'session_node_maintenance', '(session_id, node_id)'],
     ['idx_session_diagnostics_session_card', 'session_diagnostics', '(session_id, controller_name, card_number)'],
     ['idx_cabinets_pm_session_id', 'cabinets', '(pm_session_id)'],
-    ['idx_sessions_customer_id', 'sessions', '(customer_id)']
+    ['idx_sessions_customer_id', 'sessions', '(customer_id)'],
+    ['idx_sessions_status', 'sessions', '(status)'],
+    ['idx_nodes_customer_id', 'nodes', '(customer_id)'],
+    ['idx_nodes_assigned_cabinet', 'nodes', '(assigned_cabinet_id)'],
+    ['idx_sys_controllers_assigned_cabinet', 'sys_controllers', '(assigned_cabinet_id)'],
+    ['idx_sys_workstations_assigned_cabinet', 'sys_workstations', '(assigned_cabinet_id)'],
+    ['idx_sys_smart_switches_assigned_cabinet', 'sys_smart_switches', '(assigned_cabinet_id)'],
+    ['idx_sys_charms_io_cards_assigned_cabinet', 'sys_charms_io_cards', '(assigned_cabinet_id)'],
+    ['idx_sys_cards_customer_id', 'sys_cards', '(customer_id)'],
+    ['idx_session_ii_documents_session', 'session_ii_documents', '(session_id)'],
+    ['idx_session_ii_checklist_document', 'session_ii_checklist', '(document_id)'],
+    ['idx_customer_notes_customer', 'customer_notes', '(customer_id)'],
+    ['idx_customer_metric_history_customer', 'customer_metric_history', '(customer_id)'],
+    ['idx_cabinet_locations_session', 'cabinet_locations', '(session_id)']
   );
   return new Promise((resolve) => {
     const started = Date.now();

@@ -24,6 +24,7 @@ import {
   Area,
 } from 'recharts';
 import Layout from '../components/Layout';
+import FleetRisk from '../components/FleetRisk';
 import api from '../services/api';
 
 function Kpi({ label, value, hint, Icon, tone = 'blue' }) {
@@ -349,6 +350,8 @@ export default function Analytics() {
           </div>
         </div>
       </div>
+
+      <FleetRisk fleet={data.fleet} />
 
       <div className="card mb-8">
         <div className="card-header">

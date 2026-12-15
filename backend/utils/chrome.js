@@ -1,81 +1,49 @@
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const { launchCdpBrowser } = require('./cdp-pdf');
 
-// Literal require so pkg can include puppeteer in the snapshot. We use system
-// Chrome/Edge via findChrome() so we don't bundle Chromium (~300 MB).
-function getPuppeteer() {
-  try {
-    return require('puppeteer');
-  } catch (e) {
-    if (e.code === 'MODULE_NOT_FOUND' || (e.message && e.message.includes("Cannot find module 'puppeteer'"))) {
-      console.warn('[PDF] Puppeteer not available. PDF export disabled.');
-      return null;
-    }
-    throw e;
-  }
-}
-
-// Chrome detection function for PDF generation
-async function findChrome() {
-  const platform = os.platform();
-  const possiblePaths = [];
-
-  if (platform === 'win32') {
-    possiblePaths.push(
+const CHROME_CANDIDATES = (() => {
+  if (os.platform() === 'win32') {
+    return [
       'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
       'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
       path.join(os.homedir(), 'AppData\\Local\\Google\\Chrome\\Application\\chrome.exe'),
+      // Edge ships with Windows 10/11, so every tablet has at least this one.
+      'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
       'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
-      'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe'
-    );
-  } else if (platform === 'darwin') {
-    possiblePaths.push(
+    ];
+  }
+  if (os.platform() === 'darwin') {
+    return [
       '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-      '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge'
-    );
-  } else {
-    possiblePaths.push(
-      '/usr/bin/google-chrome',
-      '/usr/bin/google-chrome-stable',
-      '/usr/bin/chromium-browser',
-      '/usr/bin/chromium',
-      '/snap/bin/chromium'
-    );
+      '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+    ];
   }
+  return ['/usr/bin/google-chrome', '/usr/bin/google-chrome-stable', '/usr/bin/chromium-browser', '/usr/bin/chromium', '/snap/bin/chromium'];
+})();
 
-  // Check for existing Chrome installations
-  for (const chromePath of possiblePaths) {
-    if (fs.existsSync(chromePath)) {
-      console.log(`🌐 Found Chrome/Edge at: ${chromePath}`);
-      return chromePath;
-    }
-  }
+function findChromeSync() {
+  const override = process.env.CABINET_PM_CHROME_PATH;
+  if (override && fs.existsSync(override)) return override;
+  return CHROME_CANDIDATES.find((p) => fs.existsSync(p));
+}
 
-  // If no Chrome found, try Puppeteer's bundled Chromium (only when puppeteer is available)
-  const pptr = getPuppeteer();
-  if (pptr) {
-    try {
-      const puppeteerChrome = pptr.executablePath();
-      if (puppeteerChrome && fs.existsSync(puppeteerChrome)) {
-        console.log(`🌐 Using Puppeteer bundled Chromium: ${puppeteerChrome}`);
-        return puppeteerChrome;
-      }
-    } catch (error) {
-      console.log('⚠️ Puppeteer bundled Chromium not available');
-    }
-  }
+async function findChrome() {
+  const found = findChromeSync();
+  if (found) console.log(`🌐 Found Chrome/Edge at: ${found}`);
+  else console.log('❌ No Chrome or Edge found. Install Microsoft Edge or Google Chrome to print PDF reports.');
+  return found;
+}
 
-  console.log('❌ No Chrome/Edge installation found. PDF generation may fail.');
-  console.log('   Please install Google Chrome or Microsoft Edge to enable PDF generation.');
-
-  return undefined;
+/** True when this machine has a browser the app can print reports with. */
+function pdfSupported() {
+  return Boolean(findChromeSync());
 }
 
 /** Reports are HTML we already built. Chrome must not reach the internet to print them. */
 const PDF_BROWSER_ARGS = [
   '--no-sandbox',
-  '--disable-setuid-sandbox',
   '--disable-dev-shm-usage',
   '--disable-gpu',
   '--disable-background-networking',
@@ -83,6 +51,7 @@ const PDF_BROWSER_ARGS = [
   '--disable-sync',
   '--no-first-run',
   '--disable-extensions',
+  '--allow-file-access-from-files',
   '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1',
 ];
 
@@ -90,22 +59,89 @@ function pdfRequestIsLocal(url) {
   return !/^https?:/i.test(String(url || ''));
 }
 
+/** Load report HTML into a PDF page with all web requests refused. */
 async function setOfflinePdfContent(page, html, timeout = 60000) {
-  await page.setRequestInterception(true);
-  page.on('request', (request) => {
-    const finish = pdfRequestIsLocal(request.url())
-      ? request.continue()
-      : request.abort('blockedbyclient');
-    Promise.resolve(finish).catch(() => {});
+  await page.setContentOffline(html, timeout);
+}
+
+// One headless Chrome is kept open between reports (starting it takes about
+// two seconds) and closed after a few idle minutes. Jobs run one at a time so
+// two reports cannot fight over memory on a tablet.
+const PDF_IDLE_CLOSE_MS = 3 * 60 * 1000;
+let pdfBrowserPromise = null;
+let pdfIdleTimer = null;
+let pdfQueue = Promise.resolve();
+
+async function getPdfBrowser() {
+  if (pdfBrowserPromise) {
+    const existing = await pdfBrowserPromise.catch(() => null);
+    if (existing && existing.isConnected()) return existing;
+    pdfBrowserPromise = null;
+  }
+  pdfBrowserPromise = launchCdpBrowser(await findChrome(), PDF_BROWSER_ARGS);
+  pdfBrowserPromise.catch(() => { pdfBrowserPromise = null; });
+  return pdfBrowserPromise;
+}
+
+function scheduleIdleClose() {
+  if (pdfIdleTimer) clearTimeout(pdfIdleTimer);
+  pdfIdleTimer = setTimeout(async () => {
+    pdfIdleTimer = null;
+    const browser = pdfBrowserPromise ? await pdfBrowserPromise.catch(() => null) : null;
+    pdfBrowserPromise = null;
+    if (browser) await browser.close().catch(() => {});
+  }, PDF_IDLE_CLOSE_MS);
+  if (typeof pdfIdleTimer.unref === 'function') pdfIdleTimer.unref();
+}
+
+/** Close the shared PDF browser now (app shutdown). */
+async function closePdfBrowser() {
+  if (pdfIdleTimer) { clearTimeout(pdfIdleTimer); pdfIdleTimer = null; }
+  const browser = pdfBrowserPromise ? await pdfBrowserPromise.catch(() => null) : null;
+  pdfBrowserPromise = null;
+  if (browser) await browser.close().catch(() => {});
+}
+
+/**
+ * Run fn(page) on the shared PDF browser and return its result.
+ * page.setContentOffline(html) and page.pdf(options) match the old Puppeteer calls.
+ * A crashed or closed browser is relaunched once.
+ */
+function withPdfPage(fn) {
+  const job = pdfQueue.then(async () => {
+    if (pdfIdleTimer) { clearTimeout(pdfIdleTimer); pdfIdleTimer = null; }
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const browser = await getPdfBrowser();
+      let page;
+      try {
+        page = await browser.newPage();
+        return await fn(page);
+      } catch (err) {
+        const lost = !browser.isConnected() || /Chrome closed|not running|Target closed|No target/i.test(String(err && err.message));
+        if (attempt === 0 && lost) {
+          pdfBrowserPromise = null;
+          await browser.close().catch(() => {});
+          page = null;
+          continue;
+        }
+        throw err;
+      } finally {
+        if (page) await page.close().catch(() => {});
+      }
+    }
+    throw new Error('Could not start Chrome for the PDF');
   });
-  await page.setContent(html, { waitUntil: 'domcontentloaded', timeout });
+  pdfQueue = job.then(() => scheduleIdleClose(), () => scheduleIdleClose());
+  return job;
 }
 
 module.exports = {
   findChrome,
-  getPuppeteer,
+  findChromeSync,
+  pdfSupported,
   PDF_BROWSER_ARGS,
   pdfRequestIsLocal,
   setOfflinePdfContent,
+  withPdfPage,
+  closePdfBrowser,
 };
-

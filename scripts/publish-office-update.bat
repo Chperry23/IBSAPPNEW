@@ -17,7 +17,19 @@ if errorlevel 1 (
 node scripts\publish-tablet-update.js --out \\172.16.10.124\CabinetPm\Updates %*
 if errorlevel 1 exit /b %ERRORLEVEL%
 "%SystemRoot%\System32\sc.exe" \\172.16.10.124 stop CabinetPMSyncAPI >nul 2>&1
-"%SystemRoot%\System32\timeout.exe" /t 5 /nobreak >nul
+REM timeout.exe fails when there is no console input (scripts, agents); ping works everywhere.
+set /a WAITED=0
+:waitstop
+"%SystemRoot%\System32\ping.exe" -n 3 127.0.0.1 >nul
+set /a WAITED+=2
+"%SystemRoot%\System32\sc.exe" \\172.16.10.124 query CabinetPMSyncAPI | "%SystemRoot%\System32\find.exe" "STOPPED" >nul
+if errorlevel 1 if %WAITED% LSS 30 goto waitstop
 "%SystemRoot%\System32\sc.exe" \\172.16.10.124 start CabinetPMSyncAPI >nul 2>&1
+"%SystemRoot%\System32\ping.exe" -n 6 127.0.0.1 >nul
+"%SystemRoot%\System32\sc.exe" \\172.16.10.124 query CabinetPMSyncAPI | "%SystemRoot%\System32\find.exe" "RUNNING" >nul
+if errorlevel 1 (
+  echo WARNING: Sync service on master is not RUNNING. Start it: sc \\172.16.10.124 start CabinetPMSyncAPI
+  exit /b 1
+)
 echo Sync service restarted on master (HTTP feed active).
 exit /b 0

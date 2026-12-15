@@ -39,10 +39,12 @@ function isControllerNode(node) {
   const nodeName = (node.node_name || '').toLowerCase();
   const model = (node.model || '').toLowerCase();
 
+  // "sis" as a whole token. "chassis" contains those letters and must stay a workstation.
+  const sisToken = /(^|[^a-z0-9])sis([^a-z0-9]|$)/.test(lowerType) || /(^|[^a-z0-9])sis([^a-z0-9]|$)/.test(nodeName);
   return lowerType.includes('controller') ||
     lowerType.includes('cioc') ||
     lowerType.includes('csls') ||
-    lowerType.includes('sis') ||
+    sisToken ||
     lowerType.includes('eioc') ||
     nodeName.includes('csls') ||
     nodeName.includes('charms logic solver') ||

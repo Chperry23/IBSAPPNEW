@@ -64,6 +64,45 @@ function namesAreExact(a, b) {
   return left !== '' && left === right;
 }
 
+function hasRealNodeName(name) {
+  const text = String(name || '').trim();
+  return Boolean(text) && !/^Node \d+$/i.test(text);
+}
+
+/**
+ * Identity for a custom maintenance row.
+ * The name saved on the visit wins. A legacy `nodes` row is used for model and
+ * serial only when it is this customer and the same machine. Matching on id
+ * alone pulls in other sites, because custom ids and the shared nodes table
+ * overlap (Shell PE switches 3127–3227).
+ */
+function customNodeIdentity(maint, legacy, customerId) {
+  const maintName = String(maint?.node_name || '').trim();
+  const maintType = String(maint?.node_type || '').trim();
+  const legacyName = String(legacy?.node_name || '').trim();
+  const sameCustomer = legacy && Number(legacy.customer_id) === Number(customerId);
+  const sameMachine = sameCustomer && (
+    !hasRealNodeName(maintName) || normalizeNodeNameKey(maintName) === normalizeNodeNameKey(legacyName)
+  );
+  const trusted = sameMachine ? legacy : null;
+  const nodeName = hasRealNodeName(maintName) ? maintName : (trusted ? legacyName : '');
+  if (!hasRealNodeName(nodeName)) return null;
+  return {
+    id: maint.node_id,
+    node_name: nodeName,
+    node_type: maintType || (trusted && trusted.node_type) || 'Unknown',
+    model: trusted ? trusted.model || null : null,
+    serial: trusted ? trusted.serial || null : null,
+    firmware: trusted ? trusted.firmware || null : null,
+    version: trusted ? trusted.version || null : null,
+    redundant: trusted ? trusted.redundant : null,
+    customer_id: Number(customerId),
+    assigned_cabinet_id: trusted ? trusted.assigned_cabinet_id || null : null,
+    status: 'active',
+    node_category: 'custom',
+  };
+}
+
 function filterSessionExcludedNodes(nodes, excludedIds, excludedNameKeys = null) {
   if (!excludedIds?.size && !excludedNameKeys?.size) return nodes;
   return nodes.filter((n) => {
@@ -98,6 +137,8 @@ module.exports = {
   ID_CONTROLLER,
   normalizeNodeNameKey,
   namesAreExact,
+  hasRealNodeName,
+  customNodeIdentity,
   normalizeWorkstationNodeTypes,
   dedupeRegistryOverCustomNodes,
   filterSessionExcludedNodes,

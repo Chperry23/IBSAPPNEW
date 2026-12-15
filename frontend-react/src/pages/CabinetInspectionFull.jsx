@@ -1,9 +1,25 @@
 import { useState, useEffect, useRef } from 'react';
-import { useParams, useNavigate, Link } from 'react-router-dom';
+import { useParams, useNavigate, Link, useSearchParams } from 'react-router-dom';
 import Layout from '../components/Layout';
 import api from '../services/api';
 import soundSystem from '../utils/sounds';
 import ReportLoadingModal from '../components/ReportLoadingModal';
+import SaveStatus from '../components/SaveStatus';
+import PassFailToggle from '../components/PassFailToggle';
+import CabinetPhotos from '../components/CabinetPhotos';
+import FlashMessage, { useFlashMessage } from '../components/FlashMessage';
+import useSaveStatus, { assertSaved } from '../hooks/useSaveStatus';
+import { confirmDialog } from '../components/ConfirmDialog';
+
+const CHECKLIST_KEYS = [
+  'cabinet_fans', 'controller_leds', 'io_status', 'network_status',
+  'temperatures', 'is_clean', 'clean_filter_installed', 'ground_inspection',
+];
+
+/** Completed sessions are history; scheduled ones open for work a week before their date. */
+function isSessionLocked(session) {
+  return session?.status === 'completed' || session?.status === 'scheduled';
+}
 
 export default function CabinetInspectionFull() {
   const { id } = useParams();
@@ -13,7 +29,7 @@ export default function CabinetInspectionFull() {
   const [customer, setCustomer] = useState(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [message, setMessage] = useState(null);
+  const { message, showMessage, dismiss: dismissMessage } = useFlashMessage();
   const [reportOpen, setReportOpen] = useState(false);
   const [reportError, setReportError] = useState('');
   const autoSaveTimeoutRef = useRef(null);
@@ -21,6 +37,8 @@ export default function CabinetInspectionFull() {
   const saveGenRef = useRef(0);
   const saveChainRef = useRef(Promise.resolve());
   const skipNextFormSaveRef = useRef(true);
+  const autoSaveRef = useRef(null);
+  const saveState = useSaveStatus(() => autoSaveRef.current && autoSaveRef.current());
   
   // Available nodes for assignment
   const [availableControllers, setAvailableControllers] = useState([]);
@@ -133,8 +151,6 @@ export default function CabinetInspectionFull() {
     // Comments
     comments: '',
     
-    // Photos
-    photos: [],
   });
 
   useEffect(() => {
@@ -142,18 +158,53 @@ export default function CabinetInspectionFull() {
   }, [id]);
 
   useEffect(() => {
+    const onHidden = () => {
+      if (document.visibilityState !== 'hidden' || !autoSaveTimeoutRef.current) return;
+      clearTimeout(autoSaveTimeoutRef.current);
+      autoSaveTimeoutRef.current = null;
+      if (autoSaveRef.current) autoSaveRef.current();
+    };
+    document.addEventListener('visibilitychange', onHidden);
     return () => {
+      document.removeEventListener('visibilitychange', onHidden);
       if (!autoSaveTimeoutRef.current) return;
       clearTimeout(autoSaveTimeoutRef.current);
       autoSaveTimeoutRef.current = null;
       const pending = latestFormRef.current;
-      if (pending && id) api.updateCabinet(id, pending).catch(() => {});
+      if (pending && id) {
+        fetch(`/api/cabinets/${id}`, {
+          method: 'PUT',
+          credentials: 'include',
+          keepalive: JSON.stringify(pending).length < 60000,
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(pending),
+        }).catch(() => {});
+      }
     };
   }, [id]);
 
   useEffect(() => {
     if (customer?.id) loadCustomModels();
   }, [customer?.id]);
+
+  // ?assign=controller (from the session's "not in a cabinet yet" notice) opens the controller picker.
+  const [searchParams, setSearchParams] = useSearchParams();
+  const assignHandledRef = useRef(false);
+  useEffect(() => {
+    if (loading || assignHandledRef.current || searchParams.get('assign') !== 'controller') return;
+    if (!cabinet || formData.cabinet_type !== 'cabinet' || isSessionLocked(session)) return;
+    assignHandledRef.current = true;
+    setSearchParams((prev) => {
+      const next = new URLSearchParams(prev);
+      next.delete('assign');
+      return next;
+    }, { replace: true });
+    const controllers = formData.controllers || [];
+    const empty = controllers.findIndex((c) => !c.node_id);
+    if (empty < 0) addController();
+    openControllerModal(empty >= 0 ? empty : controllers.length).then(() => setControllerFilter('available'));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loading, cabinet, formData, session, searchParams]);
 
   const loadCustomModels = async () => {
     if (!customer?.id) return;
@@ -231,7 +282,6 @@ export default function CabinetInspectionFull() {
           if (!raw.fan_failures) raw.fan_failures = [];
           return raw;
         })(),
-        photos: ensureArray(cabinetData.photos, []),
         comments: cabinetData.comments || '',
         rack_has_ups: Boolean(cabinetData.rack_has_ups),
         rack_has_hmi: Boolean(cabinetData.rack_has_hmi),
@@ -325,11 +375,6 @@ export default function CabinetInspectionFull() {
     } finally {
       setLoading(false);
     }
-  };
-
-  const showMessage = (text, type = 'info') => {
-    setMessage({ text, type });
-    setTimeout(() => setMessage(null), 5000);
   };
 
   const toggleSection = (section) => {
@@ -512,7 +557,7 @@ export default function CabinetInspectionFull() {
   };
 
   const autoSaveCabinet = (dataToSave = null) => {
-    if (session?.status === 'completed') return Promise.resolve();
+    if (isSessionLocked(session)) return Promise.resolve();
     if (dataToSave) latestFormRef.current = dataToSave;
     if (autoSaveTimeoutRef.current) {
       clearTimeout(autoSaveTimeoutRef.current);
@@ -523,13 +568,42 @@ export default function CabinetInspectionFull() {
       if (gen !== saveGenRef.current) return;
       const snapshot = latestFormRef.current;
       if (!snapshot) return;
+      saveState.begin();
       try {
-        await api.updateCabinet(id, snapshot);
+        assertSaved(await api.updateCabinet(id, snapshot), 'The cabinet did not save');
+        if (gen === saveGenRef.current) saveState.succeed();
       } catch (error) {
         console.error('Auto-save error:', error);
+        saveState.fail(error?.message === 'Failed to fetch'
+          ? new Error('The tablet app is not responding. Your changes are still on screen.')
+          : error);
       }
     });
     return saveChainRef.current;
+  };
+  autoSaveRef.current = () => autoSaveCabinet();
+
+  /** Write any pending change before leaving the page. */
+  const flushPendingSave = async () => {
+    if (autoSaveTimeoutRef.current) {
+      clearTimeout(autoSaveTimeoutRef.current);
+      autoSaveTimeoutRef.current = null;
+      await autoSaveCabinet();
+      return;
+    }
+    await saveChainRef.current;
+  };
+
+  const leaveTo = async (path) => {
+    await flushPendingSave();
+    if (saveState.isUnsaved() && !(await confirmDialog({
+      title: 'Leave without saving?',
+      message: 'The last change did not reach the database. If you leave now it may be lost.',
+      confirmLabel: 'Leave anyway',
+      cancelLabel: 'Stay and retry',
+      danger: true,
+    }))) return;
+    navigate(path);
   };
 
   const scheduleAutoSave = () => {
@@ -930,7 +1004,22 @@ export default function CabinetInspectionFull() {
   }));
 
   const handleMarkCabinetComplete = async () => {
-    if (session?.status === 'completed') return;
+    if (isSessionLocked(session)) return;
+    const missing = [];
+    if (formData.cabinet_type !== 'rack') {
+      const unchecked = CHECKLIST_KEYS.filter((key) => !formData.inspection?.[key]);
+      if (unchecked.length) missing.push(`${unchecked.length} checklist item${unchecked.length === 1 ? '' : 's'} not answered`);
+    }
+    const noDc = (formData.power_supplies || []).filter((ps) => !ps.psu_dead && String(ps.dc_reading ?? '').trim() === '');
+    if (noDc.length) missing.push(`${noDc.length} power suppl${noDc.length === 1 ? 'y' : 'ies'} without a DC reading`);
+    const ok = await confirmDialog({
+      title: 'Mark this cabinet complete?',
+      message: missing.length
+        ? `Still blank: ${missing.join('; ')}.\n\nMark it complete anyway?`
+        : 'The cabinet will be marked done for this PM. You can uncomplete it later.',
+      confirmLabel: missing.length ? 'Complete anyway' : 'Mark complete',
+    });
+    if (!ok) return;
     setSaving(true);
     try {
       const dataToSave = {
@@ -965,7 +1054,7 @@ export default function CabinetInspectionFull() {
   };
 
   const handleUncompleteCabinet = async () => {
-    if (session?.status === 'completed') return;
+    if (isSessionLocked(session)) return;
     setSaving(true);
     try {
       const result = await api.request(`/api/cabinets/${id}/uncomplete`, { method: 'PUT' });
@@ -987,8 +1076,13 @@ export default function CabinetInspectionFull() {
   };
 
   const handleSave = async () => {
-    if (session?.status === 'completed') {
-      showMessage('Cannot save changes - PM session is completed', 'error');
+    if (isSessionLocked(session)) {
+      showMessage(
+        session?.status === 'scheduled'
+          ? 'This PM is scheduled. Make the session active before entering inspection data.'
+          : 'Cannot save changes - PM session is completed',
+        'error'
+      );
       return;
     }
 
@@ -1325,7 +1419,7 @@ export default function CabinetInspectionFull() {
 
   const isCabinet = formData.cabinet_type === 'cabinet';
   const isRack = formData.cabinet_type === 'rack';
-  const isViewOnly = session?.status === 'completed';
+  const isViewOnly = isSessionLocked(session);
   const selectedLocation = locations.find((l) => String(l.id) === String(formData?.location_id || ''));
 
   const saveCabinetLocationName = async () => {
@@ -1416,6 +1510,14 @@ export default function CabinetInspectionFull() {
           {session?.status === 'completed' && (
             <span className="badge badge-green mt-2">✅ Session Completed (Read-Only)</span>
           )}
+          {session?.status === 'scheduled' && (
+            <span className="badge badge-yellow mt-2">Scheduled PM — read-only until the session is made active</span>
+          )}
+          {!isSessionLocked(session) && (
+            <div className="mt-2">
+              <SaveStatus {...saveState} onRetry={saveState.retryNow} />
+            </div>
+          )}
         </div>
         <div className="flex gap-2 flex-wrap">
           <button
@@ -1451,7 +1553,7 @@ export default function CabinetInspectionFull() {
           >
             📄 PDF
           </button>
-          {formData.status !== 'completed' && session?.status !== 'completed' && (
+          {formData.status !== 'completed' && !isSessionLocked(session) && (
             <button
               onClick={handleMarkCabinetComplete}
               disabled={saving}
@@ -1461,7 +1563,7 @@ export default function CabinetInspectionFull() {
               ✅ Mark cabinet complete
             </button>
           )}
-          {formData.status === 'completed' && session?.status !== 'completed' && (
+          {formData.status === 'completed' && !isSessionLocked(session) && (
             <button
               onClick={handleUncompleteCabinet}
               disabled={saving}
@@ -1473,31 +1575,18 @@ export default function CabinetInspectionFull() {
           )}
           <button
             onClick={handleSave}
-            disabled={saving || session?.status === 'completed'}
+            disabled={saving || isSessionLocked(session)}
             className="btn btn-success"
           >
             {saving ? '💾 Saving...' : '💾 Save'}
           </button>
-          <button onClick={() => session && navigate(`/session/${session.id}`)} className="btn btn-secondary">
+          <button onClick={() => session && leaveTo(`/session/${session.id}`)} className="btn btn-secondary">
             ← Back
           </button>
         </div>
       </div>
 
-      {/* Message */}
-      {message && (
-        <div
-          className={`mb-6 px-4 py-3 rounded-lg ${
-            message.type === 'success'
-              ? 'bg-green-900/50 text-green-200 border border-green-500'
-              : message.type === 'error'
-              ? 'bg-red-900/50 text-red-200 border border-red-500'
-              : 'bg-blue-900/50 text-blue-200 border border-blue-500'
-          }`}
-        >
-          {message.text}
-        </div>
-      )}
+      <FlashMessage message={message} onDismiss={dismissMessage} className="mb-6" />
 
       <form id="cabinet-form" className="space-y-6">
         {/* Cabinet Information */}
@@ -2854,18 +2943,13 @@ export default function CabinetInspectionFull() {
                   { key: 'ground_inspection', label: 'Ground Inspection' },
                 ].map((item) => (
                   <div key={item.key}>
-                    <label className="form-label">{item.label}</label>
-                    <select
+                    <span className="form-label" id={`check-${item.key}`}>{item.label}</span>
+                    <PassFailToggle
+                      labelledBy={`check-${item.key}`}
                       value={formData.inspection[item.key] || ''}
-                      onChange={(e) => updateInspection(item.key, e.target.value)}
-                      className="form-select"
+                      onChange={(value) => updateInspection(item.key, value)}
                       disabled={isViewOnly}
-                    >
-                      <option value="">Select...</option>
-                      <option value="pass">✅ PASS</option>
-                      <option value="fail">❌ FAIL</option>
-                      <option value="na">➖ N/A</option>
-                    </select>
+                    />
                     {item.key === 'cabinet_fans' && (formData.inspection.cabinet_fans || '') === 'fail' && (
                       <div className="mt-3 pl-2 border-l-2 border-red-500 space-y-3">
                         {(formData.inspection.fan_failures || []).length === 0 && (
@@ -2940,6 +3024,8 @@ export default function CabinetInspectionFull() {
           </div>
         )}
 
+        <CabinetPhotos cabinetId={id} readOnly={isViewOnly} showMessage={showMessage} />
+
         {/* Comments */}
         <div className="card">
           <SectionHeader title="Comments & Notes" section="comments" icon="💬" />
@@ -2957,6 +3043,13 @@ export default function CabinetInspectionFull() {
           )}
         </div>
       </form>
+      <div className="h-24" aria-hidden />
+
+      {!isSessionLocked(session) && saveState.status === 'error' && (
+        <div className="fixed bottom-8 left-4 right-4 z-40 flex justify-center sm:left-8 sm:right-auto">
+          <SaveStatus {...saveState} onRetry={saveState.retryNow} />
+        </div>
+      )}
 
       {/* Floating Save Button */}
       <div className="fixed bottom-8 right-8 flex gap-3 z-40">
@@ -2969,7 +3062,7 @@ export default function CabinetInspectionFull() {
         </button>
         <button
           onClick={handleSave}
-          disabled={saving || session?.status === 'completed'}
+          disabled={saving || isSessionLocked(session)}
           className="btn btn-success shadow-2xl"
         >
           {saving ? '💾 Saving...' : '💾 Save All'}

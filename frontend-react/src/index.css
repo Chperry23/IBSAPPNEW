@@ -19,6 +19,9 @@
     --text-primary: #f3f4f6;
     --text-secondary: #d1d5db;
     --text-muted: #9ca3af;
+    --radius-card: 0.875rem;
+    --radius-control: 0.625rem;
+    --shadow-card: 0 1px 0 rgba(255, 255, 255, 0.03) inset, 0 10px 30px -12px rgba(0, 0, 0, 0.55);
   }
 
   body {
@@ -46,6 +49,11 @@
 }
 
 @layer components {
+  /* Checklist checkboxes sized for gloved fingers. */
+  .touch-check {
+    @apply h-6 w-6 cursor-pointer rounded accent-emerald-500 disabled:cursor-not-allowed;
+  }
+
   .card-header {
     @apply px-6 py-4 border-b border-[var(--border-subtle)];
     background-color: color-mix(in srgb, var(--surface-elevated) 80%, transparent);
@@ -325,6 +333,76 @@
     background-color: var(--surface);
   }
 
+  /* Small uppercase label above values and section titles. */
+  .eyebrow {
+    @apply text-[11px] font-semibold uppercase tracking-[0.08em] text-gray-400;
+  }
+
+  .section-card {
+    @apply border;
+    border-radius: var(--radius-card);
+    border-color: var(--border-subtle);
+    background-color: var(--surface);
+    box-shadow: var(--shadow-card);
+  }
+
+  .section-card-header {
+    @apply flex flex-wrap items-center justify-between gap-3 px-5 pt-4 pb-3;
+  }
+
+  .section-card-title {
+    @apply text-base font-semibold text-white;
+  }
+
+  .section-card-body {
+    @apply px-5 pb-5;
+  }
+
+  .stat-tile {
+    @apply flex items-center gap-4 border px-4 py-3.5;
+    border-radius: var(--radius-card);
+    border-color: var(--border-subtle);
+    background-color: var(--surface);
+  }
+
+  .stat-tile-icon {
+    @apply flex h-10 w-10 shrink-0 items-center justify-center rounded-lg;
+  }
+
+  /* Selectable option card (checkbox or radio inside). */
+  .choice-card {
+    @apply flex cursor-pointer items-start gap-3 border px-4 py-3 transition-colors;
+    border-radius: var(--radius-control);
+    border-color: var(--border-strong);
+    background-color: var(--surface-inset);
+  }
+
+  .choice-card:hover {
+    border-color: rgba(59, 130, 246, 0.45);
+  }
+
+  .choice-card-on {
+    border-color: rgba(59, 130, 246, 0.75);
+    background-color: var(--accent-soft);
+  }
+
+  .choice-card-disabled {
+    @apply cursor-not-allowed opacity-50;
+  }
+
+  .list-row {
+    @apply flex items-center gap-3 px-4 py-3 transition-colors;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .list-row:first-child {
+    border-top: 0;
+  }
+
+  .list-row:hover {
+    background-color: color-mix(in srgb, var(--surface-hover) 70%, transparent);
+  }
+
   .modal-backdrop {
     @apply fixed inset-0 z-50 flex flex-col items-center overflow-y-auto bg-black/75 backdrop-blur-sm p-4 sm:p-6;
   }
@@ -390,4 +468,17 @@
 
 .animate-fadeIn {
   animation: fadeIn 0.25s ease-out;
+}
+
+/*
+ * Readability on the dark theme in bright plants: the dimmest gray text is
+ * lifted one step, and 10px status text is bumped to 11px.
+ */
+@layer utilities {
+  .text-gray-500 {
+    color: #a1a8b5;
+  }
+  .text-\[10px\] {
+    font-size: 11px;
+  }
 }

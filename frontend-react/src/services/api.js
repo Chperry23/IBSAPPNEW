@@ -60,6 +60,10 @@ class ApiService {
     return this.request(`/api/analytics/overview?weeks=${encodeURIComponent(weeks)}`);
   }
 
+  async getControllerHistory(customerId) {
+    return this.request(`/api/customers/${customerId}/controller-history`);
+  }
+
   async getPowerSupplyHistory(customerId) {
     return this.request(`/api/customers/${customerId}/power-supply-history`);
   }
@@ -183,6 +187,34 @@ class ApiService {
 
   async deleteSession(id) {
     return this.request(`/api/sessions/${id}`, { method: 'DELETE' });
+  }
+
+  async saveSessionSignoff(id, signoff) {
+    return this.request(`/api/sessions/${id}/signoff`, { method: 'PUT', body: JSON.stringify(signoff) });
+  }
+
+  async getPeopleSuggestions() {
+    return this.request('/api/sessions/people');
+  }
+
+  async saveSessionPreparedBy(id, people) {
+    return this.request(`/api/sessions/${id}/prepared-by`, { method: 'PUT', body: JSON.stringify({ people }) });
+  }
+
+  async getCabinetPhotos(cabinetId) {
+    return this.request(`/api/cabinets/${cabinetId}/photos`);
+  }
+
+  async addCabinetPhoto(cabinetId, data, caption = '') {
+    return this.request(`/api/cabinets/${cabinetId}/photos`, { method: 'POST', body: JSON.stringify({ data, caption }) });
+  }
+
+  async deleteCabinetPhoto(cabinetId, photoId) {
+    return this.request(`/api/cabinets/${cabinetId}/photos/${photoId}`, { method: 'DELETE' });
+  }
+
+  async activateSession(id) {
+    return this.request(`/api/sessions/${id}/activate`, { method: 'POST', body: '{}' });
   }
 
   async completeSession(id, options = {}) {
