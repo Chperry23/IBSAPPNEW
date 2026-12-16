@@ -5,7 +5,8 @@
 const sqlite3 = require('sqlite3').verbose();
 const path = require('path');
 
-const dbPath = 'C:\\IBS APP\\TABLET-DEPLOYMENT\\dist\\CabinetPM-v2.1.0\\data\\cabinet_pm_tablet.db';
+// LEGACY: requires an explicit DB path and backs it up first (see legacy-script-guard.js)
+const dbPath = require('./legacy-script-guard')(__filename);
 
 console.log(`✅ Migrating: ${dbPath}`);
 console.log('');
