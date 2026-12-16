@@ -1,349 +1,81 @@
-// MongoDB Models/Schemas for Cabinet PM Database
-// This defines the proper structure for all collections in MongoDB
-
+// MongoDB master models for Cabinet PM sync (see docs/SYNC.md).
+//
+// Every synced collection uses the same shape:
+//   _id               the record's global uuid (string). Same value as `uuid`.
+//   rev               master revision, +1 on every accepted write (compare-and-set target)
+//   server_updated_at server-assigned change time ($currentDate); the pull cursor
+//   deleted           tombstone flag; documents are never removed by sync
+//   device_id         device that made the last accepted write
+//   sync_token        identifies the write that produced this revision (push verification)
+//   legacy_id         the old integer _id, kept by scripts/migrate-master-to-uuid.js
+//   ...every data column of the SQLite table, foreign keys as parent uuids
+//
+// strict:false so no column is ever silently dropped (SYNC-03). Data columns are not typed on purpose:
+// the tablet stores TEXT where an old schema said Number ("24.1 VDC", SYNC-10/S15).
 const mongoose = require('mongoose');
 
-// Users Schema
-const userSchema = new mongoose.Schema({
-  _id: { type: Number, required: true }, // Maps to SQLite id (INTEGER PRIMARY KEY)
-  username: { type: String, required: true, unique: true },
-  password_hash: { type: String, required: true },
-  email: { type: String },
-  uuid: { type: String, index: true }, // Global unique ID for merge replication
-  synced: { type: Number, default: 0 },
-  device_id: { type: String, index: true }, // Device that created/last modified
-  deleted: { type: Number, default: 0, index: true }, // Soft delete flag
-  created_at: { type: Date, default: Date.now },
-  updated_at: { type: Date, default: Date.now }
-}, { 
-  collection: 'users',
-  versionKey: false // Remove __v field
-});
+const { Schema } = mongoose;
 
-// Add compound index for efficient sync queries
-userSchema.index({ updated_at: 1, deleted: 1 });
-userSchema.index({ uuid: 1 }, { unique: true, sparse: true });
+function syncSchema(collection, indexes = []) {
+  const schema = new Schema({
+    _id: { type: String },
+    uuid: { type: String },
+    rev: { type: Number },
+    server_updated_at: { type: Date },
+    deleted: { type: Number },
+    device_id: { type: String },
+    sync_token: { type: String },
+    legacy_id: { type: Schema.Types.Mixed },
+  }, {
+    collection,
+    strict: false,
+    versionKey: false,
+    minimize: false,
+    bufferCommands: false, // fail fast when the master is unreachable instead of buffering for 10 s per call
+    autoIndex: true,
+  });
+  // One declaration per index (DEAD-18).
+  schema.index({ server_updated_at: 1, _id: 1 });
+  schema.index({ legacy_id: 1 }, { sparse: true });
+  for (const idx of indexes) schema.index(idx);
+  return schema;
+}
 
-// Customers Schema
-const customerSchema = new mongoose.Schema({
-  _id: { type: Number, required: true }, // Maps to SQLite id (INTEGER PRIMARY KEY)
-  name: { type: String, required: true },
-  location: { type: String },
-  contact_info: { type: String },
-  uuid: { type: String, index: true },
-  synced: { type: Number, default: 0 },
-  device_id: { type: String, index: true },
-  deleted: { type: Number, default: 0, index: true },
-  created_at: { type: Date, default: Date.now },
-  updated_at: { type: Date, default: Date.now }
-}, { 
-  collection: 'customers',
-  versionKey: false
-});
-
-customerSchema.index({ updated_at: 1, deleted: 1 });
-customerSchema.index({ uuid: 1 }, { unique: true, sparse: true });
-
-// Sessions Schema
-const sessionSchema = new mongoose.Schema({
-  _id: { type: String, required: true }, // Maps to SQLite id (TEXT PRIMARY KEY)
-  customer_id: { type: Number, required: true },
-  user_id: { type: Number, required: true },
-  session_name: { type: String, required: true },
-  session_type: { type: String, default: 'pm' },
-  status: { type: String, default: 'active' },
-  uuid: { type: String },
-  synced: { type: Number, default: 0 },
-  device_id: { type: String },
-  deleted: { type: Number, default: 0 },
-  created_at: { type: Date, default: Date.now },
-  updated_at: { type: Date, default: Date.now },
-  completed_at: { type: Date },
-  // I&I specific fields
-  deltav_system_id: { type: String },
-  ii_location: { type: String },
-  ii_performed_by: { type: String },
-  ii_date_performed: { type: Date },
-  ii_customer_name: { type: String }
-}, { 
-  collection: 'sessions',
-  versionKey: false
-});
-
-sessionSchema.index({ updated_at: 1, deleted: 1 });
-sessionSchema.index({ uuid: 1 }, { unique: true, sparse: true });
-sessionSchema.index({ customer_id: 1 });
-
-// Cabinets Schema
-const cabinetSchema = new mongoose.Schema({
-  _id: { type: String, required: true }, // Maps to SQLite id (TEXT PRIMARY KEY)
-  pm_session_id: { type: String, required: true },
-  cabinet_name: { type: String, required: true },
-  cabinet_location: { type: String }, // For backward compatibility
-  power_supplies: { type: String }, // JSON string
-  distribution_blocks: { type: String }, // JSON string
-  diodes: { type: String }, // JSON string
-  network_equipment: { type: String }, // JSON string
-  controllers: { type: String }, // JSON string
-  inspection_data: { type: String }, // JSON string
-  uuid: { type: String },
-  synced: { type: Number, default: 0 },
-  device_id: { type: String },
-  deleted: { type: Number, default: 0 },
-  created_at: { type: Date, default: Date.now },
-  updated_at: { type: Date, default: Date.now }
-}, { 
-  collection: 'cabinets',
-  versionKey: false
-});
-
-cabinetSchema.index({ updated_at: 1, deleted: 1 });
-cabinetSchema.index({ uuid: 1 }, { unique: true, sparse: true });
-cabinetSchema.index({ pm_session_id: 1 });
-
-// Nodes Schema
-const nodeSchema = new mongoose.Schema({
-  _id: { type: Number, required: true }, // Maps to SQLite id (INTEGER PRIMARY KEY)
-  customer_id: { type: Number, required: true },
-  node_name: { type: String, required: true },
-  node_type: { type: String },
-  model: { type: String },
-  serial: { type: String },
-  firmware: { type: String },
-  uuid: { type: String },
-  synced: { type: Number, default: 0 },
-  device_id: { type: String },
-  deleted: { type: Number, default: 0 },
-  created_at: { type: Date, default: Date.now },
-  updated_at: { type: Date, default: Date.now }
-}, { 
-  collection: 'nodes',
-  versionKey: false
-});
-
-nodeSchema.index({ updated_at: 1, deleted: 1 });
-nodeSchema.index({ uuid: 1 }, { unique: true, sparse: true });
-nodeSchema.index({ customer_id: 1 });
-
-// Session Node Maintenance Schema
-const sessionNodeMaintenanceSchema = new mongoose.Schema({
-  _id: { type: Number, required: true }, // Maps to SQLite id (INTEGER PRIMARY KEY)
-  session_id: { type: String, required: true },
-  node_id: { type: Number, required: true },
-  dv_checked: { type: Number },
-  os_checked: { type: Number },
-  macafee_checked: { type: Number },
-  free_time: { type: Number },
-  redundancy_checked: { type: Number },
-  cold_restart_checked: { type: Number },
-  no_errors_checked: { type: Number },
-  hdd_replaced: { type: Number },
-  performance_type: { type: String },
-  performance_value: { type: Number },
-  hf_updated: { type: Number },
-  firmware_updated_checked: { type: Number },
-  uuid: { type: String },
-  synced: { type: Number, default: 0 },
-  device_id: { type: String },
-  deleted: { type: Number, default: 0 },
-  created_at: { type: Date, default: Date.now },
-  updated_at: { type: Date, default: Date.now }
-}, { 
-  collection: 'session_node_maintenance',
-  versionKey: false
-});
-
-sessionNodeMaintenanceSchema.index({ updated_at: 1, deleted: 1 });
-sessionNodeMaintenanceSchema.index({ uuid: 1 }, { unique: true, sparse: true });
-sessionNodeMaintenanceSchema.index({ session_id: 1, node_id: 1 });
-
-// Session Node Tracker Schema
-const sessionNodeTrackerSchema = new mongoose.Schema({
-  _id: { type: Number, required: true }, // Maps to SQLite id (INTEGER PRIMARY KEY)
-  session_id: { type: String, required: true },
-  node_id: { type: Number, required: true },
-  status: { type: String, default: 'pending' },
-  uuid: { type: String },
-  synced: { type: Number, default: 0 },
-  device_id: { type: String },
-  deleted: { type: Number, default: 0 },
-  created_at: { type: Date, default: Date.now },
-  updated_at: { type: Date, default: Date.now }
-}, { 
-  collection: 'session_node_tracker',
-  versionKey: false
-});
-
-sessionNodeTrackerSchema.index({ updated_at: 1, deleted: 1 });
-sessionNodeTrackerSchema.index({ uuid: 1 }, { unique: true, sparse: true });
-sessionNodeTrackerSchema.index({ session_id: 1 });
-
-// Cabinet Locations Schema
-const cabinetLocationSchema = new mongoose.Schema({
-  _id: { type: String, required: true }, // Maps to SQLite id (TEXT PRIMARY KEY - UUID)
-  session_id: { type: String, required: true },
-  location_name: { type: String, required: true },
-  description: { type: String },
-  is_collapsed: { type: Number, default: 0 },
-  sort_order: { type: Number },
-  uuid: { type: String },
-  synced: { type: Number, default: 0 },
-  device_id: { type: String },
-  deleted: { type: Number, default: 0 },
-  created_at: { type: Date, default: Date.now },
-  updated_at: { type: Date, default: Date.now }
-}, { 
-  collection: 'cabinet_locations',
-  versionKey: false
-});
-
-cabinetLocationSchema.index({ updated_at: 1, deleted: 1 });
-cabinetLocationSchema.index({ uuid: 1 }, { unique: true, sparse: true });
-cabinetLocationSchema.index({ session_id: 1 });
-
-// Session PM Notes Schema
-const sessionPMNotesSchema = new mongoose.Schema({
-  _id: { type: Number, required: true }, // Maps to SQLite id (INTEGER PRIMARY KEY)
-  session_id: { type: String, required: true },
-  common_tasks: { type: String }, // JSON string
-  additional_work_notes: { type: String },
-  troubleshooting_notes: { type: String },
-  recommendations_notes: { type: String },
-  uuid: { type: String },
-  synced: { type: Number, default: 0 },
-  device_id: { type: String },
-  deleted: { type: Number, default: 0 },
-  created_at: { type: Date, default: Date.now },
-  updated_at: { type: Date, default: Date.now }
-}, { 
-  collection: 'session_pm_notes',
-  versionKey: false
-});
-
-sessionPMNotesSchema.index({ updated_at: 1, deleted: 1 });
-sessionPMNotesSchema.index({ uuid: 1 }, { unique: true, sparse: true });
-sessionPMNotesSchema.index({ session_id: 1 });
-
-// I&I Documents Schema
-const sessionIIDocumentSchema = new mongoose.Schema({
-  _id: { type: String, required: true }, // Maps to SQLite id (TEXT PRIMARY KEY - UUID)
-  session_id: { type: String, required: true },
-  document_name: { type: String, required: true },
-  deltav_system_id: { type: String },
-  location: { type: String },
-  performed_by: { type: String },
-  date_performed: { type: Date },
-  document_type: { type: String, default: 'installation' },
-  status: { type: String, default: 'draft' },
-  uuid: { type: String },
-  synced: { type: Number, default: 0 },
-  device_id: { type: String },
-  deleted: { type: Number, default: 0 },
-  created_at: { type: Date, default: Date.now },
-  updated_at: { type: Date, default: Date.now }
-}, { 
-  collection: 'session_ii_documents',
-  versionKey: false
-});
-
-sessionIIDocumentSchema.index({ updated_at: 1, deleted: 1 });
-sessionIIDocumentSchema.index({ uuid: 1 }, { unique: true, sparse: true });
-sessionIIDocumentSchema.index({ session_id: 1 });
-
-// I&I Equipment Schema
-const sessionIIEquipmentSchema = new mongoose.Schema({
-  _id: { type: Number, required: true }, // Maps to SQLite id (INTEGER PRIMARY KEY)
-  session_id: { type: String, required: true },
-  document_id: { type: String },
-  clamp_on_rms_ammeter: { type: String },
-  digit_dvm: { type: String },
-  fluke_1630_earth_ground: { type: String },
-  fluke_mt8200_micromapper: { type: String },
-  notes: { type: String },
-  uuid: { type: String },
-  synced: { type: Number, default: 0 },
-  device_id: { type: String },
-  deleted: { type: Number, default: 0 },
-  created_at: { type: Date, default: Date.now },
-  updated_at: { type: Date, default: Date.now }
-}, { 
-  collection: 'session_ii_equipment',
-  versionKey: false
-});
-
-sessionIIEquipmentSchema.index({ updated_at: 1, deleted: 1 });
-sessionIIEquipmentSchema.index({ uuid: 1 }, { unique: true, sparse: true });
-sessionIIEquipmentSchema.index({ document_id: 1 });
-
-// I&I Checklist Schema
-const sessionIIChecklistSchema = new mongoose.Schema({
-  _id: { type: Number, required: true }, // Maps to SQLite id (INTEGER PRIMARY KEY)
-  session_id: { type: String, required: true },
-  document_id: { type: String },
-  section_name: { type: String, required: true },
-  item_name: { type: String, required: true },
-  answer: { type: String },
-  comments: { type: String },
-  performed_by: { type: String },
-  date_completed: { type: Date },
-  measurement_dc_ma: { type: Number },
-  measurement_voltage: { type: Number },
-  measurement_ohms: { type: Number },
-  measurement_ac_ma: { type: Number },
-  measurement_frequency: { type: Number },
-  uuid: { type: String },
-  synced: { type: Number, default: 0 },
-  device_id: { type: String },
-  deleted: { type: Number, default: 0 },
-  created_at: { type: Date, default: Date.now },
-  updated_at: { type: Date, default: Date.now }
-}, { 
-  collection: 'session_ii_checklist',
-  versionKey: false
-});
-
-sessionIIChecklistSchema.index({ updated_at: 1, deleted: 1 });
-sessionIIChecklistSchema.index({ uuid: 1 }, { unique: true, sparse: true });
-sessionIIChecklistSchema.index({ document_id: 1 });
-
-// I&I Equipment Used Schema
-const sessionIIEquipmentUsedSchema = new mongoose.Schema({
-  _id: { type: Number, required: true }, // Maps to SQLite id (INTEGER PRIMARY KEY)
-  session_id: { type: String, required: true },
-  document_id: { type: String },
-  manufacturer: { type: String },
-  type: { type: String },
-  serial_number: { type: String },
-  recalibration_date: { type: Date },
-  used_in_section: { type: String },
-  uuid: { type: String },
-  synced: { type: Number, default: 0 },
-  device_id: { type: String },
-  deleted: { type: Number, default: 0 },
-  created_at: { type: Date, default: Date.now },
-  updated_at: { type: Date, default: Date.now }
-}, { 
-  collection: 'session_ii_equipment_used',
-  versionKey: false
-});
-
-sessionIIEquipmentUsedSchema.index({ updated_at: 1, deleted: 1 });
-sessionIIEquipmentUsedSchema.index({ uuid: 1 }, { unique: true, sparse: true });
-sessionIIEquipmentUsedSchema.index({ document_id: 1 });
-
-// Export all models
-module.exports = {
-  User: mongoose.model('User', userSchema),
-  Customer: mongoose.model('Customer', customerSchema),
-  Session: mongoose.model('Session', sessionSchema),
-  Cabinet: mongoose.model('Cabinet', cabinetSchema),
-  Node: mongoose.model('Node', nodeSchema),
-  SessionNodeMaintenance: mongoose.model('SessionNodeMaintenance', sessionNodeMaintenanceSchema),
-  SessionNodeTracker: mongoose.model('SessionNodeTracker', sessionNodeTrackerSchema),
-  CabinetLocation: mongoose.model('CabinetLocation', cabinetLocationSchema),
-  SessionPMNotes: mongoose.model('SessionPMNotes', sessionPMNotesSchema),
-  SessionIIDocument: mongoose.model('SessionIIDocument', sessionIIDocumentSchema),
-  SessionIIEquipment: mongoose.model('SessionIIEquipment', sessionIIEquipmentSchema),
-  SessionIIChecklist: mongoose.model('SessionIIChecklist', sessionIIChecklistSchema),
-  SessionIIEquipmentUsed: mongoose.model('SessionIIEquipmentUsed', sessionIIEquipmentUsedSchema)
+const definitions = {
+  User: ['users', [{ username: 1 }]],
+  Customer: ['customers', [{ name: 1 }]],
+  Session: ['sessions', [{ customer_id: 1 }]],
+  Cabinet: ['cabinets', [{ pm_session_id: 1 }]],
+  Node: ['nodes', [{ customer_id: 1, node_name: 1 }]],
+  SessionNodeMaintenance: ['session_node_maintenance', [{ session_id: 1, node_id: 1 }]],
+  SessionNodeTracker: ['session_node_tracker', [{ session_id: 1, node_id: 1 }]],
+  // Local table cabinet_names. The collection keeps its historical name so existing master data stays put.
+  CabinetLocation: ['cabinet_locations', [{ session_id: 1, location_name: 1 }]],
+  SessionPMNotes: ['session_pm_notes', [{ session_id: 1 }]],
+  SessionIIDocument: ['session_ii_documents', [{ session_id: 1 }]],
+  SessionIIEquipment: ['session_ii_equipment', [{ document_id: 1 }]],
+  SessionIIChecklist: ['session_ii_checklist', [{ document_id: 1, section_name: 1, item_name: 1 }]],
+  SessionIIEquipmentUsed: ['session_ii_equipment_used', [{ document_id: 1 }]],
+  SessionDiagnostic: ['session_diagnostics', [{ session_id: 1 }]],
+  SessionNodeSnapshot: ['session_node_snapshots', [{ session_id: 1, original_node_id: 1 }]],
 };
+
+const models = {};
+for (const [name, [collection, indexes]] of Object.entries(definitions)) {
+  models[name] = mongoose.models[name] || mongoose.model(name, syncSchema(collection, indexes));
+}
+
+// Protocol marker ({_id:'protocol', version:2}) written by the migration script or by the first sync
+// against an empty master. Tablets refuse to sync with an un-migrated master.
+models.SyncMeta = mongoose.models.SyncMeta || mongoose.model('SyncMeta', new Schema(
+  { _id: { type: String } },
+  { collection: 'sync_meta', strict: false, versionKey: false, bufferCommands: false },
+));
+
+// Copies of the integer-keyed documents replaced by scripts/migrate-master-to-uuid.js.
+models.LegacyBackup = mongoose.models.LegacyBackup || mongoose.model('LegacyBackup', new Schema(
+  { _id: { type: String } },
+  { collection: 'sync_legacy_backup', strict: false, versionKey: false, bufferCommands: false },
+));
+
+module.exports = models;
