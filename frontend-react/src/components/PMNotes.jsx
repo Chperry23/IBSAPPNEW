@@ -1,16 +1,32 @@
-import { useState, useEffect } from 'react';
-import api from '../services/api';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import api, { errorMessage } from '../services/api';
+import useFlash from '../hooks/useFlash';
+import useUnsavedChangesGuard from '../hooks/useUnsavedChangesGuard';
 import soundSystem from '../utils/sounds';
+import FlashMessage from './FlashMessage';
+
+const EMPTY_NOTES = {
+  common_tasks: [],
+  additional_work_notes: '',
+  troubleshooting_notes: '',
+  recommendations_notes: '',
+};
+
+const AUTOSAVE_DELAY_MS = 1000;
 
 export default function PMNotes({ sessionId, isCompleted }) {
-  const [notes, setNotes] = useState({
-    common_tasks: [],
-    additional_work_notes: '',
-    troubleshooting_notes: '',
-    recommendations_notes: '',
-  });
-  const [saving, setSaving] = useState(false);
-  const [message, setMessage] = useState(null);
+  const [notes, setNotesState] = useState(EMPTY_NOTES);
+  const notesRef = useRef(EMPTY_NOTES);
+  const [loadState, setLoadState] = useState('loading'); // loading | loaded | error
+  const loadedRef = useRef(false);
+  const [dirty, setDirty] = useState(false);
+  const [saveState, setSaveState] = useState({ status: 'idle', error: null });
+  const [message, showMessage, dismissMessage] = useFlash(3000);
+  const versionRef = useRef(0);
+  const savedVersionRef = useRef(0);
+  const saveLoopRef = useRef(null);
+  const saveWantedRef = useRef(false);
+  const timerRef = useRef(null);
 
   const commonTasks = [
     { id: 'inspect_status_leds', label: 'Inspected all status LEDs on controllers and I/O' },
@@ -27,97 +43,174 @@ export default function PMNotes({ sessionId, isCompleted }) {
     { id: 'document_changes', label: 'Documented all changes made' },
   ];
 
+  const loadNotes = useCallback(async () => {
+    loadedRef.current = false;
+    try {
+      const data = await api.getPMNotes(sessionId);
+      let loaded = EMPTY_NOTES;
+      if (data && typeof data === 'object' && (data.id || data.session_id)) {
+        let tasks = data.common_tasks;
+        if (!Array.isArray(tasks)) {
+          try {
+            tasks = JSON.parse(tasks || '[]');
+          } catch {
+            tasks = [];
+          }
+        }
+        loaded = {
+          common_tasks: Array.isArray(tasks) ? tasks : [],
+          additional_work_notes: data.additional_work_notes || '',
+          troubleshooting_notes: data.troubleshooting_notes || '',
+          recommendations_notes: data.recommendations_notes || '',
+        };
+      }
+      notesRef.current = loaded;
+      setNotesState(loaded);
+      loadedRef.current = true;
+      setLoadState('loaded');
+    } catch (error) {
+      setLoadState('error');
+      showMessage(`Could not load PM notes: ${errorMessage(error)}`, 'error');
+    }
+  }, [sessionId, showMessage]);
+
   useEffect(() => {
     loadNotes();
-  }, [sessionId]);
+  }, [loadNotes]);
 
-  const loadNotes = async () => {
-    try {
-      const response = await fetch(`/api/sessions/${sessionId}/pm-notes`);
-      if (response.ok) {
-        const data = await response.json();
-        if (data && data.id) {
-          setNotes({
-            common_tasks: Array.isArray(data.common_tasks) 
-              ? data.common_tasks 
-              : JSON.parse(data.common_tasks || '[]'),
-            additional_work_notes: data.additional_work_notes || '',
-            troubleshooting_notes: data.troubleshooting_notes || '',
-            recommendations_notes: data.recommendations_notes || '',
-          });
+  /** Serialized save of the latest notes; resolves when everything is saved. */
+  const requestSave = useCallback(
+    (options = {}) => {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+      if (!loadedRef.current) return Promise.reject(new Error('PM notes not loaded yet - nothing was saved'));
+      if (isCompleted) return Promise.reject(new Error('Cannot save - session is completed'));
+      saveWantedRef.current = true;
+      if (saveLoopRef.current) return saveLoopRef.current;
+      const loop = (async () => {
+        setSaveState({ status: 'saving', error: null });
+        try {
+          while (saveWantedRef.current) {
+            saveWantedRef.current = false;
+            const version = versionRef.current;
+            await api.savePMNotes(sessionId, notesRef.current, options);
+            savedVersionRef.current = Math.max(savedVersionRef.current, version);
+          }
+          setSaveState({ status: 'idle', error: null });
+        } catch (error) {
+          saveWantedRef.current = false;
+          setSaveState({ status: 'error', error: errorMessage(error, 'Save failed') });
+          throw error;
+        } finally {
+          saveLoopRef.current = null;
+          setDirty(versionRef.current !== savedVersionRef.current);
         }
+      })();
+      saveLoopRef.current = loop;
+      return loop;
+    },
+    [sessionId, isCompleted]
+  );
+
+  const setNotes = useCallback(
+    (updater) => {
+      if (!loadedRef.current || isCompleted) return;
+      const next = typeof updater === 'function' ? updater(notesRef.current) : updater;
+      notesRef.current = next;
+      versionRef.current += 1;
+      setNotesState(next);
+      setDirty(true);
+      clearTimeout(timerRef.current);
+      timerRef.current = setTimeout(() => {
+        timerRef.current = null;
+        requestSave().catch((error) => console.error('PM notes autosave failed:', error));
+      }, AUTOSAVE_DELAY_MS);
+    },
+    [isCompleted, requestSave]
+  );
+
+  // UI-29: flush unsaved notes when the tab/page is left (tab switch unmounts
+  // this component; the request outlives it).
+  const requestSaveRef = useRef(requestSave);
+  useEffect(() => {
+    requestSaveRef.current = requestSave;
+  }, [requestSave]);
+  useEffect(
+    () => () => {
+      if (timerRef.current || versionRef.current !== savedVersionRef.current) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+        requestSaveRef.current({ keepalive: true }).catch((error) => console.error('PM notes save on leave failed:', error));
       }
-    } catch (error) {
-      console.log('No notes found or error loading:', error);
-    }
-  };
+    },
+    []
+  );
+
+  const hasPendingWork = dirty || saveState.status === 'saving';
+  const flush = useCallback(() => (hasPendingWork ? requestSave() : Promise.resolve()), [hasPendingWork, requestSave]);
+  useUnsavedChangesGuard(hasPendingWork && !isCompleted, {
+    message: 'PM notes could not be saved. Leave anyway and lose them?',
+    flush,
+  });
 
   const handleSave = async () => {
     if (isCompleted) {
-      setMessage({ text: 'Cannot save - session is completed', type: 'error' });
+      showMessage('Cannot save - session is completed', 'error');
       return;
     }
-
-    setSaving(true);
     try {
-      const result = await api.request(`/api/sessions/${sessionId}/pm-notes`, {
-        method: 'POST',
-        body: JSON.stringify(notes),
-      });
-
-      if (result.success) {
-        soundSystem.playSuccess();
-        setMessage({ text: 'PM Notes saved successfully', type: 'success' });
-        setTimeout(() => setMessage(null), 3000);
-      } else {
-        soundSystem.playError();
-        setMessage({ text: result.error || 'Error saving notes', type: 'error' });
-      }
+      await requestSave();
+      soundSystem.playSuccess();
+      showMessage('PM Notes saved successfully', 'success');
     } catch (error) {
       soundSystem.playError();
-      setMessage({ text: 'Error saving notes', type: 'error' });
-    } finally {
-      setSaving(false);
+      showMessage(`Error saving notes: ${errorMessage(error)}`, 'error');
     }
   };
 
-  const toggleTask = async (taskId) => {
-    if (isCompleted) return;
-    
-    const updated = notes.common_tasks.includes(taskId)
-      ? notes.common_tasks.filter((t) => t !== taskId)
-      : [...notes.common_tasks, taskId];
-    setNotes({ ...notes, common_tasks: updated });
-    
-    // Auto-save
-    await autoSaveNotes({ ...notes, common_tasks: updated });
+  const toggleTask = (taskId) => {
+    setNotes((prev) => ({
+      ...prev,
+      common_tasks: prev.common_tasks.includes(taskId)
+        ? prev.common_tasks.filter((t) => t !== taskId)
+        : [...prev.common_tasks, taskId],
+    }));
   };
 
-  const autoSaveNotes = async (notesToSave) => {
-    try {
-      await api.request(`/api/sessions/${sessionId}/pm-notes`, {
-        method: 'POST',
-        body: JSON.stringify(notesToSave),
-      });
-    } catch (error) {
-      console.error('Auto-save error:', error);
-    }
-  };
+  if (loadState === 'loading') {
+    return (
+      <div className="flex items-center justify-center h-32">
+        <div className="spinner h-10 w-10"></div>
+      </div>
+    );
+  }
+
+  if (loadState === 'error') {
+    return (
+      <div className="space-y-4">
+        <FlashMessage message={message} onDismiss={dismissMessage} className="" />
+        <button type="button" className="btn btn-primary" onClick={loadNotes}>
+          Retry
+        </button>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-6">
-      {/* Message */}
-      {message && (
-        <div
-          className={`px-4 py-3 rounded-lg ${
-            message.type === 'success'
-              ? 'bg-green-900/50 text-green-200 border border-green-500'
-              : message.type === 'error'
-              ? 'bg-red-900/50 text-red-200 border border-red-500'
-              : 'bg-blue-900/50 text-blue-200 border border-blue-500'
-          }`}
-        >
-          {message.text}
+      <FlashMessage message={message} onDismiss={dismissMessage} className="" />
+
+      {!isCompleted && (
+        <div className="text-sm" data-testid="pm-notes-save-state">
+          {saveState.status === 'saving' ? (
+            <span className="text-blue-300">💾 Saving…</span>
+          ) : saveState.status === 'error' ? (
+            <span className="text-red-300">❌ Not saved: {saveState.error}</span>
+          ) : dirty ? (
+            <span className="text-yellow-300">✏️ Unsaved changes</span>
+          ) : (
+            <span className="text-green-400">✅ All changes saved</span>
+          )}
         </div>
       )}
 
@@ -159,8 +252,10 @@ export default function PMNotes({ sessionId, isCompleted }) {
         <div className="card-body">
           <textarea
             value={notes.additional_work_notes}
-            onChange={(e) => setNotes({ ...notes, additional_work_notes: e.target.value })}
-            onBlur={() => autoSaveNotes(notes)}
+            onChange={(e) => {
+              const value = e.target.value;
+              setNotes((prev) => ({ ...prev, additional_work_notes: value }));
+            }}
             rows="6"
             disabled={isCompleted}
             className="form-textarea"
@@ -177,8 +272,10 @@ export default function PMNotes({ sessionId, isCompleted }) {
         <div className="card-body">
           <textarea
             value={notes.troubleshooting_notes}
-            onChange={(e) => setNotes({ ...notes, troubleshooting_notes: e.target.value })}
-            onBlur={() => autoSaveNotes(notes)}
+            onChange={(e) => {
+              const value = e.target.value;
+              setNotes((prev) => ({ ...prev, troubleshooting_notes: value }));
+            }}
             rows="6"
             disabled={isCompleted}
             className="form-textarea"
@@ -195,8 +292,10 @@ export default function PMNotes({ sessionId, isCompleted }) {
         <div className="card-body">
           <textarea
             value={notes.recommendations_notes}
-            onChange={(e) => setNotes({ ...notes, recommendations_notes: e.target.value })}
-            onBlur={() => autoSaveNotes(notes)}
+            onChange={(e) => {
+              const value = e.target.value;
+              setNotes((prev) => ({ ...prev, recommendations_notes: value }));
+            }}
             rows="6"
             disabled={isCompleted}
             className="form-textarea"
@@ -210,10 +309,10 @@ export default function PMNotes({ sessionId, isCompleted }) {
         <div className="flex justify-end">
           <button
             onClick={handleSave}
-            disabled={saving}
+            disabled={saveState.status === 'saving'}
             className="btn btn-success"
           >
-            {saving ? '💾 Saving...' : '💾 Save PM Notes'}
+            {saveState.status === 'saving' ? '💾 Saving...' : '💾 Save PM Notes'}
           </button>
         </div>
       )}

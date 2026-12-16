@@ -1,7 +1,10 @@
-import { useState, useEffect } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useParams, useNavigate, Link } from 'react-router-dom';
 import Layout from '../components/Layout';
-import api from '../services/api';
+import FlashMessage from '../components/FlashMessage';
+import api, { errorMessage } from '../services/api';
+import useFlash from '../hooks/useFlash';
+import { downloadBlob, safeFilename, today } from '../utils/download';
 import soundSystem from '../utils/sounds';
 import PMNotes from '../components/PMNotes';
 import NodeMaintenance from '../components/NodeMaintenance';
@@ -13,100 +16,77 @@ export default function SessionDetailFull() {
   const [session, setSession] = useState(null);
   const [customer, setCustomer] = useState(null);
   const [cabinets, setCabinets] = useState([]);
-  const [loading, setLoading] = useState(true);
+  const [loadState, setLoadState] = useState('loading'); // loading | loaded | notfound | error
+  const [loadError, setLoadError] = useState(null);
   const [activeTab, setActiveTab] = useState('cabinets');
   const [showNewCabinetModal, setShowNewCabinetModal] = useState(false);
   const [showBulkImportModal, setShowBulkImportModal] = useState(false);
-  const [showNewLocationModal, setShowNewLocationModal] = useState(false);
   const [showAddRackModal, setShowAddRackModal] = useState(false);
-  const [isRackType, setIsRackType] = useState(false);
-  const [message, setMessage] = useState(null);
+  const [message, showMessage, dismissMessage] = useFlash();
   const [searchTerm, setSearchTerm] = useState('');
   const [sortBy, setSortBy] = useState('location');
   const [locations, setLocations] = useState([]);
+  const [busy, setBusy] = useState(null); // 'pdf' | 'export-all' | null
+
+  const loadSessionData = useCallback(async () => {
+    try {
+      // The session endpoint already returns cabinets and locations.
+      const sessionData = await api.getSession(id);
+      setSession(sessionData);
+      setCabinets(Array.isArray(sessionData.cabinets) ? sessionData.cabinets : []);
+      setLocations(Array.isArray(sessionData.locations) ? sessionData.locations : []);
+      setLoadState('loaded');
+
+      if (sessionData.customer_id) {
+        try {
+          setCustomer(await api.getCustomer(sessionData.customer_id));
+        } catch (error) {
+          showMessage(`Could not load customer: ${errorMessage(error)}`, 'error');
+        }
+      }
+    } catch (error) {
+      if (error.status === 404) {
+        setLoadState('notfound');
+      } else {
+        setLoadError(errorMessage(error, 'Error loading session data'));
+        setLoadState('error');
+      }
+    }
+  }, [id, showMessage]);
 
   useEffect(() => {
     loadSessionData();
-  }, [id]);
+  }, [loadSessionData]);
 
-  const loadSessionData = async () => {
-    try {
-      // The session endpoint already returns cabinets!
-      const sessionData = await api.getSession(id);
-      setSession(sessionData);
-      setCabinets(sessionData.cabinets || []);
-      setLocations(sessionData.locations || []);
-      
-      if (sessionData.customer_id) {
-        const customerData = await api.getCustomer(sessionData.customer_id);
-        setCustomer(customerData);
-      }
-    } catch (error) {
-      console.error('Error loading session:', error);
-      showMessage('Error loading session data', 'error');
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const showMessage = (text, type = 'info') => {
-    setMessage({ text, type });
-    setTimeout(() => setMessage(null), 5000);
-  };
-
-  const handleCreateCabinet = async (e) => {
+  const createCabinetOrRack = async (e, cabinetType) => {
     e.preventDefault();
-    const formData = new FormData(e.target);
+    const form = e.target;
+    const fields = Object.fromEntries(new FormData(form));
+    const label = cabinetType === 'rack' ? 'Rack' : 'Cabinet';
     const data = {
-      ...Object.fromEntries(formData),
       pm_session_id: id,
-      cabinet_type: 'cabinet', // Explicitly set type
+      cabinet_name: fields.cabinet_name,
+      cabinet_date: fields.cabinet_date,
+      cabinet_type: cabinetType,
+      location_id: fields.location_id ? fields.location_id : null,
     };
 
     try {
-      const result = await api.createCabinet(data);
-      if (result.success) {
-        soundSystem.playSuccess();
-        setShowNewCabinetModal(false);
-        loadSessionData();
-        showMessage('Cabinet created successfully', 'success');
-        e.target.reset();
-      } else {
-        soundSystem.playError();
-        showMessage(result.error || 'Error creating cabinet', 'error');
-      }
+      await api.createCabinet(data);
+      soundSystem.playSuccess();
+      if (cabinetType === 'rack') setShowAddRackModal(false);
+      else setShowNewCabinetModal(false);
+      loadSessionData();
+      showMessage(`${label} created successfully`, 'success');
+      form.reset();
     } catch (error) {
       soundSystem.playError();
-      showMessage('Error creating cabinet', 'error');
+      showMessage(`Error creating ${label.toLowerCase()}: ${errorMessage(error)}`, 'error');
     }
   };
 
-  const handleCreateRack = async (e) => {
-    e.preventDefault();
-    const formData = new FormData(e.target);
-    const data = {
-      ...Object.fromEntries(formData),
-      pm_session_id: id,
-      cabinet_type: 'rack', // Set as rack type
-    };
-
-    try {
-      const result = await api.createCabinet(data);
-      if (result.success) {
-        soundSystem.playSuccess();
-        setShowAddRackModal(false);
-        loadSessionData();
-        showMessage('Rack created successfully', 'success');
-        e.target.reset();
-      } else {
-        soundSystem.playError();
-        showMessage(result.error || 'Error creating rack', 'error');
-      }
-    } catch (error) {
-      soundSystem.playError();
-      showMessage('Error creating rack', 'error');
-    }
-  };
+  const handleCreateCabinet = (e) => createCabinetOrRack(e, 'cabinet');
+  const handleCreateRack = (e) => createCabinetOrRack(e, 'rack');
 
   const handleBulkImport = async (e) => {
     e.preventDefault();
@@ -121,60 +101,47 @@ export default function SessionDetailFull() {
       return;
     }
 
-    try {
-      let successCount = 0;
-      let errorCount = 0;
-
-      for (const cabinetName of cabinetNames) {
-        try {
-          const result = await api.createCabinet({
-            pm_session_id: id,
-            cabinet_name: cabinetName,
-            cabinet_date: new Date().toISOString().split('T')[0],
-          });
-          if (result.success) {
-            successCount++;
-          } else {
-            errorCount++;
-          }
-        } catch (error) {
-          errorCount++;
-        }
+    let successCount = 0;
+    const failures = [];
+    for (const cabinetName of cabinetNames) {
+      try {
+        await api.createCabinet({
+          pm_session_id: id,
+          cabinet_name: cabinetName,
+          cabinet_type: 'cabinet',
+          cabinet_date: today(),
+        });
+        successCount++;
+      } catch (error) {
+        failures.push(`${cabinetName}: ${errorMessage(error)}`);
       }
+    }
 
-      setShowBulkImportModal(false);
-      loadSessionData();
+    setShowBulkImportModal(false);
+    loadSessionData();
 
-      if (errorCount === 0) {
-        soundSystem.playSuccess();
-        showMessage(`Successfully imported ${successCount} cabinets`, 'success');
-      } else {
-        soundSystem.playError();
-        showMessage(`Imported ${successCount} cabinets, ${errorCount} failed`, 'info');
-      }
-    } catch (error) {
+    if (failures.length === 0) {
+      soundSystem.playSuccess();
+      showMessage(`Successfully imported ${successCount} cabinets`, 'success');
+    } else {
       soundSystem.playError();
-      showMessage('Error importing cabinets', 'error');
+      showMessage(`Imported ${successCount} cabinets, ${failures.length} failed:\n${failures.join('\n')}`, 'error');
     }
   };
 
   const handleGeneratePDF = async () => {
+    setBusy('pdf');
     try {
-      showMessage('Generating PDF report...', 'info');
-      const result = await api.generateSessionPDF(id);
-      if (result.success) {
-        soundSystem.playSuccess();
-        showMessage('PDF generated successfully!', 'success');
-        if (result.pdfUrl) {
-          window.open(result.pdfUrl, '_blank');
-        }
-      } else {
-        soundSystem.playError();
-        showMessage(result.error || 'Error generating PDF', 'error');
-      }
+      showMessage('Generating PDF report... this can take a minute', 'info', { persist: true });
+      const { blob, filename } = await api.generateSessionPDF(id);
+      downloadBlob(blob, filename || `${safeFilename(session?.session_name, 'session')}-Complete-PM-Report.pdf`);
+      soundSystem.playSuccess();
+      showMessage('PDF generated and downloaded', 'success');
     } catch (error) {
       soundSystem.playError();
-      showMessage('Error generating PDF', 'error');
+      showMessage(`Error generating PDF: ${errorMessage(error)}`, 'error');
+    } finally {
+      setBusy(null);
     }
   };
 
@@ -184,70 +151,86 @@ export default function SessionDetailFull() {
       return;
     }
 
-    try {
-      showMessage(`Generating ${cabinets.length} PDF reports...`, 'info');
-      let successCount = 0;
-      
-      for (const cabinet of cabinets) {
-        try {
-          const result = await api.generateCabinetPDF(cabinet.id);
-          if (result.success) successCount++;
-        } catch (error) {
-          console.error('Error generating PDF for cabinet:', cabinet.cabinet_name);
-        }
+    setBusy('export-all');
+    let successCount = 0;
+    const failures = [];
+    for (const [i, cabinet] of cabinets.entries()) {
+      showMessage(`Generating PDF ${i + 1} of ${cabinets.length} (${cabinet.cabinet_name})...`, 'info', { persist: true });
+      try {
+        const { blob, filename } = await api.generateCabinetPDF(cabinet.id);
+        downloadBlob(blob, filename || `cabinet-pm-${safeFilename(cabinet.cabinet_name, 'cabinet')}-${today()}.pdf`);
+        successCount++;
+      } catch (error) {
+        failures.push(`${cabinet.cabinet_name}: ${errorMessage(error)}`);
       }
+    }
+    setBusy(null);
 
+    if (failures.length === 0) {
       soundSystem.playSuccess();
-      showMessage(`Successfully generated ${successCount} PDFs!`, 'success');
-    } catch (error) {
+      showMessage(`Downloaded ${successCount} PDF${successCount !== 1 ? 's' : ''}`, 'success');
+    } else {
       soundSystem.playError();
-      showMessage('Error exporting PDFs', 'error');
+      showMessage(
+        `Downloaded ${successCount} of ${cabinets.length} PDFs. Failed:\n${failures.join('\n')}`,
+        'error'
+      );
     }
   };
 
   const handleAddLocation = async () => {
     const locationName = prompt('Enter location name:');
-    if (!locationName) return;
+    if (!locationName || !locationName.trim()) return;
 
     try {
-      const result = await api.request(`/api/sessions/${id}/locations`, {
-        method: 'POST',
-        body: JSON.stringify({ location_name: locationName }),
-      });
-
-      if (result.success) {
-        soundSystem.playSuccess();
-        loadSessionData();
-        showMessage('Location added successfully', 'success');
-      } else {
-        soundSystem.playError();
-        showMessage(result.error || 'Error adding location', 'error');
-      }
+      await api.addLocation(id, locationName.trim());
+      soundSystem.playSuccess();
+      loadSessionData();
+      showMessage('Location added successfully', 'success');
     } catch (error) {
       soundSystem.playError();
-      showMessage('Error adding location', 'error');
+      showMessage(`Error adding location: ${errorMessage(error)}`, 'error');
     }
   };
 
-  const handleDeleteCabinet = async (cabinetId) => {
-    if (!confirm('Delete this cabinet? All associated data will be lost.')) {
+  const handleDeleteCabinet = async (cabinet) => {
+    if (!confirm(`Delete "${cabinet.cabinet_name}"? All of its inspection data will be lost.`)) {
       return;
     }
 
     try {
-      const result = await api.deleteCabinet(cabinetId);
-      if (result.success) {
-        loadSessionData();
-        showMessage('Cabinet deleted successfully', 'success');
-      } else {
-        showMessage(result.error || 'Error deleting cabinet', 'error');
-      }
+      await api.deleteCabinet(cabinet.id);
+      loadSessionData();
+      showMessage('Cabinet deleted successfully', 'success');
     } catch (error) {
-      showMessage('Error deleting cabinet', 'error');
+      showMessage(`Error deleting cabinet: ${errorMessage(error)}`, 'error');
     }
   };
 
-  if (loading) {
+  const locationName = (cabinet) => {
+    if (cabinet.location_name) return cabinet.location_name;
+    if (cabinet.location_id == null || cabinet.location_id === '') return null;
+    const loc = locations.find((l) => String(l.id) === String(cabinet.location_id));
+    return loc ? loc.location_name : null;
+  };
+
+  const term = searchTerm.toLowerCase();
+  const visibleCabinets = cabinets
+    .filter((c) => String(c.cabinet_name || '').toLowerCase().includes(term))
+    .sort((a, b) => {
+      if (sortBy === 'location') {
+        return (locationName(a) || '~').localeCompare(locationName(b) || '~') ||
+          String(a.cabinet_name || '').localeCompare(String(b.cabinet_name || ''));
+      }
+      if (sortBy === 'date') return String(b.cabinet_date || '').localeCompare(String(a.cabinet_date || ''));
+      if (sortBy === 'status') return String(a.status || '').localeCompare(String(b.status || ''));
+      if (sortBy === 'created') return String(a.created_at || '').localeCompare(String(b.created_at || ''));
+      return 0;
+    });
+
+  const isCompleted = session?.status === 'completed';
+
+  if (loadState === 'loading') {
     return (
       <Layout>
         <div className="flex items-center justify-center h-64">
@@ -257,14 +240,25 @@ export default function SessionDetailFull() {
     );
   }
 
-  if (!session) {
+  if (loadState !== 'loaded' || !session) {
     return (
       <Layout>
         <div className="text-center py-12">
-          <p className="text-gray-400">Session not found</p>
-          <Link to="/sessions" className="btn btn-primary mt-4">
-            Back to Sessions
-          </Link>
+          <div className="text-5xl mb-4">{loadState === 'notfound' ? '🔍' : '⚠️'}</div>
+          <p className="text-gray-300 text-lg">
+            {loadState === 'notfound' ? 'PM session not found' : 'Could not load this PM session'}
+          </p>
+          {loadError && <p className="text-red-300 mt-2">{loadError}</p>}
+          <div className="flex gap-3 justify-center mt-4">
+            {loadState === 'error' && (
+              <button onClick={loadSessionData} className="btn btn-primary">
+                Retry
+              </button>
+            )}
+            <Link to="/sessions" className="btn btn-secondary">
+              Back to Sessions
+            </Link>
+          </div>
         </div>
       </Layout>
     );
@@ -299,24 +293,33 @@ export default function SessionDetailFull() {
         <div className="flex gap-2 flex-wrap">
           {activeTab === 'cabinets' && (
             <>
-              <button onClick={handleGeneratePDF} className="btn btn-warning">
-                📄 Export PDF
+              <button onClick={handleGeneratePDF} disabled={Boolean(busy)} className="btn btn-warning">
+                {busy === 'pdf' ? '⏳ Generating…' : '📄 Export PDF'}
               </button>
-              <button onClick={handleExportAllPDFs} className="btn btn-warning" title="Export all cabinets as PDFs">
-                📄 Export All
+              <button
+                onClick={handleExportAllPDFs}
+                disabled={Boolean(busy)}
+                className="btn btn-warning"
+                title="Download one PDF per cabinet"
+              >
+                {busy === 'export-all' ? '⏳ Exporting…' : '📄 Export All'}
               </button>
-              <button onClick={() => setShowBulkImportModal(true)} className="btn btn-success">
-                📤 Bulk Import
-              </button>
-              <button onClick={() => setShowNewCabinetModal(true)} className="btn btn-primary">
-                📦 Add Cabinet
-              </button>
-              <button onClick={() => setShowAddRackModal(true)} className="btn btn-primary">
-                🗄️ Add Rack
-              </button>
-              <button onClick={handleAddLocation} className="btn btn-secondary">
-                📍 Add Location
-              </button>
+              {!isCompleted && (
+                <>
+                  <button onClick={() => setShowBulkImportModal(true)} className="btn btn-success">
+                    📤 Bulk Import
+                  </button>
+                  <button onClick={() => setShowNewCabinetModal(true)} className="btn btn-primary">
+                    📦 Add Cabinet
+                  </button>
+                  <button onClick={() => setShowAddRackModal(true)} className="btn btn-primary">
+                    🗄️ Add Rack
+                  </button>
+                  <button onClick={handleAddLocation} className="btn btn-secondary">
+                    📍 Add Location
+                  </button>
+                </>
+              )}
             </>
           )}
           {customer && (
@@ -327,20 +330,7 @@ export default function SessionDetailFull() {
         </div>
       </div>
 
-      {/* Message */}
-      {message && (
-        <div
-          className={`mb-6 px-4 py-3 rounded-lg ${
-            message.type === 'success'
-              ? 'bg-green-900/50 text-green-200 border border-green-500'
-              : message.type === 'error'
-              ? 'bg-red-900/50 text-red-200 border border-red-500'
-              : 'bg-blue-900/50 text-blue-200 border border-blue-500'
-          }`}
-        >
-          {message.text}
-        </div>
-      )}
+      <FlashMessage message={message} onDismiss={dismissMessage} />
 
       {/* Session Stats */}
       <div className="grid grid-cols-1 md:grid-cols-4 gap-6 mb-8">
@@ -460,7 +450,9 @@ export default function SessionDetailFull() {
 
           {/* Cabinets Grid */}
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-          {cabinets.length === 0 ? (
+          {visibleCabinets.length === 0 && cabinets.length > 0 ? (
+            <div className="col-span-full text-center text-gray-400 py-8">No cabinets match your search.</div>
+          ) : cabinets.length === 0 ? (
             <div className="col-span-full card">
               <div className="card-body text-center py-12">
                 <div className="text-6xl mb-4">🗄️</div>
@@ -482,7 +474,7 @@ export default function SessionDetailFull() {
               </div>
             </div>
           ) : (
-            cabinets.map((cabinet) => (
+            visibleCabinets.map((cabinet) => (
               <div
                 key={cabinet.id}
                 className="card hover:border-blue-500/50 transition-all group"
@@ -494,14 +486,15 @@ export default function SessionDetailFull() {
                   <div className="space-y-3 mb-4">
                     <div className="flex items-center text-sm text-gray-400">
                       <span className="mr-2">📅</span>
-                      {new Date(cabinet.cabinet_date).toLocaleDateString()}
+                      {cabinet.cabinet_date ? new Date(cabinet.cabinet_date).toLocaleDateString() : 'No date'}
                     </div>
-                    {cabinet.location && (
+                    {locationName(cabinet) && (
                       <div className="flex items-center text-sm text-gray-400">
                         <span className="mr-2">📍</span>
-                        {cabinet.location}
+                        {locationName(cabinet)}
                       </div>
                     )}
+                    {cabinet.cabinet_type === 'rack' && <span className="badge badge-blue text-xs mr-2">RACK</span>}
                     <div>
                       <span
                         className={`badge ${
@@ -520,13 +513,15 @@ export default function SessionDetailFull() {
                     >
                       🔍 Inspect
                     </Link>
-                    <button
-                      onClick={() => handleDeleteCabinet(cabinet.id)}
-                      className="btn btn-danger text-sm py-2"
-                      title="Delete Cabinet"
-                    >
-                      🗑️
-                    </button>
+                    {!isCompleted && (
+                      <button
+                        onClick={() => handleDeleteCabinet(cabinet)}
+                        className="btn btn-danger text-sm py-2"
+                        title="Delete Cabinet"
+                      >
+                        🗑️
+                      </button>
+                    )}
                   </div>
                 </div>
               </div>
@@ -593,12 +588,17 @@ export default function SessionDetailFull() {
                 </div>
                 <div>
                   <label className="form-label">Location (Optional)</label>
-                  <input
-                    type="text"
-                    name="location"
-                    placeholder="Specific location within facility"
-                    className="form-input"
-                  />
+                  <select name="location_id" className="form-select">
+                    <option value="">Unassigned</option>
+                    {locations.map((loc) => (
+                      <option key={loc.id} value={loc.id}>
+                        {loc.location_name}
+                      </option>
+                    ))}
+                  </select>
+                  {locations.length === 0 && (
+                    <p className="text-xs text-gray-500 mt-1">Use “📍 Add Location” to create locations for this session.</p>
+                  )}
                 </div>
               </div>
               <div className="px-6 py-4 border-t border-gray-700 flex justify-end gap-3">
