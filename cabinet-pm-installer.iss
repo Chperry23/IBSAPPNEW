@@ -61,14 +61,15 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Name: "quicklaunchicon"; Description: "{cm:CreateQuickLaunchIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked; OnlyBelowVersion: 0,6.1
 
 [Files]
-; Main executable
-Source: "dist\CabinetPM-v{#MyAppVersion}\cabinet-pm-tablet.exe"; DestDir: "{app}"; Flags: ignoreversion
+; Main executable (built by `npm run build:frontend && npm run build`, which writes
+; cabinet-pm-tablet.exe to the repo root; the React UI is embedded in the exe)
+Source: "cabinet-pm-tablet.exe"; DestDir: "{app}"; Flags: ignoreversion
 
-; Configuration and documentation
-Source: "dist\CabinetPM-v{#MyAppVersion}\config.json"; DestDir: "{app}"; Flags: ignoreversion
-Source: "dist\CabinetPM-v{#MyAppVersion}\README.txt"; DestDir: "{app}"; Flags: ignoreversion isreadme
-Source: "dist\CabinetPM-v{#MyAppVersion}\LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
-Source: "dist\CabinetPM-v{#MyAppVersion}\CHECKSUMS.txt"; DestDir: "{app}"; Flags: ignoreversion
+; Configuration (kept on upgrade; the MongoDB page below rewrites mongodbUri) and documentation
+Source: "installer\config.json"; DestDir: "{app}"; Flags: onlyifdoesntexist uninsneveruninstall
+Source: "installer\README.txt"; DestDir: "{app}"; Flags: ignoreversion isreadme
+Source: "installer\LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "installer\START_CABINET_PM.bat"; DestDir: "{app}"; Flags: ignoreversion
 
 [Dirs]
 ; Create data directory for user databases
@@ -200,9 +201,7 @@ begin
       'Setup has finished installing ' + ExpandConstant('{#MyAppName}') + ' on your computer.' + #13#10#13#10 +
       'MongoDB Server: ' + MongoDBIPPage.Values[0] + #13#10 +
       'Device ID: ' + GeneratedDeviceID + #13#10#13#10 +
-      'Default Login:' + #13#10 +
-      '  Username: admin' + #13#10 +
-      '  Password: cabinet123' + #13#10#13#10 +
+      'Sign in with the admin account and change its password after the first login.' + #13#10#13#10 +
       'Access the application at: http://localhost:3000' + #13#10#13#10 +
       'Click Finish to exit Setup.';
   end;
