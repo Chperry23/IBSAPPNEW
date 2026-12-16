@@ -1985,39 +1985,7 @@ app.post('/api/customers/bulk-import', requireAuth, async (req, res) => {
   }
 });
 
-// Delete cabinet
-app.delete('/api/cabinets/:cabinetId', requireAuth, async (req, res) => {
-  const cabinetId = req.params.cabinetId;
-  
-  try {
-    // Check if cabinet exists and get session info
-    const cabinet = await db.prepare('SELECT pm_session_id FROM cabinets WHERE id = ?').get([cabinetId]);
-    
-    if (!cabinet) {
-      return res.status(404).json({ error: 'Cabinet not found' });
-    }
-    
-    // Check if session is completed
-    if (await isSessionCompleted(cabinet.pm_session_id)) {
-      return res.status(403).json({ 
-        error: 'Cannot delete cabinet - PM session is completed',
-        message: 'This PM session has been completed and cannot be modified.'
-      });
-    }
-    
-    // Delete the cabinet
-    const result = await db.prepare('DELETE FROM cabinets WHERE id = ?').run([cabinetId]);
-    
-    if (result.changes === 0) {
-      return res.status(404).json({ error: 'Cabinet not found' });
-    }
-    
-    res.json({ success: true, message: 'Cabinet deleted successfully' });
-  } catch (error) {
-    console.error('Delete cabinet error:', error);
-    res.status(500).json({ error: 'Database error' });
-  }
-});
+// (DEAD-05: a second, unreachable DELETE /api/cabinets/:cabinetId handler was removed here; the one above handles it.)
 
 // Cabinet Location Management API Endpoints
 
