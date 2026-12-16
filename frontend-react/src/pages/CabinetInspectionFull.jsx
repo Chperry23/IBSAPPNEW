@@ -586,6 +586,10 @@ export default function CabinetInspectionFull() {
   // Calculate section status
   const getSectionStatus = (section) => {
     switch (section) {
+      case 'info':
+        return formData.cabinet_name.trim() && formData.cabinet_date
+          ? { text: 'Complete', class: 'complete' }
+          : { text: 'Missing name/date', class: 'partial' };
       case 'power_supplies':
         return formData.power_supplies.length > 0
           ? { text: `${formData.power_supplies.length} Supplies`, class: 'complete' }

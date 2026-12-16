@@ -1,5 +1,6 @@
 import { Navigate, useLocation } from 'react-router-dom';
 import { useAuth } from '../contexts/useAuth';
+import { isSessionExpired } from '../services/authState';
 
 export default function ProtectedRoute({ children }) {
   const { user, loading } = useAuth();
@@ -15,7 +16,8 @@ export default function ProtectedRoute({ children }) {
 
   if (!user) {
     const next = location.pathname + location.search;
-    return <Navigate to={`/?next=${encodeURIComponent(next)}`} replace />;
+    const expired = isSessionExpired() ? 'expired=1&' : '';
+    return <Navigate to={`/?${expired}next=${encodeURIComponent(next)}`} replace />;
   }
 
   return children;
