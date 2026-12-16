@@ -939,117 +939,216 @@ app.post('/logout', (req, res) => {
 
 // API Routes
 
+// ---------------------------------------------------------------------------
+// Route helpers (Team C, server routes). See backend/services/route-helpers.js.
+// Conventions used by every handler below:
+//   - reads of user data filter (deleted IS NULL OR deleted = 0)
+//   - deletes are soft, through softDeleteCascade() (sync tombstones)
+//   - a completed session is read-only: writes to its data return 423
+//   - 400 invalid input, 404 missing parent/row, 409 duplicate
+//   - inserts set uuid, updates set updated_at (ISO-8601 UTC); no REPLACE-style upserts (ids and uuids stay)
+// ---------------------------------------------------------------------------
+const R = require('./backend/services/route-helpers');
+const { softDeleteCascade } = require('./backend/services/sync-schema');
+const pdfRenderer = R.createPdfRenderer({ puppeteer, findChrome });
+const PDF_MARGINS = { top: '0.5in', bottom: '0.5in', left: '0.5in', right: '0.5in' };
+
+// Columns the routes rely on, added once if the schema lacks them (idempotent).
+app.use('/api', (req, res, next) => {
+  R.ensureRouteColumns(db).then(() => next(), (err) => {
+    console.error('ensureRouteColumns failed:', err);
+    res.status(500).json({ error: 'Database schema error' });
+  });
+});
+
+function parseJsonField(value, fallback) {
+  if (value === null || value === undefined || value === '') return fallback;
+  if (typeof value !== 'string') return value;
+  try {
+    const parsed = JSON.parse(value);
+    return parsed === null ? fallback : parsed;
+  } catch (e) {
+    return fallback;
+  }
+}
+
+// Cabinet row -> API shape. Comments live in inspection.comments (what the PDF
+// and the legacy UI read); they are also exposed top-level for the React page (UI-02).
+function parseCabinetRow(row) {
+  const inspection = parseJsonField(row.inspection_data, {}) || {};
+  return {
+    ...row,
+    power_supplies: parseJsonField(row.power_supplies, []),
+    distribution_blocks: parseJsonField(row.distribution_blocks, []),
+    diodes: parseJsonField(row.diodes, []),
+    network_equipment: parseJsonField(row.network_equipment, []),
+    controllers: parseJsonField(row.controllers, []),
+    workstations: parseJsonField(row.workstations, []),
+    inspection,
+    comments: typeof inspection.comments === 'string' ? inspection.comments : '',
+  };
+}
+
+// PERF-09: node details for all controllers of all given cabinets in one query.
+async function enrichControllers(controllerLists) {
+  const ids = [...new Set(controllerLists.flat()
+    .map((c) => (c ? c.node_id : undefined))
+    .filter((id) => id !== undefined && id !== null && id !== ''))];
+  if (!ids.length) return;
+  const rows = await R.all(db, `SELECT id, node_name, model, serial, firmware, node_type FROM nodes WHERE id IN (${ids.map(() => '?').join(',')})`, ids);
+  const byId = new Map(rows.map((r) => [String(r.id), r]));
+  for (const list of controllerLists) {
+    for (let i = 0; i < list.length; i++) {
+      const c = list[i];
+      const n = c && byId.get(String(c.node_id));
+      if (n) list[i] = { ...c, node_name: n.node_name, model: n.model, serial: n.serial, firmware: n.firmware, node_type: n.node_type };
+    }
+  }
+}
+
+// Live cabinet with the status of its (live) session.
+function getLiveCabinet(cabinetId) {
+  return R.get(db, `
+    SELECT c.*, s.status AS session_status, s.customer_id AS session_customer_id
+    FROM cabinets c
+    JOIN sessions s ON s.id = c.pm_session_id
+    WHERE c.id = ? AND COALESCE(c.deleted, 0) = 0 AND COALESCE(s.deleted, 0) = 0
+  `, [cabinetId]);
+}
+
+// location_id from a request body: undefined = not sent, null = unassign, else a
+// live location of the given session (400 otherwise).
+async function resolveLocationId(sessionId, body) {
+  if (!R.has(body, 'location_id')) return undefined;
+  const v = body.location_id;
+  if (v === null || v === '') return null;
+  const loc = await R.get(db, `SELECT id FROM cabinet_names WHERE id = ? AND session_id = ? AND COALESCE(deleted, 0) = 0`, [String(v), sessionId]);
+  if (!loc) throw R.badRequest('location_id does not refer to a location of this session');
+  return loc.id;
+}
+
+// Creates a location, or revives a soft-deleted one with the same name (keeps id/uuid).
+// Returns { id, existed } where existed=true means a live location already had that name.
+async function upsertLocation(sessionId, name, description) {
+  const now = R.nowIso();
+  const r = await R.run(db, `
+    INSERT INTO cabinet_names (id, session_id, location_name, description, sort_order, uuid, synced, deleted, created_at, updated_at)
+    VALUES (?, ?, ?, ?, 0, ?, 0, 0, ?, ?)
+    ON CONFLICT(session_id, location_name) DO UPDATE SET
+      ${R.reviveSet('cabinet_names')}, synced = 0, description = excluded.description, updated_at = excluded.updated_at
+    WHERE COALESCE(cabinet_names.deleted, 0) = 1
+  `, [uuidv4(), sessionId, name, description || '', R.newUuid(), now, now]);
+  const row = await R.get(db, 'SELECT id FROM cabinet_names WHERE session_id = ? AND location_name = ?', [sessionId, name]);
+  return { id: row && row.id, existed: r.changes === 0 };
+}
+
+const CUSTOMER_FIELDS = ['name', 'location', 'contact_info', 'contact_person', 'email', 'phone', 'address'];
+const optText = (v) => (v === null || v === undefined ? null : String(v).trim());
+
+async function getLiveCustomer(customerId) {
+  return R.get(db, `SELECT * FROM customers WHERE id = ? AND COALESCE(deleted, 0) = 0`, [customerId]);
+}
+
+// For GET routes under /api/sessions/:sessionId and /api/customers/:customerId:
+// unknown or deleted parent -> 404 (instead of an empty list that hides typos/deletes).
+async function require404Session(sessionId) {
+  const s = await R.getLiveSession(db, sessionId);
+  if (!s) throw R.notFound('Session not found');
+  return s;
+}
+async function require404Customer(customerId) {
+  const c = await getLiveCustomer(customerId);
+  if (!c) throw R.notFound('Customer not found');
+  return c;
+}
+
 // Get all customers
 app.get('/api/customers', requireAuth, async (req, res) => {
   try {
-    const customers = await db.prepare('SELECT * FROM customers ORDER BY name').all([]);
-    res.json(customers);
+    res.json(await R.all(db, `SELECT * FROM customers WHERE COALESCE(deleted, 0) = 0 ORDER BY name`));
   } catch (error) {
-    console.error('Get customers error:', error);
-    res.status(500).json({ error: 'Database error' });
+    R.sendError(res, error, 'Get customers error');
   }
 });
 
 // NEW: Efficient endpoint to get all customers with session counts
 app.get('/api/customers/with-counts', requireAuth, async (req, res) => {
   try {
-    // Get all customers with session counts in one efficient query (exclude deleted sessions)
-    const customersWithCounts = await db.prepare(`
-      SELECT c.*, 
+    // Customers with session counts in one query (deleted customers/sessions excluded)
+    const customersWithCounts = await R.all(db, `
+      SELECT c.*,
              COUNT(s.id) as session_count,
              COUNT(CASE WHEN s.status != 'completed' THEN 1 END) as active_sessions
       FROM customers c
-      LEFT JOIN sessions s ON c.id = s.customer_id AND (s.deleted IS NULL OR s.deleted = 0)
-      GROUP BY c.id, c.name, c.location, c.contact_info, c.created_at, c.updated_at
+      LEFT JOIN sessions s ON c.id = s.customer_id AND COALESCE(s.deleted, 0) = 0
+      WHERE COALESCE(c.deleted, 0) = 0
+      GROUP BY c.id
       ORDER BY c.name
-    `).all([]);
-    
+    `);
     res.json(customersWithCounts);
   } catch (error) {
-    console.error('Get customers with counts error:', error);
-    res.status(500).json({ error: 'Database error' });
+    R.sendError(res, error, 'Get customers with counts error');
   }
 });
 
 // Get individual customer
 app.get('/api/customers/:customerId', requireAuth, async (req, res) => {
-  const customerId = parseInt(req.params.customerId);
-  
   try {
-    const customer = await db.prepare('SELECT * FROM customers WHERE id = ?').get([customerId]);
-    
-    if (!customer) {
-      return res.status(404).json({ error: 'Customer not found' });
-    }
-    
+    const customer = await getLiveCustomer(parseInt(req.params.customerId, 10));
+    if (!customer) return res.status(404).json({ error: 'Customer not found' });
     res.json(customer);
   } catch (error) {
-    console.error('Get customer error:', error);
-    res.status(500).json({ error: 'Database error' });
+    R.sendError(res, error, 'Get customer error');
   }
 });
 
 // Create customer
 app.post('/api/customers', requireAuth, async (req, res) => {
-  const { name, location, contact_info } = req.body;
-  
   try {
-    const result = await db.prepare('INSERT INTO customers (name, location, contact_info) VALUES (?, ?, ?)').run([name, location, contact_info]);
-    
-    const customer = {
-      id: result.lastInsertRowid,
-      name,
-      location,
-      contact_info,
-      created_at: new Date().toISOString()
-    };
-    
+    const body = req.body || {};
+    const name = R.requireString(body, 'name', 'Customer name');
+    const now = R.nowIso();
+    const values = CUSTOMER_FIELDS.map((f) => (f === 'name' ? name : optText(body[f])));
+    const result = await R.run(db, `
+      INSERT INTO customers (${CUSTOMER_FIELDS.join(', ')}, uuid, synced, deleted, created_at, updated_at)
+      VALUES (${CUSTOMER_FIELDS.map(() => '?').join(', ')}, ?, 0, 0, ?, ?)
+    `, [...values, R.newUuid(), now, now]);
+    const customer = await R.get(db, 'SELECT * FROM customers WHERE id = ?', [result.lastID]);
     res.json({ success: true, customer });
   } catch (error) {
-    console.error('Create customer error:', error);
-    res.status(500).json({ error: 'Database error' });
+    R.sendError(res, error, 'Create customer error');
   }
 });
 
 // Update customer
 app.put('/api/customers/:customerId', requireAuth, async (req, res) => {
-  const customerId = parseInt(req.params.customerId);
-  const { name, location, contact_info } = req.body;
-  
+  const customerId = parseInt(req.params.customerId, 10);
   try {
-    const result = await db.prepare('UPDATE customers SET name = ?, location = ?, contact_info = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run([name, location, contact_info, customerId]);
-    
-    if (result.changes === 0) {
-      return res.status(404).json({ error: 'Customer not found' });
-    }
-    
-    res.json({ success: true });
+    const body = req.body || {};
+    if (!(await getLiveCustomer(customerId))) return res.status(404).json({ error: 'Customer not found' });
+    if (R.has(body, 'name')) R.requireString(body, 'name', 'Customer name');
+    // API-11: only the fields that were sent are changed
+    const fields = {};
+    for (const f of CUSTOMER_FIELDS) fields[f] = optText;
+    const { sets, params } = R.buildPartialSet(body, fields);
+    if (!sets.length) return res.status(400).json({ error: 'No fields to update' });
+    await R.run(db, `UPDATE customers SET ${sets.join(', ')}, synced = 0, updated_at = ? WHERE id = ?`, [...params, R.nowIso(), customerId]);
+    res.json({ success: true, customer: await getLiveCustomer(customerId) });
   } catch (error) {
-    console.error('Update customer error:', error);
-    res.status(500).json({ error: 'Database error' });
+    R.sendError(res, error, 'Update customer error');
   }
 });
 
 // Delete customer
 app.delete('/api/customers/:customerId', requireAuth, async (req, res) => {
-  const customerId = parseInt(req.params.customerId);
-  
+  const customerId = parseInt(req.params.customerId, 10);
   try {
-    // Delete all related records first due to foreign key constraints
-    // Delete in proper order: cabinets -> sessions -> nodes -> customer
-    await db.prepare('DELETE FROM cabinets WHERE pm_session_id IN (SELECT id FROM sessions WHERE customer_id = ?)').run([customerId]);
-    await db.prepare('DELETE FROM sessions WHERE customer_id = ?').run([customerId]);
-    await db.prepare('DELETE FROM nodes WHERE customer_id = ?').run([customerId]);
-    const result = await db.prepare('DELETE FROM customers WHERE id = ?').run([customerId]);
-    
-    if (result.changes === 0) {
-      return res.status(404).json({ error: 'Customer not found' });
-    }
-    
-    res.json({ success: true });
+    // API-06: soft delete of the customer, its sessions (and all their data) and its nodes
+    const result = await softDeleteCascade(db, 'customers', customerId);
+    if (!result.deleted.customers) return res.status(404).json({ error: 'Customer not found' });
+    res.json({ success: true, deleted: result.deleted });
   } catch (error) {
-    console.error('Delete customer error:', error);
-    res.status(500).json({ error: 'Database error' });
+    R.sendError(res, error, 'Delete customer error');
   }
 });
 
@@ -1058,6 +1157,7 @@ app.get('/api/customers/:customerId/sessions', requireAuth, async (req, res) => 
   const customerId = parseInt(req.params.customerId);
   
   try {
+    await require404Customer(customerId);
     // Get sessions with user info and cabinet count (exclude deleted)
     const customerSessions = await db.prepare(`
       SELECT s.*, u.username,
@@ -1070,8 +1170,7 @@ app.get('/api/customers/:customerId/sessions', requireAuth, async (req, res) => 
     
     res.json(customerSessions);
   } catch (error) {
-    console.error('Get customer sessions error:', error);
-    res.status(500).json({ error: 'Database error' });
+    R.sendError(res, error, 'Get customer sessions error');
   }
 });
 
@@ -1103,108 +1202,131 @@ app.get('/api/sessions/all', requireAuth, async (req, res) => {
 // NEW: Optimized dashboard statistics endpoint
 app.get('/api/dashboard/stats', requireAuth, async (req, res) => {
   try {
-    // Get all statistics in one efficient query
-    const stats = await db.prepare(`
-      SELECT 
-        (SELECT COUNT(*) FROM customers) as total_customers,
-        (SELECT COUNT(*) FROM sessions WHERE (deleted IS NULL OR deleted = 0)) as total_sessions,
-        (SELECT COUNT(*) FROM sessions WHERE status = 'completed' AND (deleted IS NULL OR deleted = 0)) as completed_sessions,
-        (SELECT COUNT(*) FROM cabinets WHERE (deleted IS NULL OR deleted = 0)) as total_cabinets
-    `).get();
-    
+    const stats = await R.get(db, `
+      SELECT
+        (SELECT COUNT(*) FROM customers WHERE COALESCE(deleted, 0) = 0) as total_customers,
+        (SELECT COUNT(*) FROM sessions WHERE COALESCE(deleted, 0) = 0) as total_sessions,
+        (SELECT COUNT(*) FROM sessions WHERE status = 'completed' AND COALESCE(deleted, 0) = 0) as completed_sessions,
+        (SELECT COUNT(*) FROM cabinets c JOIN sessions s ON s.id = c.pm_session_id
+          WHERE COALESCE(c.deleted, 0) = 0 AND COALESCE(s.deleted, 0) = 0) as total_cabinets
+    `);
     res.json(stats);
   } catch (error) {
-    console.error('Get dashboard stats error:', error);
-    res.status(500).json({ error: 'Database error' });
+    R.sendError(res, error, 'Get dashboard stats error');
   }
 });
 
 // Create new session (PM or I&I)
 app.post('/api/sessions', requireAuth, async (req, res) => {
-  const { customer_id, session_name, session_type = 'pm' } = req.body;
-  const sessionId = uuidv4();
-  const sessionUuid = uuidv4();
-  
   try {
-    await db.prepare('INSERT INTO sessions (id, customer_id, user_id, session_name, session_type, status, uuid, synced) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run([sessionId, parseInt(customer_id), req.session.userId, session_name, session_type, 'active', sessionUuid, 0]);
-    
-    const session = {
-      id: sessionId,
-      customer_id: parseInt(customer_id),
-      user_id: req.session.userId,
-      session_name,
-      session_type,
-      status: 'active',
-      uuid: sessionUuid,
-      synced: 0,
-      created_at: new Date().toISOString(),
-      updated_at: new Date().toISOString()
-    };
-    
+    const body = req.body || {};
+    const sessionName = R.requireString(body, 'session_name', 'Session name');
+    const sessionType = body.session_type === undefined || body.session_type === null || body.session_type === '' ? 'pm' : body.session_type;
+    if (!['pm', 'ii'].includes(sessionType)) return res.status(400).json({ error: "session_type must be 'pm' or 'ii'" });
+    const customerId = parseInt(body.customer_id, 10);
+    if (!Number.isInteger(customerId)) return res.status(400).json({ error: 'customer_id is required' });
+    if (!(await getLiveCustomer(customerId))) return res.status(404).json({ error: 'Customer not found' });
+
+    const sessionId = uuidv4();
+    const now = R.nowIso();
+    await R.run(db, `
+      INSERT INTO sessions (id, customer_id, user_id, session_name, session_type, status, uuid, synced, deleted, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, 'active', ?, 0, 0, ?, ?)
+    `, [sessionId, customerId, req.session.userId, sessionName, sessionType, R.newUuid(), now, now]);
+    const session = await R.get(db, 'SELECT * FROM sessions WHERE id = ?', [sessionId]);
     res.json({ success: true, session });
   } catch (error) {
-    console.error('Create session error:', error);
-    res.status(500).json({ error: 'Database error' });
+    R.sendError(res, error, 'Create session error');
   }
 });
 
-// Update PM session
+// Snapshot the customer's nodes and mark the session completed, in one transaction.
+async function completeSession(sessionId, extra = {}) {
+  return R.withTransaction(db, async () => {
+    const session = await R.getLiveSession(db, sessionId);
+    if (!session) throw R.notFound('Session not found');
+    if (session.status === 'completed') return { alreadyCompleted: true };
+    const now = R.nowIso();
+    // PERF: one INSERT ... SELECT instead of one statement per node; real upsert keeps snapshot ids/uuids
+    await R.markDeleted(db, 'session_node_snapshots', `session_id = ?
+        AND original_node_id NOT IN (SELECT id FROM nodes WHERE customer_id = ? AND COALESCE(deleted, 0) = 0)`,
+    [sessionId, session.customer_id], `snapshots:${sessionId}:${now}`);
+    await R.run(db, `
+      INSERT INTO session_node_snapshots (
+        session_id, original_node_id, node_name, node_type, model, description,
+        serial, firmware, version, status, redundant, os_name, os_service_pack,
+        bios_version, oem_type_description, assigned_cabinet_name, uuid, synced, deleted, created_at, updated_at
+      )
+      SELECT ?, n.id, n.node_name, n.node_type, n.model, n.description,
+             n.serial, n.firmware, n.version, n.status, n.redundant, n.os_name, n.os_service_pack,
+             n.bios_version, n.oem_type_description, c.cabinet_name, ${R.SQL_UUID}, 0, 0, ?, ?
+      FROM nodes n
+      LEFT JOIN cabinets c ON n.assigned_cabinet_id = c.id AND COALESCE(c.deleted, 0) = 0
+      WHERE n.customer_id = ? AND COALESCE(n.deleted, 0) = 0
+      ON CONFLICT(session_id, original_node_id) DO UPDATE SET
+        node_name = excluded.node_name, node_type = excluded.node_type, model = excluded.model,
+        description = excluded.description, serial = excluded.serial, firmware = excluded.firmware,
+        version = excluded.version, status = excluded.status, redundant = excluded.redundant,
+        os_name = excluded.os_name, os_service_pack = excluded.os_service_pack,
+        bios_version = excluded.bios_version, oem_type_description = excluded.oem_type_description,
+        assigned_cabinet_name = excluded.assigned_cabinet_name, ${R.reviveSet('session_node_snapshots')}, synced = 0, updated_at = excluded.updated_at
+    `, [sessionId, now, now, session.customer_id]);
+    const sets = ["status = 'completed'", 'completed_at = ?', 'updated_at = ?', 'synced = 0'];
+    const params = [now, now];
+    if (extra.session_name) { sets.push('session_name = ?'); params.push(extra.session_name); }
+    await R.run(db, `UPDATE sessions SET ${sets.join(', ')} WHERE id = ?`, [...params, sessionId]);
+    return { alreadyCompleted: false };
+  });
+}
+
+// Update session (rename / status). API-11: partial. API-09: status 'completed' goes
+// through completeSession (snapshots); a completed session can only be renamed or
+// explicitly reopened with status 'active'.
 app.put('/api/sessions/:sessionId', requireAuth, async (req, res) => {
   const sessionId = req.params.sessionId;
-  const { session_name, status } = req.body;
-  
   try {
-    const result = await db.prepare('UPDATE sessions SET session_name = ?, status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run([session_name, status, sessionId]);
-    
-    if (result.changes === 0) {
-      return res.status(404).json({ error: 'Session not found' });
+    const body = req.body || {};
+    const session = await R.getLiveSession(db, sessionId);
+    if (!session) return res.status(404).json({ error: 'Session not found' });
+    const sessionName = R.has(body, 'session_name') ? R.requireString(body, 'session_name', 'Session name') : undefined;
+    const status = R.has(body, 'status') && body.status !== null && body.status !== '' ? body.status : undefined;
+    if (status !== undefined && !['active', 'completed'].includes(status)) {
+      return res.status(400).json({ error: "status must be 'active' or 'completed'" });
     }
-    
+    if (status === 'completed' && session.status !== 'completed') {
+      await completeSession(sessionId, { session_name: sessionName });
+      return res.json({ success: true, message: 'Session marked as completed' });
+    }
+    const sets = [];
+    const params = [];
+    if (sessionName !== undefined) { sets.push('session_name = ?'); params.push(sessionName); }
+    if (status === 'active' && session.status === 'completed') sets.push("status = 'active'", 'completed_at = NULL');
+    if (!sets.length) return res.json({ success: true, message: 'Nothing to change' });
+    await R.run(db, `UPDATE sessions SET ${sets.join(', ')}, synced = 0, updated_at = ? WHERE id = ?`, [...params, R.nowIso(), sessionId]);
     res.json({ success: true });
   } catch (error) {
-    console.error('Update session error:', error);
-    res.status(500).json({ error: 'Database error' });
+    R.sendError(res, error, 'Update session error');
   }
 });
 
 // Delete PM session (soft delete for sync)
 app.delete('/api/sessions/:sessionId', requireAuth, async (req, res) => {
   const sessionId = req.params.sessionId;
-  
   try {
-    // 1. First, get all cabinet IDs for this session
-    const cabinetIds = await db.prepare('SELECT id FROM cabinets WHERE pm_session_id = ?').all([sessionId]);
-    
-    // 2. Clear node assignments for cabinets in this session
-    if (cabinetIds.length > 0) {
-      for (const cabinet of cabinetIds) {
-        await db.prepare('UPDATE nodes SET assigned_cabinet_id = NULL, assigned_at = NULL WHERE assigned_cabinet_id = ?').run([cabinet.id]);
-      }
-    }
-    
-    // 3. Soft delete session node maintenance records
-    await db.prepare('UPDATE session_node_maintenance SET deleted = 1, synced = 0, updated_at = CURRENT_TIMESTAMP WHERE session_id = ?').run([sessionId]);
-    
-    // 4. Soft delete session node tracker records
-    await db.prepare('UPDATE session_node_tracker SET deleted = 1, synced = 0, updated_at = CURRENT_TIMESTAMP WHERE session_id = ?').run([sessionId]);
-    
-    // 5. Soft delete session diagnostics
-    await db.prepare('UPDATE session_diagnostics SET deleted = 1, synced = 0, updated_at = CURRENT_TIMESTAMP WHERE session_id = ?').run([sessionId]);
-    
-    // 6. Soft delete cabinets
-    await db.prepare('UPDATE cabinets SET deleted = 1, synced = 0, updated_at = CURRENT_TIMESTAMP WHERE pm_session_id = ?').run([sessionId]);
-    
-    // 7. Finally soft delete the session
-    const result = await db.prepare('UPDATE sessions SET deleted = 1, synced = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run([sessionId]);
-    
-    if (result.changes === 0) {
-      return res.status(404).json({ error: 'Session not found' });
-    }
-    
-    res.json({ success: true, message: 'Session marked for deletion and will be synced to cloud' });
+    // API-03/08: one transaction soft-deletes the session and all of its data
+    const result = await R.withTransaction(db, async () => {
+      const r = await R.softDeleteInTx(db, 'sessions', sessionId);
+      if (!r.deleted.sessions) throw R.notFound('Session not found');
+      // Controllers assigned to the deleted cabinets become available again (one statement, PERF-09)
+      await R.run(db, `
+        UPDATE nodes SET assigned_cabinet_id = NULL, assigned_at = NULL
+        WHERE assigned_cabinet_id IN (SELECT id FROM cabinets WHERE pm_session_id = ?)
+      `, [sessionId]);
+      return r;
+    });
+    res.json({ success: true, message: 'Session marked for deletion and will be synced to cloud', deleted: result.deleted });
   } catch (error) {
-    console.error('Delete session error:', error);
-    res.status(500).json({ error: 'Database error' });
+    R.sendError(res, error, 'Delete session error');
   }
 });
 
@@ -1212,631 +1334,306 @@ app.delete('/api/sessions/:sessionId', requireAuth, async (req, res) => {
 // Check if session is completed (for frontend)
 app.get('/api/sessions/:sessionId/status', requireAuth, async (req, res) => {
   const sessionId = req.params.sessionId;
-  
   try {
-    const session = await db.prepare('SELECT status FROM sessions WHERE id = ?').get([sessionId]);
-    
-    if (!session) {
-      return res.status(404).json({ error: 'Session not found' });
-    }
-    
-    res.json({ 
-      sessionId,
-      status: session.status,
-      isCompleted: session.status === 'completed'
-    });
+    const session = await R.getLiveSession(db, sessionId);
+    if (!session) return res.status(404).json({ error: 'Session not found' });
+    res.json({ sessionId, status: session.status, isCompleted: session.status === 'completed' });
   } catch (error) {
-    console.error('Get session status error:', error);
-    res.status(500).json({ error: 'Database error' });
+    R.sendError(res, error, 'Get session status error');
   }
 });
 
 app.get('/api/sessions/:sessionId', requireAuth, async (req, res) => {
   const sessionId = req.params.sessionId;
-  
   try {
-    const session = await db.prepare(`
+    const session = await R.get(db, `
       SELECT s.*, c.name as customer_name, c.location
       FROM sessions s
       LEFT JOIN customers c ON s.customer_id = c.id
-      WHERE s.id = ?
-    `).get([sessionId]);
-    
-    if (!session) {
-      return res.status(404).json({ error: 'Session not found' });
-    }
-    
-    const sessionCabinets = await db.prepare(`
+      WHERE s.id = ? AND COALESCE(s.deleted, 0) = 0
+    `, [sessionId]);
+    if (!session) return res.status(404).json({ error: 'Session not found' });
+
+    const sessionCabinets = await R.all(db, `
       SELECT c.*, cl.location_name, cl.id as location_id
       FROM cabinets c
-      LEFT JOIN cabinet_names cl ON c.location_id = cl.id
-      WHERE c.pm_session_id = ? 
+      LEFT JOIN cabinet_names cl ON c.location_id = cl.id AND COALESCE(cl.deleted, 0) = 0
+      WHERE c.pm_session_id = ? AND COALESCE(c.deleted, 0) = 0
       ORDER BY cl.sort_order, cl.location_name, c.created_at
-    `).all([sessionId]);
-    
-    // Get all locations for this session
-    const locations = await db.prepare(`
-      SELECT * FROM cabinet_names 
-      WHERE session_id = ? 
+    `, [sessionId]);
+    const locations = await R.all(db, `
+      SELECT * FROM cabinet_names
+      WHERE session_id = ? AND COALESCE(deleted, 0) = 0
       ORDER BY sort_order, location_name
-    `).all([sessionId]);
-    
-    // Parse JSON fields for cabinets
-    const cabinets = sessionCabinets.map(cabinet => ({
-      ...cabinet,
-      power_supplies: JSON.parse(cabinet.power_supplies || '[]'),
-      distribution_blocks: JSON.parse(cabinet.distribution_blocks || '[]'),
-      diodes: JSON.parse(cabinet.diodes || '[]'),
-      network_equipment: JSON.parse(cabinet.network_equipment || '[]'),
-      controllers: JSON.parse(cabinet.controllers || '[]'),
-      workstations: JSON.parse(cabinet.workstations || '[]'),
-      inspection: JSON.parse(cabinet.inspection_data || '{}')
-    }));
-    
-    const result = {
-      ...session,
-      cabinets,
-      locations
-    };
-    
-    res.json(result);
+    `, [sessionId]);
+
+    res.json({ ...session, cabinets: sessionCabinets.map(parseCabinetRow), locations });
   } catch (error) {
-    console.error('Get session details error:', error);
-    res.status(500).json({ error: 'Database error' });
+    R.sendError(res, error, 'Get session details error');
   }
 });
 
 // Complete PM session
 app.put('/api/sessions/:sessionId/complete', requireAuth, async (req, res) => {
-  const sessionId = req.params.sessionId;
-  
   try {
-    // First, get the session to find the customer ID
-    const session = await db.prepare('SELECT customer_id FROM sessions WHERE id = ?').get([sessionId]);
-    
-    if (!session) {
-      return res.status(404).json({ error: 'Session not found' });
-    }
-    
-    // Create snapshots of all nodes for this customer at completion time
-    const nodes = await db.prepare(`
-      SELECT n.*, c.cabinet_name as assigned_cabinet_name
-      FROM nodes n
-      LEFT JOIN cabinets c ON n.assigned_cabinet_id = c.id
-      WHERE n.customer_id = ?
-      ORDER BY n.node_type, n.node_name
-    `).all([session.customer_id]);
-    
-    // Insert node snapshots for this session
-    for (const node of nodes) {
-      try {
-        await db.prepare(`
-          INSERT OR REPLACE INTO session_node_snapshots (
-            session_id, original_node_id, node_name, node_type, model, description, 
-            serial, firmware, version, status, redundant, os_name, os_service_pack,
-            bios_version, oem_type_description, assigned_cabinet_name
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `).run([
-          sessionId,
-          node.id,
-          node.node_name,
-          node.node_type,
-          node.model,
-          node.description,
-          node.serial,
-          node.firmware,
-          node.version,
-          node.status,
-          node.redundant,
-          node.os_name,
-          node.os_service_pack,
-          node.bios_version,
-          node.oem_type_description,
-          node.assigned_cabinet_name
-        ]);
-      } catch (snapshotError) {
-        console.error('Error creating node snapshot:', snapshotError);
-        // Continue with other nodes even if one fails
-      }
-    }
-    
-    // Mark the session as completed and mark as unsynced so it syncs to other devices
-    const result = await db.prepare('UPDATE sessions SET status = ?, completed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP, synced = 0 WHERE id = ?').run(['completed', sessionId]);
-    
-    if (result.changes === 0) {
-      return res.status(404).json({ error: 'Session not found' });
-    }
-    
-    res.json({ success: true, message: 'Session marked as completed' });
-  } catch (error) {
-    console.error('Complete session error:', error);
-    res.status(500).json({ error: 'Database error' });
-  }
-});
-
-// Duplicate PM session
-app.post('/api/sessions/:sessionId/duplicate', requireAuth, async (req, res) => {
-  const sourceSessionId = req.params.sessionId;
-  const { session_name } = req.body;
-  const newSessionId = uuidv4();
-  
-  try {
-    console.log('🔄 DUPLICATE SESSION DEBUG - Starting duplication');
-    console.log('📋 Source Session ID:', sourceSessionId);
-    console.log('📋 New Session Name:', session_name);
-    console.log('📋 New Session ID:', newSessionId);
-    
-    // Get source session
-    const sourceSession = await db.prepare('SELECT * FROM sessions WHERE id = ?').get([sourceSessionId]);
-    if (!sourceSession) {
-      console.log('❌ Source session not found');
-      return res.status(404).json({ error: 'Source session not found' });
-    }
-    
-    console.log('✅ Source session found:', sourceSession.session_name);
-    
-    // Create new session
-    await db.prepare('INSERT INTO sessions (id, customer_id, user_id, session_name, status) VALUES (?, ?, ?, ?, ?)').run([
-      newSessionId, 
-      sourceSession.customer_id, 
-      req.session.userId, 
-      session_name, 
-      'active'
-    ]);
-    
-    console.log('✅ New session created');
-    
-    // Get all cabinets from source session
-    const sourceCabinets = await db.prepare('SELECT * FROM cabinets WHERE pm_session_id = ?').all([sourceSessionId]);
-    console.log('📦 Found', sourceCabinets.length, 'cabinets to duplicate');
-    
-    // Copy each cabinet and its controller assignments
-    for (const sourceCabinet of sourceCabinets) {
-      const newCabinetId = uuidv4();
-      
-      console.log('📦 Duplicating cabinet:', sourceCabinet.cabinet_name);
-      console.log('📦 Source cabinet ID:', sourceCabinet.id);
-      console.log('📦 New cabinet ID:', newCabinetId);
-      console.log('📦 Source controllers JSON:', sourceCabinet.controllers);
-
-      // Parse and clear readings from power supplies and diodes
-      let powerSupplies = [];
-      let diodes = [];
-      
-      if (sourceCabinet.power_supplies) {
-        const sourcePowerSupplies = JSON.parse(sourceCabinet.power_supplies);
-        powerSupplies = sourcePowerSupplies.map(ps => ({
-          voltage_type: ps.voltage_type,
-          dc_reading: '', // Clear reading
-          line_neutral: '', // Clear reading
-          line_ground: '', // Clear reading
-          neutral_ground: '', // Clear reading
-          status: 'pass' // Reset status
-        }));
-      }
-      
-      if (sourceCabinet.diodes) {
-        const sourceDiodes = JSON.parse(sourceCabinet.diodes);
-        diodes = sourceDiodes.map(diode => ({
-          dc_reading: '', // Clear reading
-          status: 'pass' // Reset status
-        }));
-      }
-
-      // Create new cabinet
-      await db.prepare(`
-        INSERT INTO cabinets (
-          id, pm_session_id, cabinet_name, cabinet_date, status,
-          power_supplies, distribution_blocks, diodes, network_equipment, 
-          inspection_data, controllers, location_id, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-      `).run([
-        newCabinetId,
-        newSessionId,
-        sourceCabinet.cabinet_name,
-        sourceCabinet.cabinet_date,
-        'active', // Reset status to active
-        JSON.stringify(powerSupplies),
-        sourceCabinet.distribution_blocks, // Keep distribution blocks
-        JSON.stringify(diodes),
-        sourceCabinet.network_equipment, // Keep network equipment
-        '{}', // Clear inspection data
-        sourceCabinet.controllers, // Keep controller assignments
-        sourceCabinet.location_id // Keep location assignment
-      ]);
-      
-      console.log('✅ Cabinet created in database');
-      
-      // Assign controllers to the new cabinet based on the controllers JSON field
-      if (sourceCabinet.controllers) {
-        const controllers = JSON.parse(sourceCabinet.controllers);
-        console.log('🎮 Parsed controllers:', controllers);
-        
-        for (const controller of controllers) {
-          if (controller.node_id) {
-            console.log('🎮 Assigning controller:', controller.node_id, 'to cabinet:', newCabinetId);
-            try {
-              const result = await db.prepare(`
-                UPDATE nodes SET 
-                  assigned_cabinet_id = ?, 
-                  assigned_at = CURRENT_TIMESTAMP,
-                  updated_at = CURRENT_TIMESTAMP
-                WHERE id = ?
-              `).run([newCabinetId, controller.node_id]);
-              console.log('✅ Controller assigned, changes:', result.changes);
-            } catch (error) {
-              console.error('❌ Error assigning controller during duplication:', error);
-            }
-          }
-        }
-      } else {
-        console.log('📦 No controllers to assign for this cabinet');
-      }
-    }
-    
-    // Copy session node maintenance data (keep structure but clear actual maintenance data)
-    const sourceNodeMaintenance = await db.prepare('SELECT * FROM session_node_maintenance WHERE session_id = ?').all([sourceSessionId]);
-    
-    for (const maintenance of sourceNodeMaintenance) {
-      await db.prepare(`
-        INSERT INTO session_node_maintenance (
-          session_id, node_id, dv_checked, os_checked, macafee_checked,
-          free_time, redundancy_checked, cold_restart_checked, no_errors_checked,
-          hdd_replaced, performance_type, performance_value, hf_updated, firmware_updated_checked,
-          created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-      `).run([
-        newSessionId,
-        maintenance.node_id,
-        0, // Clear dv_checked
-        0, // Clear os_checked
-        0, // Clear macafee_checked
-        null, // Clear free_time
-        0, // Clear redundancy_checked
-        0, // Clear cold_restart_checked
-        0, // Clear no_errors_checked
-        0, // Clear hdd_replaced
-        maintenance.performance_type || 'free_time', // Keep performance type
-        null, // Clear performance value
-        0, // Clear hf_updated
-        0 // Clear firmware_updated_checked
-      ]);
-    }
-    
-    // Get the new session data
-    const newSession = await db.prepare(`
-      SELECT s.*, c.name as customer_name, c.location
-      FROM sessions s
-      LEFT JOIN customers c ON s.customer_id = c.id
-      WHERE s.id = ?
-    `).get([newSessionId]);
-    
-    console.log('✅ DUPLICATE SESSION COMPLETED');
-    console.log('📋 New session data:', newSession);
-    
-    res.json({ 
-      success: true, 
-      session: newSession,
-      message: 'Session duplicated successfully'
+    const r = await completeSession(req.params.sessionId);
+    res.json({
+      success: true,
+      alreadyCompleted: r.alreadyCompleted,
+      message: r.alreadyCompleted ? 'Session was already completed' : 'Session marked as completed',
     });
   } catch (error) {
-    console.error('❌ DUPLICATE SESSION ERROR:', error);
-    res.status(500).json({ error: 'Database error' });
+    R.sendError(res, error, 'Complete session error');
   }
 });
 
-// Create new cabinet
-app.post('/api/cabinets', requireAuth, async (req, res) => {
-  const { 
-    pm_session_id, 
-    cabinet_name,
-    cabinet_type = 'cabinet', // Default to 'cabinet' if not provided
-    cabinet_date,
-    power_supplies = [],
-    distribution_blocks = [],
-    diodes = [],
-    network_equipment = [],
-    inspection = {}
-  } = req.body;
-  
-  const cabinetId = uuidv4();
-  
-  const defaultInspection = {
-    cabinet_fans: 'pass',
-    controller_leds: 'pass',
-    io_status: 'pass',
-    network_status: 'pass',
-    temperatures: 'pass',
-    is_clean: 'pass',
-    clean_filter_installed: 'pass',
-    ground_inspection: 'pass',
-    comments: '',
-    ...inspection
-  };
-  
+// Duplicate a session (API-15). Everything happens in one transaction:
+//  - session_type and the I&I header are copied, new uuid
+//  - live locations are copied and cabinets point at the COPIED locations
+//  - live cabinets are copied (readings cleared, inspection reset)
+//  - controllers keep their assignment; a controller is only assigned to the new
+//    cabinet when it is currently unassigned (it is not taken from the source session)
+//  - live maintenance rows are copied as empty rows
+app.post('/api/sessions/:sessionId/duplicate', requireAuth, async (req, res) => {
+  const sourceSessionId = req.params.sessionId;
   try {
-    // Check if session is completed
-    if (await isSessionCompleted(pm_session_id)) {
-      return res.status(403).json({ 
-        error: 'Cannot add cabinet - PM session is completed',
-        message: 'This PM session has been completed and cannot be modified.'
-      });
-    }
-    
-    await db.prepare(`
-      INSERT INTO cabinets (id, pm_session_id, cabinet_name, cabinet_type, cabinet_location, cabinet_date, status, 
-                           power_supplies, distribution_blocks, diodes, network_equipment, inspection_data)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run([
-      cabinetId,
-      pm_session_id,
-      cabinet_name,
-      cabinet_type,
-      cabinet_name, // Also set cabinet_location for backward compatibility
-      cabinet_date,
-      'active',
-      JSON.stringify(power_supplies || []),
-      JSON.stringify(distribution_blocks || []),
-      JSON.stringify(diodes || []),
-      JSON.stringify(network_equipment || []),
-      JSON.stringify(defaultInspection)
-    ]);
-    
-    const cabinet = {
-      id: cabinetId,
-      pm_session_id,
-      cabinet_name,
-      cabinet_type,
-      cabinet_date,
-      status: 'active',
-      created_at: new Date().toISOString(),
-      updated_at: new Date().toISOString(),
-      power_supplies: power_supplies || [],
-      distribution_blocks: distribution_blocks || [],
-      diodes: diodes || [],
-      inspection: defaultInspection,
-      network_equipment: network_equipment || []
-    };
-    
-    res.json({ success: true, cabinet });
+    const sessionName = R.requireString(req.body || {}, 'session_name', 'Session name');
+    const newSessionId = await R.withTransaction(db, async () => {
+      const src = await R.getLiveSession(db, sourceSessionId);
+      if (!src) throw R.notFound('Source session not found');
+      const now = R.nowIso();
+      const newId = uuidv4();
+      await R.run(db, `
+        INSERT INTO sessions (id, customer_id, user_id, session_name, session_type, status, uuid, synced, deleted,
+                              deltav_system_id, ii_location, ii_performed_by, ii_customer_name, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, 'active', ?, 0, 0, ?, ?, ?, ?, ?, ?)
+      `, [newId, src.customer_id, req.session.userId, sessionName, src.session_type || 'pm', R.newUuid(),
+        src.deltav_system_id || null, src.ii_location || null, src.ii_performed_by || null, src.ii_customer_name || null, now, now]);
+
+      const locationMap = new Map();
+      const srcLocations = await R.all(db, `SELECT * FROM cabinet_names WHERE session_id = ? AND COALESCE(deleted, 0) = 0`, [sourceSessionId]);
+      for (const loc of srcLocations) {
+        const locId = uuidv4();
+        locationMap.set(loc.id, locId);
+        await R.run(db, `
+          INSERT INTO cabinet_names (id, session_id, location_name, description, is_collapsed, sort_order, uuid, synced, deleted, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
+        `, [locId, newId, loc.location_name, loc.description || '', loc.is_collapsed || 0, loc.sort_order || 0, R.newUuid(), now, now]);
+      }
+
+      const srcCabinets = await R.all(db, `SELECT * FROM cabinets WHERE pm_session_id = ? AND COALESCE(deleted, 0) = 0 ORDER BY created_at`, [sourceSessionId]);
+      for (const cab of srcCabinets) {
+        const cabId = uuidv4();
+        const powerSupplies = parseJsonField(cab.power_supplies, []).map((ps) => ({
+          voltage_type: ps.voltage_type, dc_reading: '', line_neutral: '', line_ground: '', neutral_ground: '', status: 'pass',
+        }));
+        const diodes = parseJsonField(cab.diodes, []).map(() => ({ dc_reading: '', status: 'pass' }));
+        const controllers = parseJsonField(cab.controllers, []);
+        await R.run(db, `
+          INSERT INTO cabinets (id, pm_session_id, cabinet_name, cabinet_type, cabinet_location, cabinet_date, status,
+                                power_supplies, distribution_blocks, diodes, network_equipment, inspection_data, controllers,
+                                workstations, location_id, uuid, synced, deleted, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, '{}', ?, ?, ?, ?, 0, 0, ?, ?)
+        `, [cabId, newId, cab.cabinet_name, cab.cabinet_type || 'cabinet', cab.cabinet_location || cab.cabinet_name, cab.cabinet_date,
+          JSON.stringify(powerSupplies), cab.distribution_blocks || '[]', JSON.stringify(diodes), cab.network_equipment || '[]',
+          JSON.stringify(controllers), cab.workstations || '[]', cab.location_id ? (locationMap.get(cab.location_id) || null) : null,
+          R.newUuid(), now, now]);
+        const nodeIds = controllers.map((c) => c && c.node_id).filter((id) => id !== undefined && id !== null && id !== '');
+        if (nodeIds.length) {
+          await R.run(db, `
+            UPDATE nodes SET assigned_cabinet_id = ?, assigned_at = ?, updated_at = ?
+            WHERE id IN (${nodeIds.map(() => '?').join(',')}) AND customer_id = ? AND COALESCE(deleted, 0) = 0
+              AND (assigned_cabinet_id IS NULL OR assigned_cabinet_id NOT IN (
+                SELECT c.id FROM cabinets c JOIN sessions s ON s.id = c.pm_session_id
+                WHERE COALESCE(c.deleted, 0) = 0 AND COALESCE(s.deleted, 0) = 0))
+          `, [cabId, now, now, ...nodeIds, src.customer_id]);
+        }
+      }
+
+      await R.run(db, `
+        INSERT INTO session_node_maintenance (
+          session_id, node_id, dv_checked, os_checked, macafee_checked, free_time, redundancy_checked,
+          cold_restart_checked, no_errors_checked, hdd_replaced, performance_type, performance_value,
+          hf_updated, firmware_updated_checked, completed, uuid, synced, deleted, created_at, updated_at
+        )
+        SELECT ?, m.node_id, 0, 0, 0, NULL, 0, 0, 0, 0, COALESCE(m.performance_type, 'free_time'), NULL, 0, 0, 0,
+               ${R.SQL_UUID}, 0, 0, ?, ?
+        FROM session_node_maintenance m
+        JOIN nodes n ON n.id = m.node_id AND COALESCE(n.deleted, 0) = 0
+        WHERE m.session_id = ? AND COALESCE(m.deleted, 0) = 0
+      `, [newId, now, now, sourceSessionId]);
+      return newId;
+    });
+
+    const newSession = await R.get(db, `
+      SELECT s.*, c.name as customer_name, c.location
+      FROM sessions s LEFT JOIN customers c ON s.customer_id = c.id
+      WHERE s.id = ?
+    `, [newSessionId]);
+    res.json({ success: true, session: newSession, message: 'Session duplicated successfully' });
   } catch (error) {
-    console.error('Create cabinet error:', error);
-    res.status(500).json({ error: 'Database error' });
+    R.sendError(res, error, 'Duplicate session error');
+  }
+});
+
+// Create cabinet / rack. UI-16: stores the location chosen at create time
+// (location_id, or free-text `location` which is matched to / creates a location).
+app.post('/api/cabinets', requireAuth, async (req, res) => {
+  try {
+    const body = req.body || {};
+    const sessionId = body.pm_session_id;
+    if (!R.isNonEmptyString(sessionId)) return res.status(400).json({ error: 'pm_session_id is required' });
+    const cabinetName = R.requireString(body, 'cabinet_name', 'Cabinet name');
+    const cabinetType = R.isNonEmptyString(body.cabinet_type) ? body.cabinet_type.trim() : 'cabinet';
+    for (const key of ['power_supplies', 'distribution_blocks', 'diodes', 'network_equipment', 'controllers', 'workstations']) {
+      if (R.has(body, key) && body[key] !== null && !Array.isArray(body[key])) return res.status(400).json({ error: `${key} must be an array` });
+    }
+    const inspection = {
+      cabinet_fans: 'pass', controller_leds: 'pass', io_status: 'pass', network_status: 'pass', temperatures: 'pass',
+      is_clean: 'pass', clean_filter_installed: 'pass', ground_inspection: 'pass', comments: '',
+      ...(body.inspection && typeof body.inspection === 'object' ? body.inspection : {}),
+    };
+    if (typeof body.comments === 'string') inspection.comments = body.comments;
+
+    const cabinetId = uuidv4();
+    await R.withTransaction(db, async () => {
+      await R.assertSessionWritable(db, sessionId, 'add a cabinet');
+      let locationId = await resolveLocationId(sessionId, body);
+      if (locationId === undefined && R.isNonEmptyString(body.location)) {
+        locationId = (await upsertLocation(sessionId, body.location.trim(), '')).id;
+      }
+      const now = R.nowIso();
+      await R.run(db, `
+        INSERT INTO cabinets (id, pm_session_id, cabinet_name, cabinet_type, cabinet_location, cabinet_date, status,
+                              power_supplies, distribution_blocks, diodes, network_equipment, controllers, workstations,
+                              inspection_data, location_id, uuid, synced, deleted, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
+      `, [cabinetId, sessionId, cabinetName, cabinetType, cabinetName, body.cabinet_date || null,
+        JSON.stringify(body.power_supplies || []), JSON.stringify(body.distribution_blocks || []),
+        JSON.stringify(body.diodes || []), JSON.stringify(body.network_equipment || []),
+        JSON.stringify(body.controllers || []), JSON.stringify(body.workstations || []),
+        JSON.stringify(inspection), locationId || null, R.newUuid(), now, now]);
+    });
+    const row = await R.get(db, 'SELECT * FROM cabinets WHERE id = ?', [cabinetId]);
+    res.json({ success: true, cabinet: parseCabinetRow(row) });
+  } catch (error) {
+    R.sendError(res, error, 'Create cabinet error');
   }
 });
 
 // Get cabinet details
 app.get('/api/cabinets/:cabinetId', requireAuth, async (req, res) => {
-  const cabinetId = req.params.cabinetId;
-  
   try {
-    const cabinet = await db.prepare('SELECT * FROM cabinets WHERE id = ?').get([cabinetId]);
-    
-    if (!cabinet) {
-      return res.status(404).json({ error: 'Cabinet not found' });
-    }
-    
-    // Parse JSON fields
-    let controllers = JSON.parse(cabinet.controllers || '[]');
-    
-    // Enhance controllers with full node details
-    if (controllers.length > 0) {
-      for (let i = 0; i < controllers.length; i++) {
-        const controller = controllers[i];
-        if (controller.node_id) {
-          const nodeDetails = await db.prepare('SELECT * FROM nodes WHERE id = ?').get([controller.node_id]);
-          if (nodeDetails) {
-            controllers[i] = {
-              ...controller,
-              node_name: nodeDetails.node_name,
-              model: nodeDetails.model,
-              serial: nodeDetails.serial,
-              firmware: nodeDetails.firmware,
-              node_type: nodeDetails.node_type
-            };
-          }
-        }
-      }
-    }
-    
-    const result = {
-      ...cabinet,
-      power_supplies: JSON.parse(cabinet.power_supplies || '[]'),
-      distribution_blocks: JSON.parse(cabinet.distribution_blocks || '[]'),
-      diodes: JSON.parse(cabinet.diodes || '[]'),
-      network_equipment: JSON.parse(cabinet.network_equipment || '[]'),
-      controllers: controllers,
-      workstations: JSON.parse(cabinet.workstations || '[]'),
-      inspection: JSON.parse(cabinet.inspection_data || '{}')
-    };
-    
-    res.json(result);
+    const row = await getLiveCabinet(req.params.cabinetId);
+    if (!row) return res.status(404).json({ error: 'Cabinet not found' });
+    const cabinet = parseCabinetRow(row);
+    await enrichControllers([cabinet.controllers]);
+    delete cabinet.session_status;
+    delete cabinet.session_customer_id;
+    res.json(cabinet);
   } catch (error) {
-    console.error('Get cabinet details error:', error);
-    res.status(500).json({ error: 'Database error' });
+    R.sendError(res, error, 'Get cabinet details error');
   }
 });
 
-// Save cabinet data
+// Save cabinet. API-11: only the sent fields change. UI-02: top-level `comments`
+// is stored in inspection.comments.
 app.put('/api/cabinets/:cabinetId', requireAuth, async (req, res) => {
   const cabinetId = req.params.cabinetId;
-  const updateData = req.body;
-  
   try {
-    // First check if this cabinet belongs to a completed session
-    const cabinet = await db.prepare(`
-      SELECT c.pm_session_id, s.status 
-      FROM cabinets c 
-      LEFT JOIN sessions s ON c.pm_session_id = s.id 
-      WHERE c.id = ?
-    `).get(cabinetId);
-    
-    if (!cabinet) {
-      return res.status(404).json({ error: 'Cabinet not found' });
-    }
-    
-    // Prevent modifications to completed sessions
-    if (cabinet.status === 'completed') {
-      return res.status(403).json({ 
-        error: 'Cannot modify cabinet data - PM session is completed',
-        message: 'This PM session has been completed and cannot be modified. Create a new session to make changes.'
-      });
-    }
-    
-    const result = await db.prepare(`
-      UPDATE cabinets SET 
-        cabinet_name = ?, cabinet_type = ?, cabinet_location = ?, cabinet_date = ?, status = ?,
-        power_supplies = ?, distribution_blocks = ?, diodes = ?,
-        network_equipment = ?, controllers = ?, workstations = ?, inspection_data = ?, location_id = ?, updated_at = CURRENT_TIMESTAMP
-      WHERE id = ?
-    `).run([
-      updateData.cabinet_name,
-      updateData.cabinet_type || 'cabinet',
-      updateData.cabinet_name, // Keep both columns in sync
-      updateData.cabinet_date,
-      updateData.status || 'active',
-      JSON.stringify(updateData.power_supplies || []),
-      JSON.stringify(updateData.distribution_blocks || []),
-      JSON.stringify(updateData.diodes || []),
-      JSON.stringify(updateData.network_equipment || []),
-      JSON.stringify(updateData.controllers || []),
-      JSON.stringify(updateData.workstations || []),
-      JSON.stringify(updateData.inspection || {}),
-      updateData.location_id || null,
-      cabinetId
-    ]);
-    
-    if (result.changes === 0) {
-      return res.status(404).json({ error: 'Cabinet not found' });
-    }
-    
+    const body = req.body || {};
+    await R.withTransaction(db, async () => {
+      const cab = await getLiveCabinet(cabinetId);
+      if (!cab) throw R.notFound('Cabinet not found');
+      if (cab.session_status === 'completed') throw R.sessionLockedError('modify cabinet data');
+
+      const sets = [];
+      const params = [];
+      const set = (col, val) => { sets.push(`${col} = ?`); params.push(val); };
+      if (R.has(body, 'cabinet_name')) {
+        const name = R.requireString(body, 'cabinet_name', 'Cabinet name');
+        set('cabinet_name', name);
+        set('cabinet_location', name); // legacy column kept in sync with the name
+      }
+      if (R.has(body, 'cabinet_type')) set('cabinet_type', R.isNonEmptyString(body.cabinet_type) ? body.cabinet_type.trim() : 'cabinet');
+      if (R.has(body, 'cabinet_date')) set('cabinet_date', body.cabinet_date || null);
+      if (R.has(body, 'status')) set('status', body.status || 'active');
+      for (const key of ['power_supplies', 'distribution_blocks', 'diodes', 'network_equipment', 'controllers', 'workstations']) {
+        if (!R.has(body, key)) continue;
+        if (body[key] !== null && !Array.isArray(body[key])) throw R.badRequest(`${key} must be an array`);
+        set(key, JSON.stringify(body[key] || []));
+      }
+      if (R.has(body, 'inspection') || typeof body.comments === 'string') {
+        if (R.has(body, 'inspection') && (typeof body.inspection !== 'object' || Array.isArray(body.inspection))) {
+          throw R.badRequest('inspection must be an object');
+        }
+        const stored = parseJsonField(cab.inspection_data, {}) || {};
+        const inspection = R.has(body, 'inspection') && body.inspection !== null ? { ...body.inspection } : stored;
+        if (typeof body.comments === 'string') inspection.comments = body.comments;
+        // UI-02: an inspection object without `comments` must not wipe the stored notes
+        else if (!R.has(inspection, 'comments') && R.has(stored, 'comments')) inspection.comments = stored.comments;
+        set('inspection_data', JSON.stringify(inspection));
+      }
+      const locationId = await resolveLocationId(cab.pm_session_id, body);
+      if (locationId !== undefined) set('location_id', locationId);
+      if (!sets.length) throw R.badRequest('No fields to update');
+      await R.run(db, `UPDATE cabinets SET ${sets.join(', ')}, synced = 0, updated_at = ? WHERE id = ?`, [...params, R.nowIso(), cabinetId]);
+    });
     res.json({ success: true, message: 'Cabinet data saved successfully' });
   } catch (error) {
-    console.error('Save cabinet data error:', error);
-    res.status(500).json({ error: 'Database error' });
+    R.sendError(res, error, 'Save cabinet data error');
   }
 });
 
 // Delete cabinet
 app.delete('/api/cabinets/:cabinetId', requireAuth, async (req, res) => {
   const cabinetId = req.params.cabinetId;
-  
   try {
-    // First check if this cabinet belongs to a completed session
-    const cabinet = await db.prepare(`
-      SELECT c.pm_session_id, s.status 
-      FROM cabinets c 
-      LEFT JOIN sessions s ON c.pm_session_id = s.id 
-      WHERE c.id = ?
-    `).get(cabinetId);
-    
-    if (!cabinet) {
-      return res.status(404).json({ error: 'Cabinet not found' });
-    }
-    
-    // Prevent deletion from completed sessions
-    if (cabinet.status === 'completed') {
-      return res.status(403).json({ 
-        error: 'Cannot delete cabinet - PM session is completed',
-        message: 'This PM session has been completed and cannot be modified. Create a new session to make changes.'
-      });
-    }
-    
-    // First, unassign any controllers assigned to this cabinet
-    const controllersData = await db.prepare('SELECT controllers FROM cabinets WHERE id = ?').get(cabinetId);
-    if (controllersData && controllersData.controllers) {
-      const controllers = JSON.parse(controllersData.controllers);
-      for (const controller of controllers) {
-        if (controller.node_id) {
-          await db.prepare('UPDATE nodes SET assigned_cabinet_id = NULL, assigned_at = NULL WHERE id = ?').run([controller.node_id]);
-        }
-      }
-    }
-    
-    // Delete the cabinet
-    const result = await db.prepare('DELETE FROM cabinets WHERE id = ?').run([cabinetId]);
-    
-    if (result.changes === 0) {
-      return res.status(404).json({ error: 'Cabinet not found' });
-    }
-    
+    // API-07: soft delete (sync tombstone) and freeing its controllers, atomically
+    await R.withTransaction(db, async () => {
+      const cab = await getLiveCabinet(cabinetId);
+      if (!cab) throw R.notFound('Cabinet not found');
+      if (cab.session_status === 'completed') throw R.sessionLockedError('delete a cabinet');
+      const r = await R.softDeleteInTx(db, 'cabinets', cabinetId);
+      if (!r.deleted.cabinets) throw R.notFound('Cabinet not found');
+      // free the controllers assigned to it (one statement, PERF-09)
+      await R.run(db, `UPDATE nodes SET assigned_cabinet_id = NULL, assigned_at = NULL WHERE assigned_cabinet_id = ?`, [cabinetId]);
+    });
     res.json({ success: true, message: 'Cabinet deleted successfully' });
   } catch (error) {
-    console.error('Delete cabinet error:', error);
-    res.status(500).json({ error: 'Database error' });
+    R.sendError(res, error, 'Delete cabinet error');
   }
 });
 
 // Bulk import customers
 app.post('/api/customers/bulk-import', requireAuth, async (req, res) => {
-  const { customers } = req.body;
-  
+  const { customers } = req.body || {};
   if (!customers || !Array.isArray(customers) || customers.length === 0) {
     return res.status(400).json({ error: 'No customer data provided' });
   }
-  
   try {
-    let imported = 0;
-    
-    for (const customer of customers) {
-      if (!customer.name || !customer.name.trim()) {
-        continue; // Skip customers without names
+    // PERF/API-13: one transaction, one lookup of existing names
+    const imported = await R.withTransaction(db, async () => {
+      const existing = new Set((await R.all(db, `SELECT name FROM customers WHERE COALESCE(deleted, 0) = 0`)).map((r) => r.name));
+      const now = R.nowIso();
+      let count = 0;
+      for (const customer of customers) {
+        if (!customer || !R.isNonEmptyString(customer.name)) continue;
+        const name = customer.name.trim();
+        if (existing.has(name)) continue;
+        existing.add(name);
+        await R.run(db, `
+          INSERT INTO customers (name, location, contact_info, contact_person, email, phone, address, uuid, synced, deleted, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
+        `, [name, optText(customer.location) || '', optText(customer.contact_info) || '', optText(customer.contact_person),
+          optText(customer.email), optText(customer.phone), optText(customer.address), R.newUuid(), now, now]);
+        count++;
       }
-      
-      // Check if customer already exists
-      const existing = await db.prepare('SELECT id FROM customers WHERE name = ?').get([customer.name.trim()]);
-      
-      if (!existing) {
-        await db.prepare(`
-          INSERT INTO customers (name, location, contact_info, created_at, updated_at)
-          VALUES (?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-        `).run([
-          customer.name.trim(),
-          customer.location || '',
-          customer.contact_info || ''
-        ]);
-        imported++;
-      }
-    }
-    
+      return count;
+    });
     res.json({ success: true, imported, total: customers.length });
   } catch (error) {
-    console.error('Bulk import customers error:', error);
-    res.status(500).json({ error: 'Database error during import' });
-  }
-});
-
-// Delete cabinet
-app.delete('/api/cabinets/:cabinetId', requireAuth, async (req, res) => {
-  const cabinetId = req.params.cabinetId;
-  
-  try {
-    // Check if cabinet exists and get session info
-    const cabinet = await db.prepare('SELECT pm_session_id FROM cabinets WHERE id = ?').get([cabinetId]);
-    
-    if (!cabinet) {
-      return res.status(404).json({ error: 'Cabinet not found' });
-    }
-    
-    // Check if session is completed
-    if (await isSessionCompleted(cabinet.pm_session_id)) {
-      return res.status(403).json({ 
-        error: 'Cannot delete cabinet - PM session is completed',
-        message: 'This PM session has been completed and cannot be modified.'
-      });
-    }
-    
-    // Delete the cabinet
-    const result = await db.prepare('DELETE FROM cabinets WHERE id = ?').run([cabinetId]);
-    
-    if (result.changes === 0) {
-      return res.status(404).json({ error: 'Cabinet not found' });
-    }
-    
-    res.json({ success: true, message: 'Cabinet deleted successfully' });
-  } catch (error) {
-    console.error('Delete cabinet error:', error);
-    res.status(500).json({ error: 'Database error' });
+    R.sendError(res, error, 'Bulk import customers error');
   }
 });
 
@@ -1844,510 +1641,273 @@ app.delete('/api/cabinets/:cabinetId', requireAuth, async (req, res) => {
 
 // Get all locations for a session
 app.get('/api/sessions/:sessionId/locations', requireAuth, async (req, res) => {
-  const sessionId = req.params.sessionId;
-  
   try {
-    const locations = await db.prepare(`
-      SELECT * FROM cabinet_names 
-      WHERE session_id = ? 
+    await require404Session(req.params.sessionId);
+    const locations = await R.all(db, `
+      SELECT * FROM cabinet_names
+      WHERE session_id = ? AND COALESCE(deleted, 0) = 0
       ORDER BY sort_order, location_name
-    `).all([sessionId]);
-    
+    `, [req.params.sessionId]);
     res.json(locations);
   } catch (error) {
-    console.error('Get locations error:', error);
-    res.status(500).json({ error: 'Database error' });
+    R.sendError(res, error, 'Get locations error');
   }
 });
 
 // Create new location
 app.post('/api/sessions/:sessionId/locations', requireAuth, async (req, res) => {
   const sessionId = req.params.sessionId;
-  const { location_name, description } = req.body;
-  
-  if (!location_name || !location_name.trim()) {
-    return res.status(400).json({ error: 'Location name is required' });
-  }
-  
-  const locationId = uuidv4();
-  
   try {
-    // Check if session is completed
-    if (await isSessionCompleted(sessionId)) {
-      return res.status(403).json({ 
-        error: 'Cannot add location - PM session is completed',
-        message: 'This PM session has been completed and cannot be modified.'
-      });
-    }
-    
-    await db.prepare(`
-      INSERT INTO cabinet_names (id, session_id, location_name, description, sort_order)
-      VALUES (?, ?, ?, ?, ?)
-    `).run([
-      locationId,
-      sessionId,
-      location_name.trim(),
-      description || '',
-      0
-    ]);
-    
-    const location = {
-      id: locationId,
-      session_id: sessionId,
-      location_name: location_name.trim(),
-      description: description || '',
-      is_collapsed: 0,
-      sort_order: 0,
-      created_at: new Date().toISOString(),
-      updated_at: new Date().toISOString()
-    };
-    
+    const body = req.body || {};
+    const name = R.requireString(body, 'location_name', 'Location name');
+    const result = await R.withTransaction(db, async () => {
+      await R.assertSessionWritable(db, sessionId, 'add a location');
+      const r = await upsertLocation(sessionId, name, typeof body.description === 'string' ? body.description : '');
+      if (r.existed) throw R.conflict('Location name already exists in this session');
+      return r;
+    });
+    const location = await R.get(db, 'SELECT * FROM cabinet_names WHERE id = ?', [result.id]);
     res.json({ success: true, location });
   } catch (error) {
-    if (error.code === 'SQLITE_CONSTRAINT_UNIQUE') {
-      return res.status(400).json({ error: 'Location name already exists in this session' });
-    }
-    console.error('Create location error:', error);
-    res.status(500).json({ error: 'Database error' });
+    R.sendError(res, error, 'Create location error', 'Location name already exists in this session');
   }
 });
 
 // Update location
 app.put('/api/locations/:locationId', requireAuth, async (req, res) => {
   const locationId = req.params.locationId;
-  const { location_name, description, is_collapsed, sort_order } = req.body;
-  
   try {
-    const result = await db.prepare(`
-      UPDATE cabinet_names SET 
-        location_name = ?, description = ?, is_collapsed = ?, sort_order = ?, updated_at = CURRENT_TIMESTAMP
-      WHERE id = ?
-    `).run([
-      location_name,
-      description || '',
-      is_collapsed || 0,
-      sort_order || 0,
-      locationId
-    ]);
-    
-    if (result.changes === 0) {
-      return res.status(404).json({ error: 'Location not found' });
-    }
-    
+    const body = req.body || {};
+    const loc = await R.get(db, `SELECT * FROM cabinet_names WHERE id = ? AND COALESCE(deleted, 0) = 0`, [locationId]);
+    if (!loc) return res.status(404).json({ error: 'Location not found' });
+    await R.assertSessionWritable(db, loc.session_id, 'modify a location');
+    if (R.has(body, 'location_name')) body.location_name = R.requireString(body, 'location_name', 'Location name');
+    const { sets, params } = R.buildPartialSet(body, {
+      location_name: true,
+      description: (v) => (v === null ? '' : String(v)),
+      is_collapsed: (v) => (v ? 1 : 0),
+      sort_order: (v) => parseInt(v, 10) || 0,
+    });
+    if (!sets.length) return res.status(400).json({ error: 'No fields to update' });
+    await R.run(db, `UPDATE cabinet_names SET ${sets.join(', ')}, synced = 0, updated_at = ? WHERE id = ?`, [...params, R.nowIso(), locationId]);
     res.json({ success: true, message: 'Location updated successfully' });
   } catch (error) {
-    console.error('Update location error:', error);
-    res.status(500).json({ error: 'Database error' });
+    R.sendError(res, error, 'Update location error', 'Location name already exists in this session');
   }
 });
 
 // Delete location
 app.delete('/api/locations/:locationId', requireAuth, async (req, res) => {
   const locationId = req.params.locationId;
-  
   try {
-    // First, unassign any cabinets from this location
-    await db.prepare('UPDATE cabinets SET location_id = NULL WHERE location_id = ?').run([locationId]);
-    
-    // Delete the location
-    const result = await db.prepare('DELETE FROM cabinet_names WHERE id = ?').run([locationId]);
-    
-    if (result.changes === 0) {
-      return res.status(404).json({ error: 'Location not found' });
-    }
-    
+    await R.withTransaction(db, async () => {
+      const loc = await R.get(db, `SELECT * FROM cabinet_names WHERE id = ? AND COALESCE(deleted, 0) = 0`, [locationId]);
+      if (!loc) throw R.notFound('Location not found');
+      await R.assertSessionWritable(db, loc.session_id, 'delete a location');
+      const r = await R.softDeleteInTx(db, 'cabinet_names', locationId);
+      if (!r.deleted.cabinet_names) throw R.notFound('Location not found');
+      // cabinets in it become unassigned (same transaction)
+      await R.run(db, `UPDATE cabinets SET location_id = NULL, synced = 0, updated_at = ? WHERE location_id = ?`, [R.nowIso(), locationId]);
+    });
     res.json({ success: true, message: 'Location deleted successfully' });
   } catch (error) {
-    console.error('Delete location error:', error);
-    res.status(500).json({ error: 'Database error' });
+    R.sendError(res, error, 'Delete location error');
   }
 });
 
 // Assign cabinet to location
+// NOTE (DEAD-06): no caller in the React or legacy UI; kept for compatibility.
 app.post('/api/cabinets/:cabinetId/assign-location', requireAuth, async (req, res) => {
   const cabinetId = req.params.cabinetId;
-  const { location_id } = req.body;
-  
   try {
-    const result = await db.prepare(`
-      UPDATE cabinets SET location_id = ?, updated_at = CURRENT_TIMESTAMP
-      WHERE id = ?
-    `).run([location_id, cabinetId]);
-    
-    if (result.changes === 0) {
-      return res.status(404).json({ error: 'Cabinet not found' });
-    }
-    
+    const body = req.body || {};
+    const cab = await getLiveCabinet(cabinetId);
+    if (!cab) return res.status(404).json({ error: 'Cabinet not found' });
+    if (cab.session_status === 'completed') throw R.sessionLockedError('change a cabinet location');
+    const locationId = await resolveLocationId(cab.pm_session_id, { location_id: R.has(body, 'location_id') ? body.location_id : null });
+    await R.run(db, `UPDATE cabinets SET location_id = ?, synced = 0, updated_at = ? WHERE id = ?`, [locationId, R.nowIso(), cabinetId]);
     res.json({ success: true, message: 'Cabinet assigned to location successfully' });
   } catch (error) {
-    console.error('Assign cabinet to location error:', error);
-    res.status(500).json({ error: 'Database error' });
+    R.sendError(res, error, 'Assign cabinet to location error');
   }
 });
 
 // Bulk import cabinets
 app.post('/api/cabinets/bulk-import', requireAuth, async (req, res) => {
-  const { cabinets, session_id } = req.body;
-  
+  const { cabinets, session_id } = req.body || {};
   if (!cabinets || !Array.isArray(cabinets) || cabinets.length === 0) {
     return res.status(400).json({ error: 'No cabinet data provided' });
   }
-  
-  if (!session_id) {
-    return res.status(400).json({ error: 'Session ID is required' });
-  }
-  
+  if (!session_id) return res.status(400).json({ error: 'Session ID is required' });
   try {
-    // Verify session exists and is not completed
-    const session = await db.prepare('SELECT status FROM sessions WHERE id = ?').get([session_id]);
-    if (!session) {
-      return res.status(404).json({ error: 'Session not found' });
-    }
-    
-    if (session.status === 'completed') {
-      return res.status(403).json({ error: 'Cannot add cabinets to completed session' });
-    }
-    
-    let imported = 0;
-    
-    for (const cabinet of cabinets) {
-      if (!cabinet.cabinet_name || !cabinet.cabinet_name.trim()) {
-        continue; // Skip cabinets without locations
+    const imported = await R.withTransaction(db, async () => {
+      await R.assertSessionWritable(db, session_id, 'add cabinets');
+      const existing = new Set((await R.all(db, `SELECT cabinet_name FROM cabinets WHERE pm_session_id = ? AND COALESCE(deleted, 0) = 0`, [session_id])).map((r) => r.cabinet_name));
+      const now = R.nowIso();
+      let count = 0;
+      for (const cabinet of cabinets) {
+        if (!cabinet || !R.isNonEmptyString(cabinet.cabinet_name)) continue;
+        const name = cabinet.cabinet_name.trim();
+        if (existing.has(name)) continue;
+        existing.add(name);
+        await R.run(db, `
+          INSERT INTO cabinets (id, pm_session_id, cabinet_name, cabinet_type, cabinet_location, cabinet_date, status,
+                                power_supplies, distribution_blocks, diodes, network_equipment, controllers, workstations,
+                                inspection_data, uuid, synced, deleted, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, 'active', '[]', '[]', '[]', '[]', '[]', '[]', '{}', ?, 0, 0, ?, ?)
+        `, [uuidv4(), session_id, name, R.isNonEmptyString(cabinet.cabinet_type) ? cabinet.cabinet_type : 'cabinet', name,
+          cabinet.cabinet_date || now.split('T')[0], R.newUuid(), now, now]);
+        count++;
       }
-      
-      // Check if cabinet already exists in this session
-      const existing = await db.prepare(`
-        SELECT id FROM cabinets 
-        WHERE pm_session_id = ? AND cabinet_name = ?
-      `).get([session_id, cabinet.cabinet_name.trim()]);
-      
-      if (!existing) {
-        await db.prepare(`
-          INSERT INTO cabinets (
-            id, pm_session_id, cabinet_name, cabinet_date, status,
-            power_supplies, distribution_blocks, diodes, network_equipment, 
-            controllers, inspection_data, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, 'active', '[]', '[]', '[]', '[]', '[]', '{}', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-        `).run([
-          require('crypto').randomUUID(),
-          session_id,
-          cabinet.cabinet_name.trim(),
-          cabinet.cabinet_date || new Date().toISOString().split('T')[0]
-        ]);
-        imported++;
-      }
-    }
-    
+      return count;
+    });
     res.json({ success: true, imported, total: cabinets.length });
   } catch (error) {
-    console.error('Bulk import cabinets error:', error);
-    res.status(500).json({ error: 'Database error during import' });
+    R.sendError(res, error, 'Bulk import cabinets error');
   }
 });
 
 // Professional PDF generation
 app.post('/api/cabinets/:cabinetId/pdf', requireAuth, async (req, res) => {
   const cabinetId = req.params.cabinetId;
-  
   try {
-    // Get cabinet with session and customer info
-    const cabinetData = await db.prepare(`
+    const cabinetData = await R.get(db, `
       SELECT c.*, s.session_name, cu.name as customer_name, cu.location
       FROM cabinets c
-      LEFT JOIN sessions s ON c.pm_session_id = s.id
+      JOIN sessions s ON c.pm_session_id = s.id AND COALESCE(s.deleted, 0) = 0
       LEFT JOIN customers cu ON s.customer_id = cu.id
-      WHERE c.id = ?
-    `).get(cabinetId);
-    
-    if (!cabinetData) {
-      return res.status(404).json({ error: 'Cabinet not found' });
-    }
+      WHERE c.id = ? AND COALESCE(c.deleted, 0) = 0
+    `, [cabinetId]);
+    if (!cabinetData) return res.status(404).json({ error: 'Cabinet not found' });
 
-    // Parse JSON fields
-    let controllers = JSON.parse(cabinetData.controllers || '[]');
-    
-    // Enhance controllers with full node details
-    if (controllers.length > 0) {
-      for (let i = 0; i < controllers.length; i++) {
-        const controller = controllers[i];
-        if (controller.node_id) {
-          const nodeDetails = await db.prepare('SELECT * FROM nodes WHERE id = ?').get([controller.node_id]);
-          if (nodeDetails) {
-            controllers[i] = {
-              ...controller,
-              node_name: nodeDetails.node_name,
-              model: nodeDetails.model,
-              serial: nodeDetails.serial,
-              firmware: nodeDetails.firmware,
-              node_type: nodeDetails.node_type
-            };
-          }
-        }
-      }
-    }
-    
-    const cabinet = {
-      ...cabinetData,
-      power_supplies: JSON.parse(cabinetData.power_supplies || '[]'),
-      distribution_blocks: JSON.parse(cabinetData.distribution_blocks || '[]'),
-      diodes: JSON.parse(cabinetData.diodes || '[]'),
-      network_equipment: JSON.parse(cabinetData.network_equipment || '[]'),
-      controllers: controllers,
-      inspection: JSON.parse(cabinetData.inspection_data || '{}')
-    };
-    
-    // Generate PDF HTML
-    const pdfHtml = generatePDFHtml({
+    const cabinet = parseCabinetRow(cabinetData);
+    await enrichControllers([cabinet.controllers]);
+
+    // API-19: every user-supplied string is HTML-escaped before it reaches the template
+    const pdfHtml = generatePDFHtml(R.escapeDeep({
       cabinet,
       sessionInfo: {
         session_name: cabinetData.session_name || '',
         customer_name: cabinetData.customer_name || '',
-        location: cabinetData.location || ''
-      }
-    });
-    
-    // Use puppeteer to generate PDF with Chrome detection
-    const browser = await puppeteer.launch({ 
-      headless: "new",
-      args: ['--no-sandbox', '--disable-setuid-sandbox'],
-      executablePath: await findChrome()
-    });
-    const page = await browser.newPage();
-    page.setDefaultTimeout(60000); // 60 second timeout
-    
-    await page.setContent(pdfHtml, { waitUntil: 'networkidle0', timeout: 60000 });
-    
-    console.log('📄 Generating compressed PDF (PDF Lite mode)...');
-    const pdfBuffer = await page.pdf({
-      format: 'A4',
-      printBackground: true,
-      margin: {
-        top: '0.5in',
-        bottom: '0.5in',
-        left: '0.5in',
-        right: '0.5in'
+        location: cabinetData.location || '',
       },
-      // PDF Lite compression settings (similar to Exchange Editor 300 DPI)
-      preferCSSPageSize: true,
-      displayHeaderFooter: false,
-      tagged: false,
-      outline: false,
-      scale: 0.9  // Reduce scale for smaller file size
-    });
-    
-    await browser.close();
-    
-    const originalSize = pdfBuffer.length;
-    console.log(`📊 PDF generated: ${(originalSize / 1024).toFixed(1)} KB (compressed)`);
-    
-    // Send PDF
+    }));
+
+    const pdfBuffer = await pdfRenderer.render(pdfHtml, {
+      format: 'A4', printBackground: true, margin: PDF_MARGINS,
+      preferCSSPageSize: true, displayHeaderFooter: false, tagged: false, outline: false, scale: 0.9,
+    }, { timeout: 60000 });
+    console.log(`📊 PDF generated: ${(pdfBuffer.length / 1024).toFixed(1)} KB`);
+
     res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', `attachment; filename="cabinet-pm-${cabinet.cabinet_name.replace(/[^a-zA-Z0-9]/g, '-')}-${new Date().toISOString().split('T')[0]}.pdf"`);
+    res.setHeader('Content-Disposition', `attachment; filename="cabinet-pm-${R.fileSafe(cabinetData.cabinet_name)}-${new Date().toISOString().split('T')[0]}.pdf"`);
     res.send(pdfBuffer);
-    
   } catch (error) {
+    if (error instanceof R.HttpError) return R.sendError(res, error);
     console.error('Error generating PDF:', error);
     res.status(500).json({ error: 'Error generating PDF' });
   }
 });
 
 // Bulk PDF export for entire session - Combined into single PDF
-app.post('/api/sessions/:sessionId/export-pdfs', requireAuth, async (req, res) => {
+// Options for the combined session report, from the JSON body (POST) or the query (GET).
+function readSessionPdfOptions(req) {
+  const src = req.method === 'GET' ? (req.query || {}) : (req.body || {});
+  let { nodeFilterMode, selectedNodeIds, customCustomerName, diagnostics } = src;
+  if (req.method === 'GET') {
+    if (typeof selectedNodeIds === 'string') selectedNodeIds = selectedNodeIds.split(',').filter(Boolean);
+    diagnostics = undefined; // only accepted in a POST body
+  }
+  if (selectedNodeIds === undefined || selectedNodeIds === null) selectedNodeIds = [];
+  if (!Array.isArray(selectedNodeIds)) throw R.badRequest('selectedNodeIds must be an array of node ids');
+  const ids = selectedNodeIds.map((v) => Number(v));
+  if (ids.some((v) => !Number.isInteger(v))) throw R.badRequest('selectedNodeIds must be an array of node ids');
+  if (ids.length && !['include', 'exclude'].includes(nodeFilterMode)) throw R.badRequest("nodeFilterMode must be 'include' or 'exclude'");
+  if (customCustomerName !== undefined && customCustomerName !== null && typeof customCustomerName !== 'string') {
+    throw R.badRequest('customCustomerName must be a string');
+  }
+  if (diagnostics !== undefined && diagnostics !== null && !Array.isArray(diagnostics)) throw R.badRequest('diagnostics must be an array');
+  return { nodeFilterMode, selectedNodeIds: ids, customCustomerName: customCustomerName || '', diagnostics: diagnostics || undefined };
+}
+
+// Combined session PM report (single PDF). Also served as /api/sessions/:id/pdf (DEAD-13 / UI-11).
+async function exportSessionPdf(req, res) {
   const sessionId = req.params.sessionId;
-  const { nodeFilterMode, selectedNodeIds, customCustomerName } = req.body || {};
-  
   try {
-    const session = await db.prepare(`
+    const { nodeFilterMode, selectedNodeIds, customCustomerName, diagnostics } = readSessionPdfOptions(req);
+    const session = await R.get(db, `
       SELECT s.*, c.name as customer_name, c.location
       FROM sessions s
       LEFT JOIN customers c ON s.customer_id = c.id
-      WHERE s.id = ?
-    `).get([sessionId]);
-    
-    if (!session) {
-      return res.status(404).json({ error: 'Session not found' });
+      WHERE s.id = ? AND COALESCE(s.deleted, 0) = 0
+    `, [sessionId]);
+    if (!session) return res.status(404).json({ error: 'Session not found' });
+
+    const cabinetRows = await R.all(db, `SELECT * FROM cabinets WHERE pm_session_id = ? AND COALESCE(deleted, 0) = 0 ORDER BY created_at`, [sessionId]);
+    const sessionCabinets = cabinetRows.map(parseCabinetRow);
+    await enrichControllers(sessionCabinets.map((c) => c.controllers));
+    if (selectedNodeIds.length) {
+      const selected = new Set(selectedNodeIds);
+      for (const cab of sessionCabinets) {
+        cab.controllers = cab.controllers.filter((c) => (nodeFilterMode === 'include') === selected.has(Number(c && c.node_id)));
+      }
     }
 
-    const sessionCabinetsData = await db.prepare('SELECT * FROM cabinets WHERE pm_session_id = ? ORDER BY created_at').all([sessionId]);
-    
-    // Allow export even with 0 cabinets - just show node maintenance report
-    // if (sessionCabinetsData.length === 0) {
-    //   return res.status(400).json({ error: 'No cabinets found in this session' });
-    // }
-
-    // Parse JSON fields for cabinets and enhance controllers
-    const sessionCabinets = [];
-    
-    for (const cabinetData of sessionCabinetsData) {
-      let controllers = JSON.parse(cabinetData.controllers || '[]');
-      
-      // Enhance controllers with full node details
-      if (controllers.length > 0) {
-        for (let i = 0; i < controllers.length; i++) {
-          const controller = controllers[i];
-          if (controller.node_id) {
-            const nodeDetails = await db.prepare('SELECT * FROM nodes WHERE id = ?').get([controller.node_id]);
-            if (nodeDetails) {
-              controllers[i] = {
-                ...controller,
-                node_name: nodeDetails.node_name,
-                model: nodeDetails.model,
-                serial: nodeDetails.serial,
-                firmware: nodeDetails.firmware,
-                node_type: nodeDetails.node_type
-              };
-            }
-          }
-        }
-      }
-      
-      // Apply node filtering to cabinet controllers as well
-      if (selectedNodeIds && selectedNodeIds.length > 0) {
-        if (nodeFilterMode === 'include') {
-          // Only include selected nodes
-          controllers = controllers.filter(controller => 
-            selectedNodeIds.includes(controller.node_id)
-          );
-        } else if (nodeFilterMode === 'exclude') {
-          // Exclude selected nodes
-          controllers = controllers.filter(controller => 
-            !selectedNodeIds.includes(controller.node_id)
-          );
-        }
-      }
-      
-      sessionCabinets.push({
-        ...cabinetData,
-        power_supplies: JSON.parse(cabinetData.power_supplies || '[]'),
-        distribution_blocks: JSON.parse(cabinetData.distribution_blocks || '[]'),
-        diodes: JSON.parse(cabinetData.diodes || '[]'),
-        network_equipment: JSON.parse(cabinetData.network_equipment || '[]'),
-        controllers: controllers,
-        inspection: JSON.parse(cabinetData.inspection_data || '{}')
-      });
-    }
-    
-    // Get node maintenance data for the session
-    let nodeMaintenanceQuery;
-    let queryParams;
-    
-    if (selectedNodeIds && selectedNodeIds.length > 0) {
-      if (nodeFilterMode === 'include') {
-        // Only include selected nodes - get all selected nodes and LEFT JOIN maintenance data
-        const placeholders = selectedNodeIds.map(() => '?').join(',');
-        nodeMaintenanceQuery = `
-          SELECT n.id as node_id, n.node_name, n.node_type, n.model,
-                 snm.dv_checked, snm.os_checked, snm.macafee_checked, snm.free_time,
+    const maintCols = `snm.dv_checked, snm.os_checked, snm.macafee_checked, snm.free_time,
                  snm.redundancy_checked, snm.cold_restart_checked, snm.no_errors_checked,
-                 snm.hdd_replaced, snm.performance_type, snm.performance_value, 
-                 snm.hf_updated, snm.firmware_updated_checked
-          FROM nodes n
-          LEFT JOIN session_node_maintenance snm ON n.id = snm.node_id AND snm.session_id = ?
-          WHERE n.id IN (${placeholders})
-        `;
-        queryParams = [sessionId].concat(selectedNodeIds);
-      } else if (nodeFilterMode === 'exclude') {
-        // Exclude selected nodes - get all nodes except selected ones
-        const placeholders = selectedNodeIds.map(() => '?').join(',');
-        nodeMaintenanceQuery = `
-          SELECT n.id as node_id, n.node_name, n.node_type, n.model,
-                 snm.dv_checked, snm.os_checked, snm.macafee_checked, snm.free_time,
-                 snm.redundancy_checked, snm.cold_restart_checked, snm.no_errors_checked,
-                 snm.hdd_replaced, snm.performance_type, snm.performance_value, 
-                 snm.hf_updated, snm.firmware_updated_checked
-          FROM nodes n
-          LEFT JOIN session_node_maintenance snm ON n.id = snm.node_id AND snm.session_id = ?
-          WHERE n.id NOT IN (${placeholders})
-        `;
-        queryParams = [sessionId].concat(selectedNodeIds);
-      }
+                 snm.hdd_replaced, snm.performance_type, snm.performance_value,
+                 snm.hf_updated, snm.firmware_updated_checked`;
+    let nodeMaintenanceData;
+    if (selectedNodeIds.length) {
+      const placeholders = selectedNodeIds.map(() => '?').join(',');
+      nodeMaintenanceData = await R.all(db, `
+        SELECT n.id as node_id, n.node_name, n.node_type, n.model, ${maintCols}
+        FROM nodes n
+        LEFT JOIN session_node_maintenance snm ON n.id = snm.node_id AND snm.session_id = ? AND COALESCE(snm.deleted, 0) = 0
+        WHERE n.customer_id = ? AND COALESCE(n.deleted, 0) = 0
+          AND n.id ${nodeFilterMode === 'include' ? 'IN' : 'NOT IN'} (${placeholders})
+      `, [sessionId, session.customer_id, ...selectedNodeIds]);
     } else {
-      // No filter applied - get all nodes with maintenance data (original behavior)
-      nodeMaintenanceQuery = `
+      nodeMaintenanceData = await R.all(db, `
         SELECT snm.*, n.node_name, n.node_type, n.model
         FROM session_node_maintenance snm
         LEFT JOIN nodes n ON snm.node_id = n.id
-        WHERE snm.session_id = ?
-      `;
-      queryParams = [sessionId];
+        WHERE snm.session_id = ? AND COALESCE(snm.deleted, 0) = 0
+      `, [sessionId]);
     }
-    
-    const nodeMaintenanceData = await db.prepare(nodeMaintenanceQuery).all(queryParams);
-    
-    // Debug: Log the nodes being included in PDF
-    console.log('=== PDF NODE DEBUG ===');
-    console.log('Filter mode:', nodeFilterMode);
-    console.log('Selected node IDs:', selectedNodeIds);
-    console.log('Nodes returned from query:', nodeMaintenanceData.length);
-    nodeMaintenanceData.forEach(node => {
-      console.log(`- ${node.node_name} (${node.node_type}) - ID: ${node.node_id}`);
-    });
-    console.log('=== END DEBUG ===');
-    
-    // Generate combined HTML for all cabinets
+
+    // API-19: escape all user text before it is put into the report HTML
     const combinedHtml = await generateCombinedPDFHtml({
-      session,
-      cabinets: sessionCabinets,
-      customer: {
-        name: customCustomerName || session.customer_name,
-        location: session.location
-      },
-      nodeMaintenanceData,
-      diagnosticsData: req.body ? req.body.diagnostics : undefined,
-      sessionId
+      session: R.escapeDeep(session),
+      cabinets: R.escapeDeep(sessionCabinets),
+      customer: R.escapeDeep({ name: customCustomerName || session.customer_name, location: session.location }),
+      nodeMaintenanceData: R.escapeDeep(nodeMaintenanceData),
+      // UI-13: client-sent diagnostics may use `description` instead of `error_description`
+      diagnosticsData: diagnostics ? R.escapeDeep(diagnostics.map((d) => (d && typeof d === 'object'
+        ? { ...d, error_description: d.error_description != null ? d.error_description : d.description } : d))) : undefined,
+      sessionId,
     });
-    
-    // Launch browser and generate single PDF with Chrome detection
-    const browser = await puppeteer.launch({ 
-      headless: "new",
-      args: [
-        '--no-sandbox', 
-        '--disable-setuid-sandbox',
-        '--disable-dev-shm-usage',
-        '--disable-gpu',
-        '--disable-web-security',
-        '--memory-pressure-off'
-      ],
-      executablePath: await findChrome()
-    });
-    
-    const page = await browser.newPage();
-    page.setDefaultTimeout(120000); // 2 minute timeout for large reports
-    await page.setContent(combinedHtml, { waitUntil: 'domcontentloaded', timeout: 120000 });
-    
-    console.log('📄 Generating compressed combined PDF (PDF Lite mode)...');
-    const pdfBuffer = await page.pdf({
-      format: 'A4',
-      printBackground: true,
-      margin: {
-        top: '0.5in',
-        bottom: '0.5in',
-        left: '0.5in',
-        right: '0.5in'
-      },
-      // PDF Lite compression settings (similar to Exchange Editor 300 DPI)
-      preferCSSPageSize: true,
-      displayHeaderFooter: false,
-      tagged: false,
-      outline: false,
-      scale: 0.9  // Reduce scale for smaller file size
-    });
-    
-    await browser.close();
-    
-    const originalSize = pdfBuffer.length;
-    console.log(`📊 Combined PDF generated: ${(originalSize / 1024).toFixed(1)} KB (compressed)`);
-    
-    // Send combined PDF
+
+    const pdfBuffer = await pdfRenderer.render(combinedHtml, {
+      format: 'A4', printBackground: true, margin: PDF_MARGINS,
+      preferCSSPageSize: true, displayHeaderFooter: false, tagged: false, outline: false, scale: 0.9,
+    }, { timeout: 120000 });
+    console.log(`📊 Combined PDF generated: ${(pdfBuffer.length / 1024).toFixed(1)} KB`);
+
     res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', `attachment; filename="${session.session_name.replace(/[^a-zA-Z0-9]/g, '-')}-Complete-PM-Report.pdf"`);
+    res.setHeader('Content-Disposition', `attachment; filename="${R.fileSafe(session.session_name)}-Complete-PM-Report.pdf"`);
     res.send(pdfBuffer);
-    
   } catch (error) {
+    if (error instanceof R.HttpError) return R.sendError(res, error);
     console.error('Error generating combined PDF:', error);
     res.status(500).json({ error: 'Error generating combined PDF' });
   }
-});
+}
+
+app.post('/api/sessions/:sessionId/export-pdfs', requireAuth, exportSessionPdf);
+// DEAD-13 / UI-11: the React session page calls /api/sessions/:id/pdf; same report.
+app.post('/api/sessions/:sessionId/pdf', requireAuth, exportSessionPdf);
+app.get('/api/sessions/:sessionId/pdf', requireAuth, exportSessionPdf);
 
 // Voltage range specifications
 const VOLTAGE_RANGES = {
@@ -2630,20 +2190,9 @@ async function generateCombinedPDFHtml(data) {
   // Generate risk assessment with node maintenance data
   const riskAssessment = generateRiskAssessment(cabinets, nodeMaintenanceData);
   
-  // Check if ECI logo exists
-  const fs = require('fs');
-  const path = require('path');
-  let logoData = '';
-  const logoPath = path.join(basePath, 'assets', 'Lifecycle logo.png');
-  
-  try {
-    if (fs.existsSync(logoPath)) {
-      const logoBuffer = fs.readFileSync(logoPath);
-      logoData = `data:image/png;base64,${logoBuffer.toString('base64')}`;
-    }
-  } catch (error) {
-    console.log('Logo not found, using text logo');
-  }
+  // Logo (read and base64-encoded once per process, PERF-13)
+  const logoBase64 = getBase64Logo();
+  const logoData = logoBase64 ? `data:image/png;base64,${logoBase64}` : '';
   
   // Generate title page
   const titlePage = `
@@ -2870,7 +2419,7 @@ async function generateCombinedPDFHtml(data) {
         ORDER BY controller_name, card_number, channel_number
       `).all([sessionId]);
       console.log('🔧 DEBUG: Database query result:', typeof queryResult, queryResult);
-      finalDiagnosticsData = Array.isArray(queryResult) ? queryResult : [];
+      finalDiagnosticsData = Array.isArray(queryResult) ? R.escapeDeep(queryResult) : []; // API-19
       console.log('⚠️ Using database diagnostics data:', finalDiagnosticsData.length, 'errors');
     } catch (dbError) {
       console.log('❌ Database diagnostics error:', dbError);
@@ -2886,7 +2435,7 @@ async function generateCombinedPDFHtml(data) {
   try {
     const pmNotesResult = await db.prepare(`
       SELECT common_tasks, additional_work_notes, troubleshooting_notes, recommendations_notes, updated_at FROM session_pm_notes 
-      WHERE session_id = ? AND deleted = 0
+      WHERE session_id = ? AND COALESCE(deleted, 0) = 0
     `).get([sessionId]);
     pmNotesData = pmNotesResult;
     console.log('✅ Retrieved PM notes for PDF:', pmNotesData ? 'Found notes' : 'No notes');
@@ -2996,7 +2545,7 @@ function generatePMNotesPage(pmNotesData, sessionInfo, logoData) {
             <div class="common-tasks-section">
               <h3 class="pm-subsection-title">Other PM Tasks Completed:</h3>
               <ul class="pm-tasks-bulleted-list">
-                ${commonTasksList.map(task => `<li>• ${task}</li>`).join('')}
+                ${commonTasksList.map(task => `<li>• ${R.esc(task)}</li>`).join('')}
               </ul>
             </div>
             ` : ''}
@@ -3035,10 +2584,10 @@ function generatePMNotesPage(pmNotesData, sessionInfo, logoData) {
   `;
 }
 
-// Helper function to get base64 logo
+// Helper function to get base64 logo (cached after the first call, PERF-13)
+let cachedBase64Logo = null;
 function getBase64Logo() {
-  const fs = require('fs');
-  const path = require('path');
+  if (cachedBase64Logo !== null) return cachedBase64Logo;
   let logoData = '';
   
   // Try multiple logo paths - prioritize Lifecycle logo
@@ -3068,6 +2617,7 @@ function getBase64Logo() {
     console.log('⚠️  DEBUG: No logo found, using text logo');
   }
   
+  cachedBase64Logo = logoData;
   return logoData;
 }
 
@@ -3217,10 +2767,10 @@ async function generateCombinedIIPDF(session, documents) {
     console.log(`🔍 DEBUG: Processing document ${i + 1}: ${document.document_name}`);
     
     // Get checklist items for this document
-    const checklistItems = await db.prepare('SELECT * FROM session_ii_checklist WHERE document_id = ? AND deleted = 0 ORDER BY section_name, item_name').all([document.id]);
+    const checklistItems = R.escapeDeep(await db.prepare('SELECT * FROM session_ii_checklist WHERE document_id = ? AND COALESCE(deleted, 0) = 0 ORDER BY section_name, item_name').all([document.id]));
     
-    // Get equipment used for this document
-    const equipmentUsed = await db.prepare('SELECT * FROM session_ii_equipment_used WHERE document_id = ? AND deleted = 0 ORDER BY manufacturer, type').all([document.id]);
+    // Get equipment used for this document (escaped for the HTML template, API-19)
+    const equipmentUsed = R.escapeDeep(await db.prepare('SELECT * FROM session_ii_equipment_used WHERE document_id = ? AND COALESCE(deleted, 0) = 0 ORDER BY manufacturer, type').all([document.id]));
     
     // Generate document content
     const documentContent = generateSingleIIDocumentContent(document, session, checklistItems, equipmentUsed, i + 1);
@@ -6099,411 +5649,235 @@ function getEnhancedControllerType(controller) {
 // Session Node Tracker API Endpoints
 
 // Get node tracker data for a session
+// NOTE (DEAD-06): the node tracker has no caller in the React or legacy UI
+// (removed in v2.2.0); routes kept for compatibility.
 app.get('/api/sessions/:sessionId/node-tracker', requireAuth, async (req, res) => {
-  const sessionId = req.params.sessionId;
-  
   try {
-    const trackerData = await db.prepare(`
-      SELECT node_id, completed, notes
-      FROM session_node_tracker 
-      WHERE session_id = ?
-    `).all([sessionId]);
-    
-    // Convert to object format {nodeId: {completed: true, notes: ''}}
+    await require404Session(req.params.sessionId);
+    const rows = await R.all(db, `
+      SELECT node_id, completed, notes FROM session_node_tracker
+      WHERE session_id = ? AND COALESCE(deleted, 0) = 0
+    `, [req.params.sessionId]);
     const result = {};
-    trackerData.forEach(item => {
-      result[item.node_id] = {
-        completed: Boolean(item.completed),
-        notes: item.notes || ''
-      };
-    });
-    
+    for (const item of rows) result[item.node_id] = { completed: Boolean(item.completed), notes: item.notes || '' };
     res.json(result);
   } catch (error) {
-    console.error('Get node tracker error:', error);
-    res.status(500).json({ error: 'Database error' });
+    R.sendError(res, error, 'Get node tracker error');
   }
 });
 
 // Save node tracker data for a session
+// API-13: real upserts in one transaction (no DELETE-all + INSERT); rows that are
+// no longer sent (or are now empty) are soft-deleted.
 app.post('/api/sessions/:sessionId/node-tracker', requireAuth, async (req, res) => {
   const sessionId = req.params.sessionId;
   const trackerData = req.body;
-  
   try {
-    // Check if session is completed
-    if (await isSessionCompleted(sessionId)) {
-      return res.status(403).json({ 
-        error: 'Cannot modify node tracker data - PM session is completed',
-        message: 'This PM session has been completed and cannot be modified. Create a new session to make changes.'
-      });
+    if (!trackerData || typeof trackerData !== 'object' || Array.isArray(trackerData)) {
+      return res.status(400).json({ error: 'Body must be an object keyed by node id' });
     }
-    
-    // First, delete existing tracker data for this session
-    await db.prepare('DELETE FROM session_node_tracker WHERE session_id = ?').run([sessionId]);
-    
-    // Insert new tracker data
-    let insertedCount = 0;
-    
-    for (const [nodeId, tracker] of Object.entries(trackerData)) {
-      // Only insert if at least one field has data
-      const hasData = tracker.completed || (tracker.notes && tracker.notes.trim());
-      
-      if (hasData) {
-        await db.prepare(`
-          INSERT INTO session_node_tracker (
-            session_id, node_id, completed, notes
-          ) VALUES (?, ?, ?, ?)
-        `).run([
-          sessionId,
-          parseInt(nodeId),
-          tracker.completed ? 1 : 0,
-          tracker.notes || null
-        ]);
-        insertedCount++;
+    const saved = await R.withTransaction(db, async () => {
+      await R.assertSessionWritable(db, sessionId, 'modify node tracker data');
+      const now = R.nowIso();
+      const keep = [];
+      for (const [nodeKey, tracker] of Object.entries(trackerData)) {
+        const nodeId = parseInt(nodeKey, 10);
+        if (!Number.isInteger(nodeId)) throw R.badRequest(`Invalid node id: ${nodeKey}`);
+        const notes = tracker && typeof tracker.notes === 'string' && tracker.notes.trim() ? tracker.notes : null;
+        const completed = tracker && tracker.completed ? 1 : 0;
+        if (!completed && !notes) continue;
+        keep.push(nodeId);
+        await R.run(db, `
+          INSERT INTO session_node_tracker (session_id, node_id, completed, notes, uuid, synced, deleted, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?)
+          ON CONFLICT(session_id, node_id) DO UPDATE SET
+            completed = excluded.completed, notes = excluded.notes, ${R.reviveSet('session_node_tracker')}, synced = 0, updated_at = excluded.updated_at
+          WHERE session_node_tracker.completed IS NOT excluded.completed
+             OR session_node_tracker.notes IS NOT excluded.notes
+             OR COALESCE(session_node_tracker.deleted, 0) != 0
+        `, [sessionId, nodeId, completed, notes, R.newUuid(), now, now]);
       }
-    }
-    
-    res.json({ 
-      success: true, 
-      message: `Node tracker data saved for ${insertedCount} nodes`
+      await R.markDeleted(db, 'session_node_tracker',
+        `session_id = ? ${keep.length ? `AND node_id NOT IN (${keep.map(() => '?').join(',')})` : ''}`,
+        [sessionId, ...keep], `node-tracker:${sessionId}:${now}`);
+      return keep.length;
     });
+    res.json({ success: true, message: `Node tracker data saved for ${saved} nodes` });
   } catch (error) {
-    console.error('Save node tracker error:', error);
-    res.status(500).json({ error: 'Database error' });
+    R.sendError(res, error, 'Save node tracker error');
   }
 });
 
 // Get diagnostics for a session
 app.get('/api/sessions/:sessionId/diagnostics', requireAuth, async (req, res) => {
-  const sessionId = req.params.sessionId;
-  
   try {
-    const diagnostics = await db.prepare(`
-      SELECT * FROM session_diagnostics 
-      WHERE session_id = ? AND (deleted IS NULL OR deleted = 0)
+    await require404Session(req.params.sessionId);
+    const diagnostics = await R.all(db, `
+      SELECT * FROM session_diagnostics
+      WHERE session_id = ? AND COALESCE(deleted, 0) = 0
       ORDER BY controller_name, card_number, channel_number
-    `).all([sessionId]);
-    
-    res.json(diagnostics);
+    `, [req.params.sessionId]);
+    // UI-13: also expose the text as `description` (what the React page reads)
+    res.json(diagnostics.map((d) => ({ ...d, description: d.error_description })));
   } catch (error) {
-    console.error('Get diagnostics error:', error);
-    res.status(500).json({ error: 'Database error' });
+    R.sendError(res, error, 'Get diagnostics error');
   }
 });
 
 // Clean up duplicate diagnostics for a session
 app.post('/api/sessions/:sessionId/diagnostics/cleanup', requireAuth, async (req, res) => {
   const sessionId = req.params.sessionId;
-  
   try {
-    // Check if session is completed
-    if (await isSessionCompleted(sessionId)) {
-      return res.status(403).json({ 
-        error: 'Cannot modify diagnostics - PM session is completed',
-        message: 'This PM session has been completed and cannot be modified. Create a new session to make changes.'
-      });
-    }
-    
-    // Find duplicates (same controller, card, channel but different IDs)
-    const duplicates = await db.prepare(`
-      SELECT controller_name, card_number, channel_number, COUNT(*) as count
-      FROM session_diagnostics 
-      WHERE session_id = ? AND (deleted IS NULL OR deleted = 0)
-      GROUP BY controller_name, card_number, channel_number
-      HAVING COUNT(*) > 1
-    `).all([sessionId]);
-    
-    let cleanedCount = 0;
-    
-    for (const duplicate of duplicates) {
-      // Get all records for this channel
-      const records = await db.prepare(`
-        SELECT * FROM session_diagnostics 
-        WHERE session_id = ? AND controller_name = ? AND card_number = ? AND channel_number = ?
-        AND (deleted IS NULL OR deleted = 0)
-        ORDER BY updated_at DESC
-      `).all([sessionId, duplicate.controller_name, duplicate.card_number, duplicate.channel_number]);
-      
-      // Keep the most recent one, delete the rest
-      for (let i = 1; i < records.length; i++) {
-        await db.prepare(`
-          UPDATE session_diagnostics SET 
-            deleted = 1, synced = 0, updated_at = CURRENT_TIMESTAMP 
-          WHERE id = ?
-        `).run([records[i].id]);
-        cleanedCount++;
-      }
-    }
-    
-    res.json({ 
-      success: true, 
-      message: `Cleaned up ${cleanedCount} duplicate diagnostics`,
-      duplicatesFound: duplicates.length,
-      recordsCleaned: cleanedCount
+    const result = await R.withTransaction(db, async () => {
+      await R.assertSessionWritable(db, sessionId, 'modify diagnostics');
+      const dup = await R.get(db, `
+        SELECT COUNT(*) AS n FROM (
+          SELECT 1 FROM session_diagnostics
+          WHERE session_id = ? AND COALESCE(deleted, 0) = 0
+          GROUP BY controller_name, card_number, channel_number
+          HAVING COUNT(*) > 1)
+      `, [sessionId]);
+      // per controller/card/channel keep the most recently EDITED row, else the oldest
+      // (the id the client already has); soft-delete the rest in one statement
+      const recordsCleaned = await R.markDeleted(db, 'session_diagnostics', `id IN (
+          SELECT id FROM (
+            SELECT id, ROW_NUMBER() OVER (
+              PARTITION BY controller_name, card_number, channel_number
+              ORDER BY CASE WHEN updated_at IS NOT created_at THEN updated_at END DESC, id ASC) AS rn
+            FROM session_diagnostics
+            WHERE session_id = ? AND COALESCE(deleted, 0) = 0)
+          WHERE rn > 1)`, [sessionId], `diagnostics-cleanup:${sessionId}:${R.nowIso()}`);
+      return { duplicatesFound: dup.n, recordsCleaned };
     });
+    res.json({ success: true, message: `Cleaned up ${result.recordsCleaned} duplicate diagnostics`, ...result });
   } catch (error) {
-    console.error('Cleanup diagnostics error:', error);
-    res.status(500).json({ error: 'Database error' });
+    R.sendError(res, error, 'Cleanup diagnostics error');
   }
 });
 
 // Save diagnostics for a session
+// Diagnostic fields from a request body. UI-13: `description` is accepted as an
+// alias of `error_description`. With partial=true only the sent fields are returned.
+function readDiagnostic(body, partial) {
+  body = body || {};
+  const out = {};
+  const intOrNull = (v, label, required) => {
+    if (v === undefined || v === null || v === '') {
+      if (required) throw R.badRequest(`${label} is required`);
+      return null;
+    }
+    const n = Number(v);
+    if (!Number.isInteger(n)) throw R.badRequest(`${label} must be an integer`);
+    return n;
+  };
+  if (!partial || R.has(body, 'controller_name')) out.controller_name = R.requireString(body, 'controller_name', 'controller_name');
+  if (!partial || R.has(body, 'card_number')) out.card_number = intOrNull(body.card_number, 'card_number', true);
+  if (!partial || R.has(body, 'channel_number')) out.channel_number = intOrNull(body.channel_number, 'channel_number', false);
+  if (!partial || R.has(body, 'error_type')) out.error_type = R.requireString(body, 'error_type', 'error_type');
+  const descKey = R.has(body, 'error_description') ? 'error_description' : (R.has(body, 'description') ? 'description' : null);
+  if (descKey) out.error_description = body[descKey] === null ? null : String(body[descKey]);
+  else if (!partial) out.error_description = null;
+  if (R.has(body, 'notes')) out.notes = body.notes === null ? null : String(body.notes);
+  else if (!partial) out.notes = null;
+  return out;
+}
+
 app.post('/api/sessions/:sessionId/diagnostics', requireAuth, async (req, res) => {
   const sessionId = req.params.sessionId;
-  const diagnostic = req.body;
-  
   try {
-    // Check if session is completed
-    if (await isSessionCompleted(sessionId)) {
-      return res.status(403).json({ 
-        error: 'Cannot modify diagnostics - PM session is completed',
-        message: 'This PM session has been completed and cannot be modified. Create a new session to make changes.'
-      });
-    }
-    
-    const result = await db.prepare(`
-      INSERT INTO session_diagnostics (
-        session_id, controller_name, card_number, channel_number, 
-        error_type, error_description, notes, synced
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, 0)
-    `).run([
-      sessionId,
-      diagnostic.controller_name,
-      diagnostic.card_number,
-      diagnostic.channel_number || null,
-      diagnostic.error_type,
-      diagnostic.error_description || null,
-      diagnostic.notes || null
-    ]);
-    
-    res.json({ 
-      success: true, 
-      id: result.lastInsertRowid,
-      message: 'Diagnostic saved successfully'
-    });
+    const d = readDiagnostic(req.body, false);
+    await R.assertSessionWritable(db, sessionId, 'modify diagnostics');
+    const now = R.nowIso();
+    const result = await R.run(db, `
+      INSERT INTO session_diagnostics (session_id, controller_name, card_number, channel_number,
+        error_type, error_description, notes, uuid, synced, deleted, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
+    `, [sessionId, d.controller_name, d.card_number, d.channel_number, d.error_type, d.error_description, d.notes, R.newUuid(), now, now]);
+    res.json({ success: true, id: result.lastID, message: 'Diagnostic saved successfully' });
   } catch (error) {
-    console.error('Save diagnostic error:', error);
-    res.status(500).json({ error: 'Database error' });
+    R.sendError(res, error, 'Save diagnostic error');
   }
 });
 
 // Update diagnostic
 app.put('/api/sessions/:sessionId/diagnostics/:diagnosticId', requireAuth, async (req, res) => {
-  const sessionId = req.params.sessionId;
-  const diagnosticId = req.params.diagnosticId;
-  const diagnostic = req.body;
-  
+  const { sessionId, diagnosticId } = req.params;
   try {
-    // Check if session is completed
-    if (await isSessionCompleted(sessionId)) {
-      return res.status(403).json({ 
-        error: 'Cannot modify diagnostics - PM session is completed',
-        message: 'This PM session has been completed and cannot be modified. Create a new session to make changes.'
-      });
-    }
-    
-    const result = await db.prepare(`
-      UPDATE session_diagnostics SET
-        controller_name = ?, card_number = ?, channel_number = ?,
-        error_type = ?, error_description = ?, notes = ?, 
-        synced = 0, updated_at = CURRENT_TIMESTAMP
-      WHERE id = ? AND session_id = ?
-    `).run([
-      diagnostic.controller_name,
-      diagnostic.card_number,
-      diagnostic.channel_number || null,
-      diagnostic.error_type,
-      diagnostic.error_description || null,
-      diagnostic.notes || null,
-      diagnosticId,
-      sessionId
-    ]);
-    
-    if (result.changes === 0) {
-      return res.status(404).json({ error: 'Diagnostic not found' });
-    }
-    
+    const d = readDiagnostic(req.body, true);
+    await R.assertSessionWritable(db, sessionId, 'modify diagnostics');
+    const existing = await R.get(db, `SELECT id FROM session_diagnostics WHERE id = ? AND session_id = ? AND COALESCE(deleted, 0) = 0`, [diagnosticId, sessionId]);
+    if (!existing) return res.status(404).json({ error: 'Diagnostic not found' });
+    const cols = Object.keys(d);
+    if (!cols.length) return res.status(400).json({ error: 'No fields to update' });
+    await R.run(db, `UPDATE session_diagnostics SET ${cols.map((c) => `${c} = ?`).join(', ')}, synced = 0, updated_at = ? WHERE id = ?`,
+      [...cols.map((c) => d[c]), R.nowIso(), diagnosticId]);
     res.json({ success: true, message: 'Diagnostic updated successfully' });
   } catch (error) {
-    console.error('Update diagnostic error:', error);
-    res.status(500).json({ error: 'Database error' });
+    R.sendError(res, error, 'Update diagnostic error');
   }
 });
 
 // Delete diagnostic (soft delete for sync)
 app.delete('/api/sessions/:sessionId/diagnostics/:diagnosticId', requireAuth, async (req, res) => {
-  const sessionId = req.params.sessionId;
-  const diagnosticId = req.params.diagnosticId;
-  
+  const { sessionId, diagnosticId } = req.params;
   try {
-    // Check if session is completed
-    if (await isSessionCompleted(sessionId)) {
-      return res.status(403).json({ 
-        error: 'Cannot modify diagnostics - PM session is completed',
-        message: 'This PM session has been completed and cannot be modified. Create a new session to make changes.'
-      });
-    }
-    
-    // Soft delete for sync tracking
-    const result = await db.prepare(`
-      UPDATE session_diagnostics SET 
-        deleted = 1, synced = 0, updated_at = CURRENT_TIMESTAMP 
-      WHERE id = ? AND session_id = ?
-    `).run([diagnosticId, sessionId]);
-    
-    if (result.changes === 0) {
-      return res.status(404).json({ error: 'Diagnostic not found' });
-    }
-    
+    await R.assertSessionWritable(db, sessionId, 'modify diagnostics');
+    const existing = await R.get(db, `SELECT id FROM session_diagnostics WHERE id = ? AND session_id = ? AND COALESCE(deleted, 0) = 0`, [diagnosticId, sessionId]);
+    if (!existing) return res.status(404).json({ error: 'Diagnostic not found' });
+    await softDeleteCascade(db, 'session_diagnostics', existing.id);
     res.json({ success: true, message: 'Diagnostic marked for deletion and will be synced to cloud' });
   } catch (error) {
-    console.error('Delete diagnostic error:', error);
-    res.status(500).json({ error: 'Database error' });
+    R.sendError(res, error, 'Delete diagnostic error');
   }
 });
 
 // PM Notes API Endpoints
 
 // Get PM notes for a session
+function parsePmNotesRow(row) {
+  if (!row) return row;
+  const tasks = parseJsonField(row.common_tasks, []);
+  return { ...row, common_tasks: Array.isArray(tasks) ? tasks : [] };
+}
+
 app.get('/api/sessions/:sessionId/pm-notes', requireAuth, async (req, res) => {
-  const { sessionId } = req.params;
-  
   try {
-    const pmNotes = await new Promise((resolve, reject) => {
-      db.get(
-        'SELECT * FROM session_pm_notes WHERE session_id = ? AND deleted = 0',
-        [sessionId],
-        (err, row) => {
-          if (err) reject(err);
-          else resolve(row);
-        }
-      );
-    });
-    
-    if (!pmNotes) {
-      return res.status(404).json({ error: 'PM Notes not found' });
-    }
-    
-    // Parse common_tasks JSON if it exists
-    if (pmNotes.common_tasks) {
-      try {
-        pmNotes.common_tasks = JSON.parse(pmNotes.common_tasks);
-      } catch (e) {
-        pmNotes.common_tasks = [];
-      }
-    } else {
-      pmNotes.common_tasks = [];
-    }
-    
-    res.json(pmNotes);
+    await require404Session(req.params.sessionId);
+    const pmNotes = await R.get(db, `SELECT * FROM session_pm_notes WHERE session_id = ? AND COALESCE(deleted, 0) = 0`, [req.params.sessionId]);
+    if (!pmNotes) return res.json({}); // no notes yet: 200 {} (the React page treats {} as empty)
+    res.json(parsePmNotesRow(pmNotes));
   } catch (error) {
-    console.error('Get PM notes error:', error);
-    res.status(500).json({ error: 'Database error' });
+    R.sendError(res, error, 'Get PM notes error');
   }
 });
 
 // Save PM notes for a session
+// API-13: race-free upsert on UNIQUE(session_id); only the sent fields change.
 app.post('/api/sessions/:sessionId/pm-notes', requireAuth, async (req, res) => {
   const { sessionId } = req.params;
-  const { common_tasks, additional_work_notes, troubleshooting_notes, recommendations_notes } = req.body;
-  
   try {
-    // Generate UUID for sync
-    const uuid = require('crypto').randomUUID();
-    const now = new Date().toISOString();
-    
-    // Convert common_tasks array to JSON string
-    const commonTasksJson = JSON.stringify(common_tasks || []);
-    
-    // Check if PM notes already exist for this session
-    const existingNotes = await new Promise((resolve, reject) => {
-      db.get(
-        'SELECT id FROM session_pm_notes WHERE session_id = ? AND deleted = 0',
-        [sessionId],
-        (err, row) => {
-          if (err) reject(err);
-          else resolve(row);
-        }
-      );
-    });
-    
-    let pmNotes;
-    
-    if (existingNotes) {
-      // Update existing notes
-      pmNotes = await new Promise((resolve, reject) => {
-        db.run(
-          'UPDATE session_pm_notes SET common_tasks = ?, additional_work_notes = ?, troubleshooting_notes = ?, recommendations_notes = ?, synced = 0, updated_at = ? WHERE session_id = ? AND deleted = 0',
-          [commonTasksJson, additional_work_notes, troubleshooting_notes, recommendations_notes, now, sessionId],
-          function(err) {
-            if (err) reject(err);
-            else {
-              // Get the updated record
-              db.get(
-                'SELECT * FROM session_pm_notes WHERE session_id = ? AND deleted = 0',
-                [sessionId],
-                (err, row) => {
-                  if (err) reject(err);
-                  else {
-                    // Parse common_tasks back to array
-                    if (row.common_tasks) {
-                      try {
-                        row.common_tasks = JSON.parse(row.common_tasks);
-                      } catch (e) {
-                        row.common_tasks = [];
-                      }
-                    } else {
-                      row.common_tasks = [];
-                    }
-                    resolve(row);
-                  }
-                }
-              );
-            }
-          }
-        );
-      });
-    } else {
-      // Create new notes
-      pmNotes = await new Promise((resolve, reject) => {
-        db.run(
-          'INSERT INTO session_pm_notes (session_id, common_tasks, additional_work_notes, troubleshooting_notes, recommendations_notes, uuid, synced, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)',
-          [sessionId, commonTasksJson, additional_work_notes, troubleshooting_notes, recommendations_notes, uuid, now, now],
-          function(err) {
-            if (err) reject(err);
-            else {
-              // Get the created record
-              db.get(
-                'SELECT * FROM session_pm_notes WHERE id = ?',
-                [this.lastID],
-                (err, row) => {
-                  if (err) reject(err);
-                  else {
-                    // Parse common_tasks back to array
-                    if (row.common_tasks) {
-                      try {
-                        row.common_tasks = JSON.parse(row.common_tasks);
-                      } catch (e) {
-                        row.common_tasks = [];
-                      }
-                    } else {
-                      row.common_tasks = [];
-                    }
-                    resolve(row);
-                  }
-                }
-              );
-            }
-          }
-        );
-      });
+    const body = req.body || {};
+    if (R.has(body, 'common_tasks') && body.common_tasks !== null && !Array.isArray(body.common_tasks)) {
+      return res.status(400).json({ error: 'common_tasks must be an array' });
     }
-    
-    res.json(pmNotes);
+    await R.assertSessionWritable(db, sessionId, 'modify PM notes');
+    const values = {};
+    if (R.has(body, 'common_tasks')) values.common_tasks = JSON.stringify(body.common_tasks || []);
+    for (const f of ['additional_work_notes', 'troubleshooting_notes', 'recommendations_notes']) {
+      if (R.has(body, f)) values[f] = body[f] === null ? null : String(body[f]);
+    }
+    const cols = Object.keys(values);
+    const now = R.nowIso();
+    await R.run(db, `
+      INSERT INTO session_pm_notes (session_id, ${cols.map((c) => `${c}, `).join('')}uuid, synced, deleted, created_at, updated_at)
+      VALUES (?, ${cols.map(() => '?, ').join('')}?, 0, 0, ?, ?)
+      ON CONFLICT(session_id) DO UPDATE SET
+        ${cols.map((c) => `${c} = excluded.${c}, `).join('')}${R.reviveSet('session_pm_notes')}, synced = 0, updated_at = excluded.updated_at
+    `, [sessionId, ...cols.map((c) => values[c]), R.newUuid(), now, now]);
+    const row = await R.get(db, `SELECT * FROM session_pm_notes WHERE session_id = ?`, [sessionId]);
+    res.json(parsePmNotesRow(row));
   } catch (error) {
-    console.error('Save PM notes error:', error);
-    res.status(500).json({ error: 'Database error' });
+    R.sendError(res, error, 'Save PM notes error');
   }
 });
 
@@ -6514,31 +5888,41 @@ app.get('/api/sessions/:sessionId/ii-documents', requireAuth, async (req, res) =
   const { sessionId } = req.params;
   
   try {
-    const documents = await db.prepare('SELECT * FROM session_ii_documents WHERE session_id = ? AND deleted = 0 ORDER BY created_at').all([sessionId]);
+    await require404Session(sessionId);
+    const documents = await db.prepare('SELECT * FROM session_ii_documents WHERE session_id = ? AND COALESCE(deleted, 0) = 0 ORDER BY created_at').all([sessionId]);
     res.json(documents);
   } catch (error) {
-    console.error('Get I&I documents error:', error);
-    res.status(500).json({ error: 'Database error' });
+    R.sendError(res, error, 'Get I&I documents error');
   }
 });
 
 // Create new I&I document
+// I&I write helpers: live document + lock on its session.
+async function getWritableIIDocument(documentId, what) {
+  const doc = await R.get(db, `SELECT * FROM session_ii_documents WHERE id = ? AND COALESCE(deleted, 0) = 0`, [documentId]);
+  if (!doc) throw R.notFound('Document not found');
+  await R.assertSessionWritable(db, doc.session_id, what);
+  return doc;
+}
+const II_DOC_FIELDS = ['document_name', 'deltav_system_id', 'location', 'performed_by', 'date_performed'];
+
 app.post('/api/sessions/:sessionId/ii-documents', requireAuth, async (req, res) => {
   const { sessionId } = req.params;
-  const { document_name, deltav_system_id, location } = req.body;
-  
   try {
-    const documentId = require('uuid').v4();
-    const uuid = require('crypto').randomUUID();
-    const now = new Date().toISOString();
-    
-    await db.prepare('INSERT INTO session_ii_documents (id, session_id, document_name, deltav_system_id, location, uuid, synced, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)').run([documentId, sessionId, document_name, deltav_system_id, location, uuid, now, now]);
-    
-    const document = await db.prepare('SELECT * FROM session_ii_documents WHERE id = ?').get([documentId]);
-    res.json(document);
+    const body = req.body || {};
+    const documentName = R.requireString(body, 'document_name', 'Document name');
+    await R.assertSessionWritable(db, sessionId, 'add an I&I document');
+    const documentId = uuidv4();
+    const now = R.nowIso();
+    await R.run(db, `
+      INSERT INTO session_ii_documents (id, session_id, document_name, deltav_system_id, location, performed_by, date_performed,
+                                        uuid, synced, deleted, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
+    `, [documentId, sessionId, documentName, optText(body.deltav_system_id), optText(body.location), optText(body.performed_by),
+      body.date_performed || null, R.newUuid(), now, now]);
+    res.json(await R.get(db, 'SELECT * FROM session_ii_documents WHERE id = ?', [documentId]));
   } catch (error) {
-    console.error('Create I&I document error:', error);
-    res.status(500).json({ error: 'Database error' });
+    R.sendError(res, error, 'Create I&I document error');
   }
 });
 
@@ -6547,7 +5931,7 @@ app.get('/api/ii-documents/:documentId', requireAuth, async (req, res) => {
   const { documentId } = req.params;
   
   try {
-    const document = await db.prepare('SELECT * FROM session_ii_documents WHERE id = ? AND deleted = 0').get([documentId]);
+    const document = await db.prepare('SELECT * FROM session_ii_documents WHERE id = ? AND COALESCE(deleted, 0) = 0').get([documentId]);
     if (!document) {
       return res.status(404).json({ error: 'Document not found' });
     }
@@ -6561,21 +5945,19 @@ app.get('/api/ii-documents/:documentId', requireAuth, async (req, res) => {
 // Save I&I header information for a session
 app.post('/api/sessions/:sessionId/ii-header', requireAuth, async (req, res) => {
   const { sessionId } = req.params;
-  const { deltav_system_id, ii_location, ii_performed_by, ii_date_performed, ii_customer_name } = req.body;
-  
   try {
-    const now = new Date().toISOString();
-    
-    // Update the session with header information
-    await db.prepare('UPDATE sessions SET deltav_system_id = ?, ii_location = ?, ii_performed_by = ?, ii_date_performed = ?, ii_customer_name = ?, updated_at = ? WHERE id = ?').run([deltav_system_id, ii_location, ii_performed_by, ii_date_performed, ii_customer_name, now, sessionId]);
-    
-    // Get the updated session
-    const session = await db.prepare('SELECT * FROM sessions WHERE id = ?').get([sessionId]);
-    
-    res.json(session);
+    const body = req.body || {};
+    await R.assertSessionWritable(db, sessionId, 'modify the I&I header');
+    // API-11: only the sent fields change
+    const { sets, params } = R.buildPartialSet(body, {
+      deltav_system_id: optText, ii_location: optText, ii_performed_by: optText, ii_date_performed: true, ii_customer_name: optText,
+    });
+    if (sets.length) {
+      await R.run(db, `UPDATE sessions SET ${sets.join(', ')}, synced = 0, updated_at = ? WHERE id = ?`, [...params, R.nowIso(), sessionId]);
+    }
+    res.json(await R.get(db, 'SELECT * FROM sessions WHERE id = ?', [sessionId]));
   } catch (error) {
-    console.error('Save I&I header error:', error);
-    res.status(500).json({ error: 'Database error' });
+    R.sendError(res, error, 'Save I&I header error');
   }
 });
 
@@ -6586,7 +5968,7 @@ app.get('/api/ii-documents/:documentId/ii-equipment', requireAuth, async (req, r
   console.log(`🔍 DEBUG: Getting I&I equipment for document ID: ${documentId}`);
   
   try {
-    const equipment = await db.prepare('SELECT * FROM session_ii_equipment WHERE document_id = ? AND deleted = 0').get([documentId]);
+    const equipment = await db.prepare('SELECT * FROM session_ii_equipment WHERE document_id = ? AND COALESCE(deleted, 0) = 0').get([documentId]);
     console.log(`✅ DEBUG: Found equipment:`, equipment);
     res.json(equipment || {});
   } catch (error) {
@@ -6599,41 +5981,26 @@ app.get('/api/ii-documents/:documentId/ii-equipment', requireAuth, async (req, r
 // Save I&I equipment checklist for a document
 app.post('/api/ii-documents/:documentId/ii-equipment', requireAuth, async (req, res) => {
   const { documentId } = req.params;
-  const { clamp_on_rms_ammeter, digit_dvm, fluke_1630_earth_ground, fluke_mt8200_micromapper, notes } = req.body;
-  
-  console.log(`🔍 DEBUG: Saving I&I equipment for document ID: ${documentId}`);
-  
   try {
-    // Get the session_id for this document
-    const document = await db.prepare('SELECT session_id FROM session_ii_documents WHERE id = ?').get([documentId]);
-    if (!document) {
-      return res.status(404).json({ error: 'Document not found' });
+    const body = req.body || {};
+    const doc = await getWritableIIDocument(documentId, 'modify I&I equipment');
+    const values = {};
+    for (const f of ['clamp_on_rms_ammeter', 'digit_dvm', 'fluke_1630_earth_ground', 'fluke_mt8200_micromapper']) {
+      if (R.has(body, f)) values[f] = body[f] ? 1 : 0;
     }
-    
-    const sessionId = document.session_id;
-    console.log(`🔍 DEBUG: Found session_id: ${sessionId} for document: ${documentId}`);
-    
-    const uuid = require('crypto').randomUUID();
-    const now = new Date().toISOString();
-    
-    const existing = await db.prepare('SELECT id FROM session_ii_equipment WHERE document_id = ? AND deleted = 0').get([documentId]);
-    
-    let equipment;
-    if (existing) {
-      console.log(`🔍 DEBUG: Updating existing equipment record`);
-      await db.prepare('UPDATE session_ii_equipment SET clamp_on_rms_ammeter = ?, digit_dvm = ?, fluke_1630_earth_ground = ?, fluke_mt8200_micromapper = ?, notes = ?, synced = 0, updated_at = ? WHERE document_id = ? AND deleted = 0').run([clamp_on_rms_ammeter, digit_dvm, fluke_1630_earth_ground, fluke_mt8200_micromapper, notes, now, documentId]);
-      equipment = await db.prepare('SELECT * FROM session_ii_equipment WHERE document_id = ? AND deleted = 0').get([documentId]);
-    } else {
-      console.log(`🔍 DEBUG: Creating new equipment record with session_id: ${sessionId} and document_id: ${documentId}`);
-      await db.prepare('INSERT INTO session_ii_equipment (session_id, document_id, clamp_on_rms_ammeter, digit_dvm, fluke_1630_earth_ground, fluke_mt8200_micromapper, notes, uuid, synced, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)').run([sessionId, documentId, clamp_on_rms_ammeter, digit_dvm, fluke_1630_earth_ground, fluke_mt8200_micromapper, notes, uuid, now, now]);
-      equipment = await db.prepare('SELECT * FROM session_ii_equipment WHERE document_id = ? AND deleted = 0').get([documentId]);
-    }
-    
-    console.log(`✅ DEBUG: Successfully saved equipment:`, equipment);
-    res.json(equipment);
+    if (R.has(body, 'notes')) values.notes = body.notes === null ? null : String(body.notes);
+    const cols = Object.keys(values);
+    const now = R.nowIso();
+    // API-13: upsert on UNIQUE(document_id), keeps id/uuid
+    await R.run(db, `
+      INSERT INTO session_ii_equipment (session_id, document_id, ${cols.map((c) => `${c}, `).join('')}uuid, synced, deleted, created_at, updated_at)
+      VALUES (?, ?, ${cols.map(() => '?, ').join('')}?, 0, 0, ?, ?)
+      ON CONFLICT(document_id) DO UPDATE SET
+        ${cols.map((c) => `${c} = excluded.${c}, `).join('')}session_id = excluded.session_id, ${R.reviveSet('session_ii_equipment')}, synced = 0, updated_at = excluded.updated_at
+    `, [doc.session_id, documentId, ...cols.map((c) => values[c]), R.newUuid(), now, now]);
+    res.json(await R.get(db, `SELECT * FROM session_ii_equipment WHERE document_id = ?`, [documentId]));
   } catch (error) {
-    console.error('❌ DEBUG: Save I&I equipment error:', error);
-    res.status(500).json({ error: 'Database error' });
+    R.sendError(res, error, 'Save I&I equipment error');
   }
 });
 
@@ -6644,7 +6011,7 @@ app.get('/api/ii-documents/:documentId/ii-checklist', requireAuth, async (req, r
   console.log(`🔍 DEBUG: Getting I&I checklist for document ID: ${documentId}`);
   
   try {
-    const items = await db.prepare('SELECT * FROM session_ii_checklist WHERE document_id = ? AND deleted = 0 ORDER BY section_name, item_name').all([documentId]);
+    const items = await db.prepare('SELECT * FROM session_ii_checklist WHERE document_id = ? AND COALESCE(deleted, 0) = 0 ORDER BY section_name, item_name').all([documentId]);
     console.log(`✅ DEBUG: Found ${items.length} checklist items`);
     res.json(items);
   } catch (error) {
@@ -6655,48 +6022,43 @@ app.get('/api/ii-documents/:documentId/ii-checklist', requireAuth, async (req, r
 });
 
 // Save I&I checklist item for a document
+// Upsert one checklist item (document_id, section_name, item_name). The table has no
+// UNIQUE index on those columns, so UPDATE-then-INSERT runs inside one transaction.
 app.post('/api/ii-documents/:documentId/ii-checklist', requireAuth, async (req, res) => {
   const { documentId } = req.params;
-  const { section_name, item_name, answer, comments, performed_by, date_completed, measurement_ohms, measurement_ac_ma, measurement_dc_ma, measurement_voltage, measurement_frequency } = req.body;
-  
-  console.log(`🔍 DEBUG: Saving I&I checklist item for document ID: ${documentId}, section: ${section_name}, item: ${item_name}`);
-  
   try {
-    // Get the session_id for this document
-    const document = await db.prepare('SELECT session_id FROM session_ii_documents WHERE id = ?').get([documentId]);
-    if (!document) {
-      return res.status(404).json({ error: 'Document not found' });
-    }
-    
-    const sessionId = document.session_id;
-    console.log(`🔍 DEBUG: Found session_id: ${sessionId} for document: ${documentId}`);
-    
-    const uuid = require('crypto').randomUUID();
-    const now = new Date().toISOString();
-    
-    // Check if item already exists
-    const existing = await db.prepare('SELECT id FROM session_ii_checklist WHERE document_id = ? AND section_name = ? AND item_name = ? AND deleted = 0').get([documentId, section_name, item_name]);
-    
-    let item;
-    if (existing) {
-      console.log(`🔍 DEBUG: Updating existing checklist item`);
-      await db.prepare('UPDATE session_ii_checklist SET answer = ?, comments = ?, performed_by = ?, date_completed = ?, measurement_ohms = ?, measurement_ac_ma = ?, measurement_dc_ma = ?, measurement_voltage = ?, measurement_frequency = ?, synced = 0, updated_at = ? WHERE id = ?').run([answer, comments, performed_by, date_completed, measurement_ohms, measurement_ac_ma, measurement_dc_ma, measurement_voltage, measurement_frequency, now, existing.id]);
-      item = await db.prepare('SELECT * FROM session_ii_checklist WHERE id = ?').get([existing.id]);
-    } else {
-      console.log(`🔍 DEBUG: Creating new checklist item with session_id: ${sessionId} and document_id: ${documentId}`);
-      console.log(`🔍 DEBUG: Insert values:`, {
-        sessionId, documentId, section_name, item_name, answer, comments, performed_by, date_completed,
-        measurement_ohms, measurement_ac_ma, measurement_dc_ma, measurement_voltage, measurement_frequency
-      });
-      await db.prepare('INSERT INTO session_ii_checklist (session_id, document_id, section_name, item_name, answer, comments, performed_by, date_completed, measurement_ohms, measurement_ac_ma, measurement_dc_ma, measurement_voltage, measurement_frequency, uuid, synced, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)').run([sessionId, documentId, section_name, item_name, answer, comments, performed_by, date_completed, measurement_ohms, measurement_ac_ma, measurement_dc_ma, measurement_voltage, measurement_frequency, uuid, now, now]);
-      item = await db.prepare('SELECT * FROM session_ii_checklist WHERE document_id = ? AND section_name = ? AND item_name = ? AND deleted = 0').get([documentId, section_name, item_name]);
-    }
-    
-    console.log(`✅ DEBUG: Successfully saved checklist item:`, item);
-    res.json(item);
+    const body = req.body || {};
+    const sectionName = R.requireString(body, 'section_name', 'section_name');
+    const itemName = R.requireString(body, 'item_name', 'item_name');
+    const fields = ['answer', 'comments', 'performed_by', 'date_completed', 'enclosure_location', 'breaker_location', 'recorded_value',
+      'measurement_ohms', 'measurement_ac_ma', 'measurement_dc_ma', 'measurement_voltage', 'measurement_frequency'];
+    const values = {};
+    for (const f of fields) if (R.has(body, f)) values[f] = body[f] === null ? null : String(body[f]);
+    const cols = Object.keys(values);
+    const itemId = await R.withTransaction(db, async () => {
+      const doc = await getWritableIIDocument(documentId, 'modify the I&I checklist');
+      const now = R.nowIso();
+      const existing = await R.get(db, `
+        SELECT id FROM session_ii_checklist
+        WHERE document_id = ? AND section_name = ? AND item_name = ? AND COALESCE(deleted, 0) = 0
+        ORDER BY id LIMIT 1
+      `, [documentId, sectionName, itemName]);
+      if (existing) {
+        if (cols.length) {
+          await R.run(db, `UPDATE session_ii_checklist SET ${cols.map((c) => `${c} = ?`).join(', ')}, synced = 0, updated_at = ? WHERE id = ?`,
+            [...cols.map((c) => values[c]), now, existing.id]);
+        }
+        return existing.id;
+      }
+      const r = await R.run(db, `
+        INSERT INTO session_ii_checklist (session_id, document_id, section_name, item_name, ${cols.map((c) => `${c}, `).join('')}uuid, synced, deleted, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ${cols.map(() => '?, ').join('')}?, 0, 0, ?, ?)
+      `, [doc.session_id, documentId, sectionName, itemName, ...cols.map((c) => values[c]), R.newUuid(), now, now]);
+      return r.lastID;
+    });
+    res.json(await R.get(db, 'SELECT * FROM session_ii_checklist WHERE id = ?', [itemId]));
   } catch (error) {
-    console.error('❌ DEBUG: Save I&I checklist item error:', error);
-    res.status(500).json({ error: 'Database error' });
+    R.sendError(res, error, 'Save I&I checklist item error');
   }
 });
 
@@ -6705,7 +6067,7 @@ app.get('/api/ii-documents/:documentId/ii-equipment-used', requireAuth, async (r
   const { documentId } = req.params;
   
   try {
-    const equipment = await db.prepare('SELECT * FROM session_ii_equipment_used WHERE document_id = ? AND deleted = 0 ORDER BY manufacturer, type').all([documentId]);
+    const equipment = await db.prepare('SELECT * FROM session_ii_equipment_used WHERE document_id = ? AND COALESCE(deleted, 0) = 0 ORDER BY manufacturer, type').all([documentId]);
     res.json(equipment);
   } catch (error) {
     console.error('Get I&I equipment used error:', error);
@@ -6716,146 +6078,94 @@ app.get('/api/ii-documents/:documentId/ii-equipment-used', requireAuth, async (r
 // Save I&I equipment used for a document
 app.post('/api/ii-documents/:documentId/ii-equipment-used', requireAuth, async (req, res) => {
   const { documentId } = req.params;
-  const { manufacturer, type, serial_number, recalibration_date, used_in_section } = req.body;
-  
   try {
-    // Get the session_id for this document
-    const document = await db.prepare('SELECT session_id FROM session_ii_documents WHERE id = ?').get([documentId]);
-    if (!document) {
-      return res.status(404).json({ error: 'Document not found' });
-    }
-    
-    const sessionId = document.session_id;
-    const uuid = require('crypto').randomUUID();
-    const now = new Date().toISOString();
-    
-    await db.prepare('INSERT INTO session_ii_equipment_used (session_id, document_id, manufacturer, type, serial_number, recalibration_date, used_in_section, uuid, synced, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)').run([sessionId, documentId, manufacturer, type, serial_number, recalibration_date, used_in_section, uuid, now, now]);
-    
-    const equipment = await db.prepare('SELECT * FROM session_ii_equipment_used WHERE document_id = ? AND deleted = 0 ORDER BY manufacturer, type').all([documentId]);
-    res.json(equipment);
+    const body = req.body || {};
+    const doc = await getWritableIIDocument(documentId, 'modify I&I equipment');
+    const now = R.nowIso();
+    await R.run(db, `
+      INSERT INTO session_ii_equipment_used (session_id, document_id, manufacturer, type, serial_number, recalibration_date, used_in_section,
+                                             uuid, synced, deleted, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
+    `, [doc.session_id, documentId, optText(body.manufacturer), optText(body.type), optText(body.serial_number),
+      body.recalibration_date || null, optText(body.used_in_section), R.newUuid(), now, now]);
+    res.json(await R.all(db, `SELECT * FROM session_ii_equipment_used WHERE document_id = ? AND COALESCE(deleted, 0) = 0 ORDER BY manufacturer, type`, [documentId]));
   } catch (error) {
-    console.error('Save I&I equipment used error:', error);
-    res.status(500).json({ error: 'Database error' });
+    R.sendError(res, error, 'Save I&I equipment used error');
   }
 });
 
 // Delete I&I equipment used item
 app.delete('/api/ii-equipment-used/:itemId', requireAuth, async (req, res) => {
   const { itemId } = req.params;
-  
   try {
-    await db.prepare('UPDATE session_ii_equipment_used SET deleted = 1, synced = 0, updated_at = ? WHERE id = ?').run([new Date().toISOString(), itemId]);
+    const item = await R.get(db, `SELECT id, document_id FROM session_ii_equipment_used WHERE id = ? AND COALESCE(deleted, 0) = 0`, [itemId]);
+    if (!item) return res.status(404).json({ error: 'Equipment item not found' });
+    await getWritableIIDocument(item.document_id, 'modify I&I equipment');
+    await softDeleteCascade(db, 'session_ii_equipment_used', item.id);
     res.json({ success: true });
   } catch (error) {
-    console.error('Delete I&I equipment used error:', error);
-    res.status(500).json({ error: 'Database error' });
+    R.sendError(res, error, 'Delete I&I equipment used error');
   }
 });
 
 // Update I&I document
 app.put('/api/ii-documents/:documentId', requireAuth, async (req, res) => {
   const { documentId } = req.params;
-  const { document_name, deltav_system_id, location, performed_by, date_performed } = req.body;
-  
   try {
-    const now = new Date().toISOString();
-    
-    await db.prepare('UPDATE session_ii_documents SET document_name = ?, deltav_system_id = ?, location = ?, performed_by = ?, date_performed = ?, synced = 0, updated_at = ? WHERE id = ? AND deleted = 0').run([document_name, deltav_system_id, location, performed_by, date_performed, now, documentId]);
-    
-    const document = await db.prepare('SELECT * FROM session_ii_documents WHERE id = ? AND deleted = 0').get([documentId]);
-    res.json(document);
+    const body = req.body || {};
+    await getWritableIIDocument(documentId, 'modify an I&I document');
+    if (R.has(body, 'document_name')) R.requireString(body, 'document_name', 'Document name');
+    // API-11: only the sent fields change
+    const fields = {};
+    for (const f of II_DOC_FIELDS) fields[f] = f === 'date_performed' ? (v) => v || null : optText;
+    const { sets, params } = R.buildPartialSet(body, fields);
+    if (sets.length) {
+      await R.run(db, `UPDATE session_ii_documents SET ${sets.join(', ')}, synced = 0, updated_at = ? WHERE id = ?`, [...params, R.nowIso(), documentId]);
+    }
+    res.json(await R.get(db, 'SELECT * FROM session_ii_documents WHERE id = ?', [documentId]));
   } catch (error) {
-    console.error('Update I&I document error:', error);
-    res.status(500).json({ error: 'Database error' });
+    R.sendError(res, error, 'Update I&I document error');
   }
 });
 
 // Delete I&I document
 app.delete('/api/ii-documents/:documentId', requireAuth, async (req, res) => {
   const { documentId } = req.params;
-  
   try {
-    const now = new Date().toISOString();
-    
-    // Soft delete the document
-    await db.prepare('UPDATE session_ii_documents SET deleted = 1, synced = 0, updated_at = ? WHERE id = ?').run([now, documentId]);
-    
-    // Soft delete related data
-    await db.prepare('UPDATE session_ii_equipment SET deleted = 1, synced = 0, updated_at = ? WHERE document_id = ?').run([now, documentId]);
-    await db.prepare('UPDATE session_ii_checklist SET deleted = 1, synced = 0, updated_at = ? WHERE document_id = ?').run([now, documentId]);
-    await db.prepare('UPDATE session_ii_equipment_used SET deleted = 1, synced = 0, updated_at = ? WHERE document_id = ?').run([now, documentId]);
-    
-    res.json({ success: true });
+    await getWritableIIDocument(documentId, 'delete an I&I document');
+    // soft delete of the document and its equipment/checklist/equipment-used rows, atomically
+    const result = await softDeleteCascade(db, 'session_ii_documents', documentId);
+    if (!result.deleted.session_ii_documents) return res.status(404).json({ error: 'Document not found' });
+    res.json({ success: true, deleted: result.deleted });
   } catch (error) {
-    console.error('Delete I&I document error:', error);
-    res.status(500).json({ error: 'Database error' });
+    R.sendError(res, error, 'Delete I&I document error');
   }
 });
 
 // Export I&I document as PDF
 app.post('/api/ii-documents/:documentId/export-pdf', requireAuth, async (req, res) => {
   const { documentId } = req.params;
-  
   try {
-    // Get document details
-    const document = await db.prepare('SELECT * FROM session_ii_documents WHERE id = ? AND deleted = 0').get([documentId]);
-    if (!document) {
-      return res.status(404).json({ error: 'Document not found' });
-    }
-    
-    // Get session details
-    const session = await db.prepare(`
+    const document = await R.get(db, `SELECT * FROM session_ii_documents WHERE id = ? AND COALESCE(deleted, 0) = 0`, [documentId]);
+    if (!document) return res.status(404).json({ error: 'Document not found' });
+    const session = await R.get(db, `
       SELECT s.*, c.name as customer_name, c.location as customer_location
       FROM sessions s
       LEFT JOIN customers c ON s.customer_id = c.id
-      WHERE s.id = ?
-    `).get([document.session_id]);
-    
-    // Get checklist items
-    const checklistItems = await db.prepare('SELECT * FROM session_ii_checklist WHERE document_id = ? AND deleted = 0 ORDER BY section_name, item_name').all([documentId]);
-    
-    // Get equipment used
-    const equipmentUsed = await db.prepare('SELECT * FROM session_ii_equipment_used WHERE document_id = ? AND deleted = 0 ORDER BY manufacturer, type').all([documentId]);
-    
-    // Generate PDF content
-    const pdfContent = generateIIPDF(document, session, checklistItems, equipmentUsed);
-    
-    // Generate PDF using Puppeteer
-    const browser = await puppeteer.launch({
-      executablePath: await findChrome(),
-      headless: "new",
-      args: [
-        '--no-sandbox', 
-        '--disable-setuid-sandbox',
-        '--disable-dev-shm-usage',
-        '--disable-gpu',
-        '--disable-web-security',
-        '--memory-pressure-off'
-      ]
-    });
-    
-    const page = await browser.newPage();
-    page.setDefaultTimeout(90000); // 90 second timeout
-    await page.setContent(pdfContent, { waitUntil: 'networkidle0', timeout: 90000 });
-    
-    const pdfBuffer = await page.pdf({
-      format: 'A4',
-      printBackground: true,
-      margin: {
-        top: '0.5in',
-        right: '0.5in',
-        bottom: '0.5in',
-        left: '0.5in'
-      }
-    });
-    
-    await browser.close();
-    
+      WHERE s.id = ? AND COALESCE(s.deleted, 0) = 0
+    `, [document.session_id]);
+    if (!session) return res.status(404).json({ error: 'Session not found' });
+    const checklistItems = await R.all(db, `SELECT * FROM session_ii_checklist WHERE document_id = ? AND COALESCE(deleted, 0) = 0 ORDER BY section_name, item_name`, [documentId]);
+    const equipmentUsed = await R.all(db, `SELECT * FROM session_ii_equipment_used WHERE document_id = ? AND COALESCE(deleted, 0) = 0 ORDER BY manufacturer, type`, [documentId]);
+
+    const pdfContent = generateIIPDF(R.escapeDeep(document), R.escapeDeep(session), R.escapeDeep(checklistItems), R.escapeDeep(equipmentUsed));
+    const pdfBuffer = await pdfRenderer.render(pdfContent, { format: 'A4', printBackground: true, margin: PDF_MARGINS }, { timeout: 90000 });
+
     res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', `attachment; filename="II-Document-${document.document_name.replace(/[^a-zA-Z0-9]/g, '_')}.pdf"`);
+    res.setHeader('Content-Disposition', `attachment; filename="II-Document-${R.fileSafe(document.document_name, '_')}.pdf"`);
     res.send(pdfBuffer);
-    
   } catch (error) {
+    if (error instanceof R.HttpError) return R.sendError(res, error);
     console.error('Export I&I PDF error:', error);
     res.status(500).json({ error: 'PDF generation failed' });
   }
@@ -6864,79 +6174,27 @@ app.post('/api/ii-documents/:documentId/export-pdf', requireAuth, async (req, re
 // Export all I&I documents in a session as combined PDF
 app.post('/api/sessions/:sessionId/export-all-ii-pdfs', requireAuth, async (req, res) => {
   const { sessionId } = req.params;
-  
   try {
-    console.log(`🔍 DEBUG: Exporting all I&I PDFs for session: ${sessionId}`);
-    
-    // Get session details
-    const session = await db.prepare(`
+    const session = await R.get(db, `
       SELECT s.*, c.name as customer_name, c.location as customer_location
       FROM sessions s
       LEFT JOIN customers c ON s.customer_id = c.id
-      WHERE s.id = ? AND s.session_type = 'ii'
-    `).get([sessionId]);
-    
-    if (!session) {
-      return res.status(404).json({ error: 'I&I session not found' });
-    }
-    
-    // Get all documents in the session
-    const documents = await db.prepare('SELECT * FROM session_ii_documents WHERE session_id = ? AND deleted = 0 ORDER BY document_name').all([sessionId]);
-    
-    if (documents.length === 0) {
-      return res.status(404).json({ error: 'No documents found in this I&I session' });
-    }
-    
-    console.log(`✅ DEBUG: Found ${documents.length} documents to export`);
-    
-    // Generate combined PDF content
-    console.log(`🔄 DEBUG: Starting PDF content generation for ${documents.length} documents`);
-    const pdfContent = await generateCombinedIIPDF(session, documents);
-    console.log(`✅ DEBUG: PDF content generation completed`);
-    
-    // Generate PDF using Puppeteer
-    const browser = await puppeteer.launch({
-      executablePath: await findChrome(),
-      headless: "new",
-      args: [
-        '--no-sandbox', 
-        '--disable-setuid-sandbox',
-        '--disable-dev-shm-usage',
-        '--disable-gpu',
-        '--disable-web-security',
-        '--memory-pressure-off'
-      ]
-    });
-    
-    const page = await browser.newPage();
-    page.setDefaultTimeout(120000); // 2 minute timeout for large content
-    
-    console.log(`🔄 DEBUG: Setting page content (${Math.round(pdfContent.length / 1024)} KB)...`);
-    await page.setContent(pdfContent, { waitUntil: 'networkidle0', timeout: 120000 });
-    console.log(`✅ DEBUG: Page content set successfully`);
-    
-    const pdfBuffer = await page.pdf({
-      format: 'A4',
-      printBackground: true,
-      margin: {
-        top: '0.5in',
-        right: '0.5in',
-        bottom: '0.5in',
-        left: '0.5in'
-      }
-    });
-    
-    await browser.close();
-    
-    const sessionName = session.session_name.replace(/[^a-zA-Z0-9]/g, '_');
-    
+      WHERE s.id = ? AND s.session_type = 'ii' AND COALESCE(s.deleted, 0) = 0
+    `, [sessionId]);
+    if (!session) return res.status(404).json({ error: 'I&I session not found' });
+
+    const documents = await R.all(db, `SELECT * FROM session_ii_documents WHERE session_id = ? AND COALESCE(deleted, 0) = 0 ORDER BY document_name`, [sessionId]);
+    if (documents.length === 0) return res.status(404).json({ error: 'No documents found in this I&I session' });
+
+    // generateCombinedIIPDF escapes the checklist/equipment rows it loads itself
+    const pdfContent = await generateCombinedIIPDF(R.escapeDeep(session), R.escapeDeep(documents));
+    const pdfBuffer = await pdfRenderer.render(pdfContent, { format: 'A4', printBackground: true, margin: PDF_MARGINS }, { timeout: 120000 });
+
     res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', `attachment; filename="ECI_II_Report_${sessionName}.pdf"`);
+    res.setHeader('Content-Disposition', `attachment; filename="ECI_II_Report_${R.fileSafe(session.session_name, '_')}.pdf"`);
     res.send(pdfBuffer);
-    
-    console.log(`✅ DEBUG: Combined I&I PDF exported successfully`);
-    
   } catch (error) {
+    if (error instanceof R.HttpError) return R.sendError(res, error);
     console.error('Export combined I&I PDF error:', error);
     res.status(500).json({ error: 'Combined PDF generation failed' });
   }
@@ -6948,483 +6206,339 @@ app.post('/api/sessions/:sessionId/export-all-ii-pdfs', requireAuth, async (req,
 app.get('/api/customers/:customerId/nodes', requireAuth, async (req, res) => {
   const customerId = req.params.customerId;
   const sessionId = req.query.sessionId;
-  
   try {
-    // If sessionId is provided and the session is completed, return snapshot data
+    await require404Customer(customerId);
+    // Completed session: the nodes as they were at completion (snapshot)
     if (sessionId) {
-      const session = await db.prepare('SELECT status FROM sessions WHERE id = ?').get([sessionId]);
-      
+      const session = await R.getLiveSession(db, sessionId);
       if (session && session.status === 'completed') {
-        // Return node snapshot data for completed sessions
-        const snapshots = await db.prepare(`
-          SELECT 
-            sns.original_node_id as id,
-            sns.node_name,
-            sns.node_type,
-            sns.model,
-            sns.description,
-            sns.serial,
-            sns.firmware,
-            sns.version,
-            sns.status,
-            sns.redundant,
-            sns.os_name,
-            sns.os_service_pack,
-            sns.bios_version,
-            sns.oem_type_description,
-            sns.assigned_cabinet_location as assigned_cabinet_name
+        const snapshots = await R.all(db, `
+          SELECT
+            sns.original_node_id as id, sns.node_name, sns.node_type, sns.model, sns.description,
+            sns.serial, sns.firmware, sns.version, sns.status, sns.redundant, sns.os_name,
+            sns.os_service_pack, sns.bios_version, sns.oem_type_description,
+            sns.assigned_cabinet_name
           FROM session_node_snapshots sns
-          WHERE sns.session_id = ?
+          WHERE sns.session_id = ? AND COALESCE(sns.deleted, 0) = 0
           ORDER BY sns.node_type, sns.node_name
-        `).all([sessionId]);
-        
+        `, [sessionId]);
         return res.json(snapshots);
       }
     }
-    
-    // Return current nodes for active sessions or when no sessionId provided
-    const nodes = await db.prepare(`
+    const nodes = await R.all(db, `
       SELECT n.*, c.cabinet_name as assigned_cabinet_name
       FROM nodes n
-      LEFT JOIN cabinets c ON n.assigned_cabinet_id = c.id
-      WHERE n.customer_id = ?
+      LEFT JOIN cabinets c ON n.assigned_cabinet_id = c.id AND COALESCE(c.deleted, 0) = 0
+      WHERE n.customer_id = ? AND COALESCE(n.deleted, 0) = 0
       ORDER BY n.node_type, n.node_name
-    `).all([customerId]);
-    
+    `, [customerId]);
     res.json(nodes);
   } catch (error) {
-    console.error('Get nodes error:', error);
-    res.status(500).json({ error: 'Database error' });
+    R.sendError(res, error, 'Get nodes error');
   }
 });
 
 // Get controller usage information for a customer
 app.get('/api/customers/:customerId/controller-usage', requireAuth, async (req, res) => {
-  const customerId = req.params.customerId;
-  
   try {
-    const controllerUsage = await db.prepare(`
-      SELECT 
-        n.id,
-        n.node_name,
-        n.node_type,
-        n.model,
-        n.serial,
-        n.assigned_cabinet_id,
-        n.assigned_at,
-        c.cabinet_name,
-        s.session_name,
-        s.id as session_id
+    await require404Customer(req.params.customerId);
+    const controllerUsage = await R.all(db, `
+      SELECT n.id, n.node_name, n.node_type, n.model, n.serial,
+             c.id AS assigned_cabinet_id, n.assigned_at, c.cabinet_name, s.session_name, s.id as session_id
       FROM nodes n
-      LEFT JOIN cabinets c ON n.assigned_cabinet_id = c.id
-      LEFT JOIN sessions s ON c.pm_session_id = s.id
-      WHERE n.customer_id = ? 
-      AND n.node_type IN ('Controller', 'CIOC', 'SZ Controller', 'Charms Smart Logic Solver', 'DeltaV EIOC')
-      AND n.node_name NOT LIKE '%-partner'
-      ORDER BY n.assigned_cabinet_id IS NULL, n.node_type, n.node_name
-    `).all([customerId]);
-    
+      LEFT JOIN cabinets c ON n.assigned_cabinet_id = c.id AND COALESCE(c.deleted, 0) = 0
+      LEFT JOIN sessions s ON c.pm_session_id = s.id AND COALESCE(s.deleted, 0) = 0
+      WHERE n.customer_id = ? AND COALESCE(n.deleted, 0) = 0
+        AND n.node_type IN ('Controller', 'CIOC', 'SZ Controller', 'Charms Smart Logic Solver', 'DeltaV EIOC')
+        AND n.node_name NOT LIKE '%-partner'
+      ORDER BY c.id IS NULL, n.node_type, n.node_name
+    `, [req.params.customerId]);
     res.json(controllerUsage);
   } catch (error) {
-    console.error('Get controller usage error:', error);
-    res.status(500).json({ error: 'Database error' });
+    R.sendError(res, error, 'Get controller usage error');
   }
 });
 
 // Get available controllers for a customer with usage status
+// Controllers with their usage status. Assignments to deleted cabinets (or cabinets
+// of deleted sessions) count as free.
 app.get('/api/customers/:customerId/available-controllers', requireAuth, async (req, res) => {
   const customerId = req.params.customerId;
-  const sessionId = req.query.sessionId; // Get session ID from query parameter
-  
+  const sessionId = req.query.sessionId || null;
   try {
-    let controllers;
-    
-    if (sessionId) {
-      // Get all controllers with their usage status in the current session
-      controllers = await db.prepare(`
-        SELECT 
-          n.*,
-          CASE 
-            WHEN n.id IN (
-              SELECT DISTINCT n2.id 
-              FROM nodes n2
-              JOIN cabinets c ON n2.assigned_cabinet_id = c.id
-              WHERE c.pm_session_id = ?
-            ) THEN 'used_in_session'
-            WHEN n.assigned_cabinet_id IS NOT NULL THEN 'used_elsewhere'
-            ELSE 'available'
-          END as usage_status,
-          c.cabinet_name,
-          s.session_name
-                 FROM nodes n
-         LEFT JOIN cabinets c ON n.assigned_cabinet_id = c.id
-         LEFT JOIN sessions s ON c.pm_session_id = s.id
-        WHERE n.customer_id = ? 
+    await require404Customer(customerId);
+    const controllers = await R.all(db, `
+      SELECT n.*,
+        CASE WHEN c.id IS NOT NULL AND c.pm_session_id = ? THEN 'used_in_session'
+             WHEN c.id IS NOT NULL THEN 'used_elsewhere'
+             ELSE 'available' END AS usage_status,
+        c.cabinet_name, s.session_name
+      FROM nodes n
+      LEFT JOIN cabinets c ON n.assigned_cabinet_id = c.id AND COALESCE(c.deleted, 0) = 0
+        AND EXISTS (SELECT 1 FROM sessions s2 WHERE s2.id = c.pm_session_id AND COALESCE(s2.deleted, 0) = 0)
+      LEFT JOIN sessions s ON c.pm_session_id = s.id
+      WHERE n.customer_id = ? AND COALESCE(n.deleted, 0) = 0
         AND n.node_type IN ('Controller', 'CIOC', 'SZ Controller', 'Charms Smart Logic Solver', 'DeltaV EIOC', 'SIS')
         AND n.node_name NOT LIKE '%-partner'
-        ORDER BY 
-          CASE 
-            WHEN n.id IN (
-              SELECT DISTINCT n2.id 
-              FROM nodes n2
-              JOIN cabinets c ON n2.assigned_cabinet_id = c.id
-              WHERE c.pm_session_id = ?
-            ) THEN 1
-            WHEN n.assigned_cabinet_id IS NOT NULL THEN 2
-            ELSE 0
-          END,
-          n.node_type, n.node_name
-      `).all([sessionId, customerId, sessionId]);
-      
-      console.log('DEBUG: Found', controllers.length, 'controllers for customer with usage status');
-    } else {
-      // If no session ID provided, return all controllers (fallback)
-      controllers = await db.prepare(`
-        SELECT 
-          *,
-          CASE 
-            WHEN assigned_cabinet_id IS NOT NULL THEN 'used_elsewhere'
-            ELSE 'available'
-          END as usage_status,
-          NULL as cabinet_name,
-          NULL as session_name
-        FROM nodes 
-      WHERE customer_id = ? 
-        AND node_type IN ('Controller', 'CIOC', 'SZ Controller', 'Charms Smart Logic Solver', 'DeltaV EIOC', 'SIS')
-      AND node_name NOT LIKE '%-partner'
-        ORDER BY assigned_cabinet_id IS NOT NULL, node_type, node_name
-      `).all([customerId]);
-      
-      console.log('DEBUG: Found', controllers.length, 'total controllers for customer (no session filter)');
-    }
-    
+      ORDER BY CASE WHEN c.id IS NOT NULL AND c.pm_session_id = ? THEN 1 WHEN c.id IS NOT NULL THEN 2 ELSE 0 END,
+               n.node_type, n.node_name
+    `, [sessionId, customerId, sessionId]);
     res.json(controllers);
   } catch (error) {
-    console.error('Get available controllers error:', error);
-    res.status(500).json({ error: 'Database error' });
+    R.sendError(res, error, 'Get available controllers error');
   }
 });
 
 // Bulk import nodes from CSV
-app.post('/api/customers/:customerId/nodes/import', requireAuth, async (req, res) => {
-  const customerId = req.params.customerId;
-  const { nodes, replace = false, merge = true } = req.body;
-  
-  if (!Array.isArray(nodes) || nodes.length === 0) {
-    return res.status(400).json({ error: 'No nodes provided' });
+// Redundancy flag from an import row. API-16 / UI-15: canonical `redundant`
+// (stored as text, e.g. 'Yes'/'No'); `is_redundant` (boolean) is accepted too.
+function importRedundant(node) {
+  const v = node.redundant !== undefined && node.redundant !== null && node.redundant !== '' ? node.redundant : node.is_redundant;
+  if (v === undefined || v === null || v === '') return null;
+  if (typeof v === 'boolean' || typeof v === 'number') return v ? 'Yes' : 'No';
+  const s = String(v).trim();
+  if (/^(yes|y|true|1)$/i.test(s)) return 'Yes';
+  if (/^(no|n|false|0)$/i.test(s)) return 'No';
+  return s;
+}
+
+// Soft-deletes the session data of deleted nodes in sessions that are NOT completed
+// (completed sessions keep their history) and frees their cabinet assignments.
+// Must run inside R.withTransaction. `tag` is the soft-delete root (deleted_by).
+async function cleanupDeletedNodes(nodeIdsSql, params, tag) {
+  for (const table of ['session_node_maintenance', 'session_node_tracker']) {
+    await R.markDeleted(db, table, `node_id IN (${nodeIdsSql})
+        AND session_id IN (SELECT id FROM sessions WHERE COALESCE(status, '') != 'completed')`, params, tag);
   }
-  
+  await R.run(db, `UPDATE nodes SET assigned_cabinet_id = NULL, assigned_at = NULL WHERE id IN (${nodeIdsSql}) AND assigned_cabinet_id IS NOT NULL`, params);
+}
+
+// CSV node import. merge (default): insert new, update existing by node_name.
+// replace: nodes missing from the file are soft-deleted (ids of kept nodes stay the same).
+// API-13: one transaction, ON CONFLICT upserts, so concurrent imports cannot collide.
+app.post('/api/customers/:customerId/nodes/import', requireAuth, async (req, res) => {
+  const customerId = parseInt(req.params.customerId, 10);
+  const { nodes, replace = false, merge = true } = req.body || {};
+  if (!Array.isArray(nodes) || nodes.length === 0) return res.status(400).json({ error: 'No nodes provided' });
+  const errors = [];
+  nodes.forEach((n, i) => {
+    if (!n || typeof n !== 'object') errors.push(`row ${i + 1}: not an object`);
+    else if (!R.isNonEmptyString(n.node_name)) errors.push(`row ${i + 1}: node_name is required`);
+    else if (!R.isNonEmptyString(n.node_type)) errors.push(`${n.node_name}: node_type is required`);
+  });
+  if (errors.length) return res.status(400).json({ success: false, error: 'Invalid node rows, nothing imported', errors });
   try {
-    let importedCount = 0;
-    let updatedCount = 0;
-    let errors = [];
-    
-    // If replace is true, delete all existing nodes for this customer first
-    if (replace) {
-      // Clear node assignments first, but only for active sessions
-      await db.prepare(`
-        UPDATE nodes SET assigned_cabinet_id = NULL, assigned_at = NULL 
-        WHERE customer_id = ? 
-        AND (assigned_cabinet_id IS NULL OR assigned_cabinet_id IN (
-          SELECT c.id FROM cabinets c 
-          JOIN sessions s ON c.pm_session_id = s.id 
-          WHERE s.status != 'completed'
-        ))
-      `).run([customerId]);
-      
-      // Delete session node maintenance records, but only for non-completed sessions
-      await db.prepare(`
-        DELETE FROM session_node_maintenance 
-        WHERE node_id IN (SELECT id FROM nodes WHERE customer_id = ?)
-        AND session_id IN (SELECT id FROM sessions WHERE status != 'completed')
-      `).run([customerId]);
-      
-      // Delete session node tracker records, but only for non-completed sessions
-      await db.prepare(`
-        DELETE FROM session_node_tracker 
-        WHERE session_id IN (SELECT id FROM sessions WHERE status != 'completed')
-        AND node_id IN (SELECT id FROM nodes WHERE customer_id = ?)
-      `).run([customerId]);
-      
-      // Delete all existing nodes
-      await db.prepare('DELETE FROM nodes WHERE customer_id = ?').run([customerId]);
-    }
-    
-    // Process nodes: merge (upsert) if merge=true, otherwise just insert
-    for (const node of nodes) {
-      try {
-        if (merge && !replace) {
-          // Check if node exists by matching node_name and customer_id
-          const existingNode = await db.prepare(`
-            SELECT id FROM nodes 
-            WHERE customer_id = ? AND node_name = ?
-          `).get([customerId, node.node_name]);
-          
-          if (existingNode) {
-            // Update existing node - preserves ID and relationships
-            await db.prepare(`
-              UPDATE nodes SET 
-                node_type = ?,
-                model = ?,
-                description = ?,
-                serial = ?,
-                firmware = ?,
-                version = ?,
-                status = ?,
-                redundant = ?,
-                os_name = ?,
-                os_service_pack = ?,
-                bios_version = ?,
-                oem_type_description = ?,
-                updated_at = CURRENT_TIMESTAMP
-              WHERE id = ?
-            `).run([
-              node.node_type,
-              node.model || null,
-              node.description || null,
-              node.serial || null,
-              node.firmware || null,
-              node.version || null,
-              node.status || null,
-              node.redundant || null,
-              node.os_name || null,
-              node.os_service_pack || null,
-              node.bios_version || null,
-              node.oem_type_description || null,
-              existingNode.id
-            ]);
-            updatedCount++;
-          } else {
-            // Insert new node
-            await db.prepare(`
-              INSERT INTO nodes (
-                customer_id, node_name, node_type, model, description, serial, 
-                firmware, version, status, redundant, os_name, os_service_pack,
-                bios_version, oem_type_description
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            `).run([
-              customerId,
-              node.node_name,
-              node.node_type,
-              node.model || null,
-              node.description || null,
-              node.serial || null,
-              node.firmware || null,
-              node.version || null,
-              node.status || null,
-              node.redundant || null,
-              node.os_name || null,
-              node.os_service_pack || null,
-              node.bios_version || null,
-              node.oem_type_description || null
-            ]);
-            importedCount++;
-          }
-        } else {
-          // Just insert (original behavior)
-          await db.prepare(`
-            INSERT INTO nodes (
-              customer_id, node_name, node_type, model, description, serial, 
-              firmware, version, status, redundant, os_name, os_service_pack,
-              bios_version, oem_type_description
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          `).run([
-            customerId,
-            node.node_name,
-            node.node_type,
-            node.model || null,
-            node.description || null,
-            node.serial || null,
-            node.firmware || null,
-            node.version || null,
-            node.status || null,
-            node.redundant || null,
-            node.os_name || null,
-            node.os_service_pack || null,
-            node.bios_version || null,
-            node.oem_type_description || null
-          ]);
-          importedCount++;
-        }
-      } catch (nodeError) {
-        errors.push(`${node.node_name}: ${nodeError.message}`);
+    if (!(await getLiveCustomer(customerId))) return res.status(404).json({ error: 'Customer not found' });
+    await ensureCsvHistoryTable();
+    const counts = await R.withTransaction(db, async () => {
+      const now = R.nowIso();
+      const existing = new Map((await R.all(db, `SELECT node_name, COALESCE(deleted, 0) AS deleted FROM nodes WHERE customer_id = ?`, [customerId]))
+        .map((r) => [r.node_name, r.deleted]));
+      let imported = 0;
+      let updated = 0;
+      let skipped = 0;
+      const seen = new Set();
+      for (const node of nodes) {
+        const name = node.node_name.trim();
+        const wasLive = existing.has(name) && existing.get(name) === 0;
+        if (!merge && !replace && wasLive) { skipped++; continue; }
+        const vals = [node.node_type.trim(), optText(node.model), optText(node.description), optText(node.serial), optText(node.firmware),
+          optText(node.version), optText(node.status), importRedundant(node), optText(node.os_name), optText(node.os_service_pack),
+          optText(node.bios_version), optText(node.oem_type_description)];
+        await R.run(db, `
+          INSERT INTO nodes (customer_id, node_name, node_type, model, description, serial, firmware, version, status, redundant,
+                             os_name, os_service_pack, bios_version, oem_type_description, uuid, synced, deleted, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
+          ON CONFLICT(customer_id, node_name) DO UPDATE SET
+            node_type = excluded.node_type, model = excluded.model, description = excluded.description, serial = excluded.serial,
+            firmware = excluded.firmware, version = excluded.version, status = excluded.status, redundant = excluded.redundant,
+            os_name = excluded.os_name, os_service_pack = excluded.os_service_pack, bios_version = excluded.bios_version,
+            oem_type_description = excluded.oem_type_description, ${R.reviveSet('nodes')}, synced = 0, updated_at = excluded.updated_at
+        `, [customerId, name, ...vals, R.newUuid(), now, now]);
+        if (seen.has(name)) continue;
+        seen.add(name);
+        if (wasLive) updated++; else imported++;
       }
-    }
-    
-    res.json({ 
-      success: true, 
-      imported: importedCount, 
-      updated: updatedCount,
-      total: nodes.length,
-      replaced: replace,
-      merged: merge,
-      errors: errors.length > 0 ? errors : null
+      let removed = 0;
+      if (replace) {
+        // nodes that are not in the file: soft-deleted after the upserts (kept nodes are never
+        // marked deleted, not even for a moment, so their sync state stays a plain update)
+        const tag = `nodes-import:${customerId}:${now}`;
+        const names = [...seen];
+        const notInFile = `customer_id = ? AND node_name NOT IN (SELECT value FROM json_each(?))`;
+        const gone = `SELECT id FROM nodes WHERE ${notInFile} AND COALESCE(deleted, 0) = 0`;
+        await cleanupDeletedNodes(gone, [customerId, JSON.stringify(names)], tag);
+        removed = await R.markDeleted(db, 'nodes', notInFile, [customerId, JSON.stringify(names)], tag);
+      }
+      await recordCsvImport(customerId, req.body.filename, seen.size, { imported, updated, removed, replace: !!replace, userId: req.session && req.session.userId });
+      return { imported, updated, skipped, removed };
     });
+    res.json({ success: true, ...counts, total: nodes.length, replaced: !!replace, merged: !!merge, errors: null });
   } catch (error) {
-    console.error('Import nodes error:', error);
-    res.status(500).json({ error: 'Database error' });
+    R.sendError(res, error, 'Import nodes error');
+  }
+});
+
+// UI-25 / DEAD-13: CSV import history for the React "CSV History" page.
+// One row per node import, in a LOCAL table (not synced: it is a log of what was
+// imported on this tablet). Created here, idempotently, because only these routes use it.
+let csvHistoryTablePromise = null;
+function ensureCsvHistoryTable() {
+  if (!csvHistoryTablePromise) {
+    csvHistoryTablePromise = R.run(db, `
+      CREATE TABLE IF NOT EXISTS csv_import_history (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        customer_id INTEGER NOT NULL,
+        filename TEXT,
+        node_count INTEGER NOT NULL DEFAULT 0,
+        imported_count INTEGER NOT NULL DEFAULT 0,
+        updated_count INTEGER NOT NULL DEFAULT 0,
+        removed_count INTEGER NOT NULL DEFAULT 0,
+        replace_mode INTEGER NOT NULL DEFAULT 0,
+        user_id INTEGER,
+        imported_at TEXT NOT NULL
+      )`).then(() => R.run(db, 'CREATE INDEX IF NOT EXISTS idx_csv_import_history_at ON csv_import_history(imported_at)'))
+      .catch((err) => { csvHistoryTablePromise = null; throw err; });
+  }
+  return csvHistoryTablePromise;
+}
+
+// Called inside the import transaction (the CREATE is DDL, so it runs before it, in
+// the import route).
+async function recordCsvImport(customerId, filename, nodeCount, { imported, updated, removed, replace, userId }) {
+  const name = typeof filename === 'string' && filename.trim() ? filename.trim().slice(0, 255) : null;
+  await R.run(db, `
+    INSERT INTO csv_import_history (customer_id, filename, node_count, imported_count, updated_count, removed_count, replace_mode, user_id, imported_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `, [customerId, name, nodeCount, imported, updated, removed, replace ? 1 : 0, userId || null, R.nowIso()]);
+}
+
+app.get('/api/csv-history', requireAuth, async (req, res) => {
+  try {
+    await ensureCsvHistoryTable();
+    const rows = await R.all(db, `
+      SELECT h.id, h.customer_id, c.name AS customer_name, h.filename, h.node_count, h.imported_count,
+             h.updated_count, h.removed_count, h.replace_mode, h.imported_at
+      FROM csv_import_history h
+      JOIN customers c ON c.id = h.customer_id AND COALESCE(c.deleted, 0) = 0
+      ORDER BY h.imported_at DESC, h.id DESC
+      LIMIT 500
+    `);
+    res.json(rows);
+  } catch (error) {
+    R.sendError(res, error, 'Get CSV history error');
   }
 });
 
 // Delete all nodes for a customer
 app.delete('/api/customers/:customerId/nodes', requireAuth, async (req, res) => {
-  const customerId = req.params.customerId;
-  
+  const customerId = parseInt(req.params.customerId, 10);
   try {
-    // First clear any node assignments, but only for active sessions
-    await db.prepare(`
-      UPDATE nodes SET assigned_cabinet_id = NULL, assigned_at = NULL 
-      WHERE customer_id = ? 
-      AND (assigned_cabinet_id IS NULL OR assigned_cabinet_id IN (
-        SELECT c.id FROM cabinets c 
-        JOIN sessions s ON c.pm_session_id = s.id 
-        WHERE s.status != 'completed'
-      ))
-    `).run([customerId]);
-    
-    // Delete session node maintenance records, but only for non-completed sessions
-    await db.prepare(`
-      DELETE FROM session_node_maintenance 
-      WHERE node_id IN (SELECT id FROM nodes WHERE customer_id = ?)
-      AND session_id IN (SELECT id FROM sessions WHERE status != 'completed')
-    `).run([customerId]);
-    
-    // Delete session node tracker records, but only for non-completed sessions
-    await db.prepare(`
-      DELETE FROM session_node_tracker 
-      WHERE session_id IN (SELECT id FROM sessions WHERE status != 'completed')
-      AND node_id IN (SELECT id FROM nodes WHERE customer_id = ?)
-    `).run([customerId]);
-    
-    // Then delete all nodes
-    const result = await db.prepare('DELETE FROM nodes WHERE customer_id = ?').run([customerId]);
-    
-    res.json({ 
-      success: true, 
-      deleted: result.changes,
-      message: `Successfully deleted ${result.changes} nodes`
+    if (!(await getLiveCustomer(customerId))) return res.status(404).json({ error: 'Customer not found' });
+    // soft delete in one transaction; completed sessions keep their maintenance history
+    const deleted = await R.withTransaction(db, async () => {
+      const tag = `nodes-delete-all:${customerId}:${R.nowIso()}`;
+      await cleanupDeletedNodes(`SELECT id FROM nodes WHERE customer_id = ? AND COALESCE(deleted, 0) = 0`, [customerId], tag);
+      return R.markDeleted(db, 'nodes', 'customer_id = ?', [customerId], tag);
     });
+    res.json({ success: true, deleted, message: `Successfully deleted ${deleted} nodes` });
   } catch (error) {
-    console.error('Delete all nodes error:', error);
-    res.status(500).json({ error: 'Database error' });
+    R.sendError(res, error, 'Delete all nodes error');
   }
 });
 
 // Assign controller to cabinet
+function getLiveNode(nodeId) {
+  return R.get(db, `SELECT * FROM nodes WHERE id = ? AND COALESCE(deleted, 0) = 0`, [nodeId]);
+}
+
 app.post('/api/nodes/:nodeId/assign', requireAuth, async (req, res) => {
   const nodeId = req.params.nodeId;
-  const { cabinet_id } = req.body;
-  
   try {
-    const result = await db.prepare(`
-      UPDATE nodes SET 
-        assigned_cabinet_id = ?, 
-        assigned_at = CURRENT_TIMESTAMP,
-        updated_at = CURRENT_TIMESTAMP
-      WHERE id = ?
-    `).run([cabinet_id, nodeId]);
-    
-    if (result.changes === 0) {
-      return res.status(404).json({ error: 'Node not found' });
+    const { cabinet_id } = req.body || {};
+    if (!R.isNonEmptyString(cabinet_id)) return res.status(400).json({ error: 'cabinet_id is required' });
+    const node = await getLiveNode(nodeId);
+    if (!node) return res.status(404).json({ error: 'Node not found' });
+    const cab = await getLiveCabinet(cabinet_id);
+    if (!cab) return res.status(404).json({ error: 'Cabinet not found' });
+    if (String(cab.session_customer_id) !== String(node.customer_id)) {
+      return res.status(400).json({ error: 'Node and cabinet belong to different customers' });
     }
-    
+    if (cab.session_status === 'completed') throw R.sessionLockedError('assign controllers');
+    const now = R.nowIso();
+    await R.run(db, `UPDATE nodes SET assigned_cabinet_id = ?, assigned_at = ?, synced = 0, updated_at = ? WHERE id = ?`, [cabinet_id, now, now, node.id]);
     res.json({ success: true });
   } catch (error) {
-    console.error('Assign node error:', error);
-    res.status(500).json({ error: 'Database error' });
+    R.sendError(res, error, 'Assign node error');
   }
 });
 
 // Unassign controllers from a specific cabinet
+// NOTE (DEAD-06): no caller in the React or legacy UI; kept for compatibility.
 app.post('/api/cabinets/:cabinetId/unassign-controllers', requireAuth, async (req, res) => {
   const cabinetId = req.params.cabinetId;
-  
   try {
-    const result = await db.prepare(`
-      UPDATE nodes SET 
-        assigned_cabinet_id = NULL, 
-        assigned_at = NULL,
-        updated_at = CURRENT_TIMESTAMP
+    const cab = await getLiveCabinet(cabinetId);
+    if (!cab) return res.status(404).json({ error: 'Cabinet not found' });
+    if (cab.session_status === 'completed') throw R.sessionLockedError('unassign controllers');
+    const result = await R.run(db, `
+      UPDATE nodes SET assigned_cabinet_id = NULL, assigned_at = NULL, synced = 0, updated_at = ?
       WHERE assigned_cabinet_id = ?
-    `).run([cabinetId]);
-    
-    res.json({ 
-      success: true, 
-      message: `Unassigned ${result.changes} controllers from cabinet`
-    });
+    `, [R.nowIso(), cabinetId]);
+    res.json({ success: true, message: `Unassigned ${result.changes} controllers from cabinet` });
   } catch (error) {
-    console.error('Unassign cabinet controllers error:', error);
-    res.status(500).json({ error: 'Database error' });
+    R.sendError(res, error, 'Unassign cabinet controllers error');
   }
 });
 
 // Unassign controller from cabinet
 app.post('/api/nodes/:nodeId/unassign', requireAuth, async (req, res) => {
   const nodeId = req.params.nodeId;
-  
   try {
-    const result = await db.prepare(`
-      UPDATE nodes SET 
-        assigned_cabinet_id = NULL, 
-        assigned_at = NULL,
-        updated_at = CURRENT_TIMESTAMP
-      WHERE id = ?
-    `).run([nodeId]);
-    
-    if (result.changes === 0) {
-      return res.status(404).json({ error: 'Node not found' });
+    const node = await getLiveNode(nodeId);
+    if (!node) return res.status(404).json({ error: 'Node not found' });
+    if (node.assigned_cabinet_id) {
+      const cab = await getLiveCabinet(node.assigned_cabinet_id);
+      if (cab && cab.session_status === 'completed') throw R.sessionLockedError('unassign a controller');
     }
-    
+    await R.run(db, `UPDATE nodes SET assigned_cabinet_id = NULL, assigned_at = NULL, synced = 0, updated_at = ? WHERE id = ?`, [R.nowIso(), node.id]);
     res.json({ success: true });
   } catch (error) {
-    console.error('Unassign node error:', error);
-    res.status(500).json({ error: 'Database error' });
+    R.sendError(res, error, 'Unassign node error');
   }
 });
 
 // Update node type
 app.put('/api/nodes/:nodeId', requireAuth, async (req, res) => {
   const nodeId = req.params.nodeId;
-  const { node_type } = req.body;
-  
-  if (!node_type) {
-    return res.status(400).json({ error: 'Node type is required' });
-  }
-  
   try {
-    const result = await db.prepare(`
-      UPDATE nodes SET 
-        node_type = ?, 
-        updated_at = CURRENT_TIMESTAMP
-      WHERE id = ?
-    `).run([node_type, nodeId]);
-    
-    if (result.changes === 0) {
-      return res.status(404).json({ error: 'Node not found' });
-    }
-    
+    const nodeType = R.requireString(req.body || {}, 'node_type', 'Node type');
+    const node = await getLiveNode(nodeId);
+    if (!node) return res.status(404).json({ error: 'Node not found' });
+    await R.run(db, `UPDATE nodes SET node_type = ?, synced = 0, updated_at = ? WHERE id = ?`, [nodeType, R.nowIso(), node.id]);
     res.json({ success: true });
   } catch (error) {
-    console.error('Update node error:', error);
-    res.status(500).json({ error: 'Database error' });
+    R.sendError(res, error, 'Update node error');
   }
 });
 
 // Delete node
 app.delete('/api/nodes/:nodeId', requireAuth, async (req, res) => {
-  const nodeId = req.params.nodeId;
-  
+  const nodeId = parseInt(req.params.nodeId, 10);
   try {
-    const result = await db.prepare('DELETE FROM nodes WHERE id = ?').run([nodeId]);
-    
-    if (result.changes === 0) {
-      return res.status(404).json({ error: 'Node not found' });
-    }
-    
+    // API-08: soft delete in one transaction; its maintenance/tracker rows in sessions
+    // that are not completed go too, completed sessions keep their history.
+    // Deliberately NOT softDeleteCascade(db, 'nodes', ...): Team A's CASCADE map also
+    // deletes the maintenance rows of completed sessions (finished reports).
+    await R.withTransaction(db, async () => {
+      const node = await getLiveNode(nodeId);
+      if (!node) throw R.notFound('Node not found');
+      await R.markDeleted(db, 'nodes', 'id = ?', [nodeId], node.uuid || `nodes:${nodeId}`);
+      await cleanupDeletedNodes('?', [nodeId], node.uuid || `nodes:${nodeId}`);
+    });
     res.json({ success: true });
   } catch (error) {
-    console.error('Delete node error:', error);
-    res.status(500).json({ error: 'Database error' });
+    R.sendError(res, error, 'Delete node error');
   }
 });
 
@@ -7432,20 +6546,17 @@ app.delete('/api/nodes/:nodeId', requireAuth, async (req, res) => {
 
 // Get node maintenance data for a session
 app.get('/api/sessions/:sessionId/node-maintenance', requireAuth, async (req, res) => {
-  const sessionId = req.params.sessionId;
-  
   try {
-    const maintenanceData = await db.prepare(`
-      SELECT node_id, dv_checked, os_checked, macafee_checked, 
+    await require404Session(req.params.sessionId);
+    const maintenanceData = await R.all(db, `
+      SELECT node_id, dv_checked, os_checked, macafee_checked,
              free_time, redundancy_checked, cold_restart_checked, no_errors_checked,
              hdd_replaced, performance_type, performance_value, hf_updated, firmware_updated_checked, completed
-      FROM session_node_maintenance 
-      WHERE session_id = ?
-    `).all([sessionId]);
-    
-    // Convert to object format {nodeId: {dv_checked: true, ...}}
+      FROM session_node_maintenance
+      WHERE session_id = ? AND COALESCE(deleted, 0) = 0
+    `, [req.params.sessionId]);
     const result = {};
-    maintenanceData.forEach(item => {
+    for (const item of maintenanceData) {
       result[item.node_id] = {
         dv_checked: Boolean(item.dv_checked),
         os_checked: Boolean(item.os_checked),
@@ -7459,92 +6570,92 @@ app.get('/api/sessions/:sessionId/node-maintenance', requireAuth, async (req, re
         performance_value: item.performance_value || null,
         hf_updated: Boolean(item.hf_updated),
         firmware_updated_checked: Boolean(item.firmware_updated_checked),
-        completed: Boolean(item.completed)
+        completed: Boolean(item.completed),
       };
-    });
-    
+    }
     res.json(result);
   } catch (error) {
-    console.error('Get node maintenance error:', error);
-    res.status(500).json({ error: 'Database error' });
+    R.sendError(res, error, 'Get node maintenance error');
   }
 });
 
 // Save node maintenance data for a session
+// Save node maintenance. API-14: INSERT ... ON CONFLICT DO UPDATE keeps row id and
+// uuid (the old REPLACE-based save re-created the rows); unchanged rows are not touched, so
+// they are not re-marked for sync. Unknown node ids -> 400 (nothing saved);
+// nodes of this customer that were deleted meanwhile are skipped.
+const MAINT_BOOL_FIELDS = ['dv_checked', 'os_checked', 'macafee_checked', 'redundancy_checked', 'cold_restart_checked',
+  'no_errors_checked', 'hdd_replaced', 'hf_updated', 'firmware_updated_checked', 'completed'];
 app.post('/api/sessions/:sessionId/node-maintenance', requireAuth, async (req, res) => {
   const sessionId = req.params.sessionId;
   const maintenanceData = req.body;
-  
   try {
-    // Check if session is completed
-    if (await isSessionCompleted(sessionId)) {
-      return res.status(403).json({ 
-        error: 'Cannot modify node maintenance data - PM session is completed',
-        message: 'This PM session has been completed and cannot be modified. Create a new session to make changes.'
-      });
+    if (!maintenanceData || typeof maintenanceData !== 'object' || Array.isArray(maintenanceData)) {
+      return res.status(400).json({ error: 'Body must be an object keyed by node id' });
     }
-    
-    // Use UPSERT (INSERT OR REPLACE) to handle existing records
-    let insertedCount = 0;
-    
-    for (const [nodeId, maintenance] of Object.entries(maintenanceData)) {
-      // ALWAYS save the record - even if all fields are false
-      // This ensures unchecking works properly
-      try {
-        await db.prepare(`
-          INSERT OR REPLACE INTO session_node_maintenance (
-            session_id, node_id, dv_checked, os_checked, macafee_checked,
-            free_time, redundancy_checked, cold_restart_checked, no_errors_checked,
-            hdd_replaced, performance_type, performance_value, hf_updated, firmware_updated_checked, completed,
-            updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-        `).run([
-          sessionId,
-          parseInt(nodeId),
-          maintenance.dv_checked ? 1 : 0,
-          maintenance.os_checked ? 1 : 0,
-          maintenance.macafee_checked ? 1 : 0,
-          maintenance.free_time || null,
-          maintenance.redundancy_checked ? 1 : 0,
-          maintenance.cold_restart_checked ? 1 : 0,
-          maintenance.no_errors_checked ? 1 : 0,
-          maintenance.hdd_replaced ? 1 : 0,
-          maintenance.performance_type || 'free_time',
-          maintenance.performance_value || null,
-          maintenance.hf_updated ? 1 : 0,
-          maintenance.firmware_updated_checked ? 1 : 0,
-          maintenance.completed ? 1 : 0
-        ]);
-        insertedCount++;
-      } catch (insertError) {
-        console.error('Error inserting node maintenance for node', nodeId, ':', insertError);
+    const entries = Object.entries(maintenanceData).map(([k, v]) => [parseInt(k, 10), v || {}]);
+    const badKeys = Object.keys(maintenanceData).filter((k) => !Number.isInteger(parseInt(k, 10)));
+    if (badKeys.length) return res.status(400).json({ error: 'Invalid node ids', invalidNodeIds: badKeys });
+
+    const result = await R.withTransaction(db, async () => {
+      const session = await R.assertSessionWritable(db, sessionId, 'modify node maintenance data');
+      const ids = entries.map(([id]) => id);
+      const known = new Map();
+      for (let i = 0; i < ids.length; i += 500) {
+        const chunk = ids.slice(i, i + 500);
+        if (!chunk.length) continue;
+        const rows = await R.all(db, `SELECT id, COALESCE(deleted, 0) AS deleted FROM nodes WHERE customer_id = ? AND id IN (${chunk.map(() => '?').join(',')})`, [session.customer_id, ...chunk]);
+        for (const r of rows) known.set(r.id, r.deleted);
       }
-    }
-    
-    res.json({ 
-      success: true, 
-      message: `Maintenance data saved for ${insertedCount} nodes`
+      const unknown = ids.filter((id) => !known.has(id));
+      if (unknown.length) throw R.badRequest('Unknown node ids for this session\'s customer', { invalidNodeIds: unknown });
+
+      const now = R.nowIso();
+      const cols = [...MAINT_BOOL_FIELDS, 'free_time', 'performance_type', 'performance_value'];
+      let saved = 0;
+      const skipped = [];
+      for (const [nodeId, m] of entries) {
+        if (known.get(nodeId)) { skipped.push(nodeId); continue; }
+        const vals = [
+          ...MAINT_BOOL_FIELDS.map((f) => (m[f] ? 1 : 0)),
+          m.free_time || null,
+          m.performance_type || 'free_time',
+          m.performance_value === undefined || m.performance_value === '' ? null : m.performance_value,
+        ];
+        await R.run(db, `
+          INSERT INTO session_node_maintenance (session_id, node_id, ${cols.join(', ')}, uuid, synced, deleted, created_at, updated_at)
+          VALUES (?, ?, ${cols.map(() => '?').join(', ')}, ?, 0, 0, ?, ?)
+          ON CONFLICT(session_id, node_id) DO UPDATE SET
+            ${cols.map((c) => `${c} = excluded.${c}`).join(', ')}, ${R.reviveSet('session_node_maintenance')}, synced = 0, updated_at = excluded.updated_at
+          WHERE ${cols.map((c) => `session_node_maintenance.${c} IS NOT excluded.${c}`).join(' OR ')}
+             OR COALESCE(session_node_maintenance.deleted, 0) != 0
+        `, [sessionId, nodeId, ...vals, R.newUuid(), now, now]);
+        saved++;
+      }
+      return { saved, skipped };
+    });
+    res.json({
+      success: true,
+      message: `Maintenance data saved for ${result.saved} nodes`,
+      skippedDeletedNodes: result.skipped.length ? result.skipped : undefined,
     });
   } catch (error) {
-    console.error('Save node maintenance error:', error);
-    res.status(500).json({ error: 'Database error' });
+    R.sendError(res, error, 'Save node maintenance error');
   }
 });
 
 // Clear all node maintenance data for a session
 app.delete('/api/sessions/:sessionId/node-maintenance', requireAuth, async (req, res) => {
   const sessionId = req.params.sessionId;
-  
   try {
-    const result = await db.prepare('DELETE FROM session_node_maintenance WHERE session_id = ?').run([sessionId]);
-    
-    res.json({ 
-      success: true, 
-      message: `Cleared maintenance data for ${result.changes} nodes`
+    const changes = await R.withTransaction(db, async () => {
+      await R.assertSessionWritable(db, sessionId, 'clear node maintenance data');
+      // soft delete (sync tombstones), one statement
+      return R.markDeleted(db, 'session_node_maintenance', 'session_id = ?', [sessionId], `maintenance-clear:${sessionId}:${R.nowIso()}`);
     });
+    res.json({ success: true, message: `Cleared maintenance data for ${changes} nodes` });
   } catch (error) {
-    console.error('Clear node maintenance error:', error);
-    res.status(500).json({ error: 'Database error' });
+    R.sendError(res, error, 'Clear node maintenance error');
   }
 });
 
