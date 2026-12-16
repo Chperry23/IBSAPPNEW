@@ -109,6 +109,26 @@ async function mkCustomer(t, name) { const r = await t.post('/api/customers', { 
 async function mkSession(t, custId, name, type = 'pm') { const r = await t.post('/api/sessions', { customer_id: custId, session_name: name, session_type: type }); if (!r.session) throw new Error('session create ' + JSON.stringify(r)); return r.session.id; }
 async function mkCabinet(t, sid, name, type = 'cabinet') { const r = await t.post('/api/cabinets', { pm_session_id: sid, cabinet_name: name, cabinet_type: type, cabinet_date: '2026-12-01' }); if (!r.cabinet) throw new Error('cabinet create ' + JSON.stringify(r)); return r.cabinet.id; }
 const masterSession = (id) => master.dump('Session').find((d) => d._id === id);
+const syncSchema = require(path.join(RUN, 'backend', 'services', 'sync-schema.js'));
+const { spawnSync } = require('child_process');
+// Runs one of the repo's scripts/ CLIs with the harness dependencies (never a real host: callers pass no URI).
+function runScript(name, args, env = {}) {
+  const r = spawnSync(process.execPath, [path.join(REPO, 'scripts', name), ...args], {
+    encoding: 'utf8', timeout: 60000, env: { ...process.env, NODE_PATH: path.join(ROOT, 'node_modules'), ...env },
+  });
+  return { status: r.status, stdout: r.stdout || '', stderr: r.stderr || '' };
+}
+// master migration against the fake master (same models the fake patched)
+async function migrateMaster(dryRun, log) {
+  const { migrateMaster: run } = require(path.join(RUN, 'backend', 'services', 'master-migration.js'));
+  return run(require(path.join(RUN, 'backend', 'models', 'mongodb-models.js')), { dryRun, log });
+}
+function sqlExec(file, statements) {
+  return new Promise((resolve, reject) => {
+    const db = new sqlite3.Database(file);
+    db.exec(statements.join(';\n'), (e) => db.close(() => (e ? reject(e) : resolve())));
+  });
+}
 
 // =====================================================================================
 const scenarios = {
@@ -461,6 +481,325 @@ const scenarios = {
     check('S18', 'Destructive sync endpoints require login', r1._status === 401 && r2._status === 401,
       `unauthenticated: POST strategy -> ${r1._status} ${JSON.stringify(r1.message)}; POST cleanup-orphans -> ${r2._status} (orphansRemoved=${r2.data && r2.data.orphansRemoved}); for comparison GET /api/customers -> ${r3._status}`);
   },
+  // =================================================================================================
+  // Scenarios added with the sync rewrite (Team A)
+  // =================================================================================================
+
+  // ---- Existing local duplicates are merged (not deleted) by scripts/repair-local-duplicates.js, and the
+  //      repair reaches the master on the next sync.
+  async S19() {
+    master.reset();
+    const A = await startTablet('S19_A');
+    const c1 = await mkCustomer(A, 'Acme Refinery');
+    await sleep(15);
+    const c2 = await mkCustomer(A, 'acme refinery ');
+    await A.sql("UPDATE customers SET location = 'North gate' WHERE id = ?", [c2]);
+    const s1 = await mkSession(A, c1, 'PM 1');
+    const s2 = await mkSession(A, c2, 'PM 2');
+    await A.sql("INSERT INTO nodes (customer_id, node_name, node_type) VALUES (?, 'CTRL-1', 'controller')", [c1]);
+    await A.sql("INSERT INTO nodes (customer_id, node_name, node_type, serial) VALUES (?, 'CTRL-1', 'controller', 'SN-9')", [c2]);
+    const [n1, n2] = (await A.sql("SELECT id FROM nodes WHERE node_name = 'CTRL-1' ORDER BY id")).map((x) => x.id);
+    await A.post(`/api/sessions/${s2}/node-maintenance`, { [n2]: { dv_checked: true } });
+    await A.plainFull();                                 // the duplicates are on the master too
+    const file = path.join(A.dir, 'data', 'cabinet_pm_tablet.db');
+    const dry = runScript('repair-local-duplicates.js', ['--db', file, '--dry-run']);
+    const afterDry = (await A.sql("SELECT COUNT(*) n FROM customers WHERE deleted = 0"))[0].n;
+    const real = runScript('repair-local-duplicates.js', ['--db', file]);
+    const custs = await A.sql("SELECT id, location, deleted, deleted_by FROM customers ORDER BY id");
+    const sess = await A.sql('SELECT id, customer_id FROM sessions WHERE id IN (?, ?)', [s1, s2]);
+    const nodes = await A.sql("SELECT id, customer_id, serial, deleted FROM nodes WHERE node_name = 'CTRL-1' ORDER BY id");
+    const snm = (await A.sql('SELECT node_id FROM session_node_maintenance WHERE session_id = ?', [s2]))[0];
+    const repairs = (await A.sql('SELECT COUNT(*) n FROM sync_repairs'))[0].n;
+    const backups = fs.readdirSync(path.join(A.dir, 'data', 'backups')).filter((f) => f.startsWith('pre-repair-'));
+    const r = await A.plainFull();
+    const mLive = master.live('Customer');
+    const keeperUuid = (await A.sql('SELECT uuid FROM customers WHERE id = ?', [c1]))[0].uuid;
+    const mSessionCust = masterSession(s2) && masterSession(s2).customer_id;
+    const mNodes = master.live('Node').filter((d) => d.node_name === 'CTRL-1');
+    const ok = dry.status === 0 && /Would merge 2/.test(dry.stdout) && afterDry === 2 && real.status === 0
+      && custs.filter((x) => x.deleted === 0).length === 1 && custs[0].location === 'North gate' && /^merged:/.test(custs[1].deleted_by || '')
+      && sess.every((x) => x.customer_id === c1) && nodes.filter((x) => x.deleted === 0).length === 1 && nodes[0].serial === 'SN-9'
+      && snm && snm.node_id === n1 && repairs === 2 && backups.length === 1 && r.success
+      && mLive.length === 1 && mLive[0]._id === keeperUuid && mSessionCust === keeperUuid && mNodes.length === 1;
+    check('S19', 'Existing local duplicates are merged (not deleted) by the repair tool and the merge reaches the master', ok,
+      `dry-run exit=${dry.status} "${dry.stdout.trim().split('\n')[0]}" live customers after dry run=${afterDry}; real exit=${real.status}; customers=${JSON.stringify(custs)}; ` +
+      `sessions=${JSON.stringify(sess)}; nodes=${JSON.stringify(nodes)}; snm.node_id=${snm && snm.node_id} (kept node ${n1}); sync_repairs=${repairs}; backups=${backups.length}; ` +
+      `sync success=${r.success}; master live customers=${mLive.length}; master session customer=${mSessionCust === keeperUuid ? 'kept' : mSessionCust}; master live CTRL-1 nodes=${mNodes.length}${real.status ? ' stderr=' + real.stderr : ''}`);
+  },
+
+  // ---- A push cut off half-way resumes cleanly: no duplicates, no false conflicts, nothing left unsynced.
+  async S20() {
+    master.reset();
+    const A = await startTablet('S20_A');
+    const c = await mkCustomer(A, 'Acme');
+    const sids = [];
+    for (let i = 0; i < 6; i++) { const s = await mkSession(A, c, 'S' + i); sids.push(s); await mkCabinet(A, s, 'CAB-' + i); }
+    master.failAfterWrites = 5;
+    const r1 = await A.plainFull();
+    master.failAfterWrites = null;
+    const landed = master.dump('Session').length;
+    const r2 = await A.plainFull();
+    const r3 = await A.plainFull();
+    const st = await A.get('/api/sync/status');
+    const mS = master.dump('Session');
+    const ok = r1.success === false && landed > 0 && landed < 6 && r2.success && r2.conflicts.length === 0 && r3.success
+      && Object.values(r3.pushed).reduce((a, b) => a + b, 0) === 0 && mS.length === 6 && sids.every((id) => mS.some((d) => d._id === id && d.rev === 1))
+      && master.dump('Cabinet').length === 6 && master.dump('Customer').length === 1 && st.totalUnsynced === 0;
+    check('S20', 'Interrupted sync resumes: no duplicates, no false conflicts, nothing left unsynced', ok,
+      `1st sync success=${r1.success} (sessions on master after drop=${landed}); 2nd success=${r2.success} conflicts=${JSON.stringify(r2.conflicts)}; ` +
+      `3rd pushed=${JSON.stringify(r3.pushed)}; master sessions=${mS.length} revs=${mS.map((d) => d.rev)}; cabinets=${master.dump('Cabinet').length}; local unsynced=${st.totalUnsynced}`);
+  },
+
+  // ---- Edits saved while a pull or a push is in flight are kept and synced.
+  async S21() {
+    master.reset();
+    const A = await startTablet('S21_A');
+    const B = await startTablet('S21_B');
+    const c = await mkCustomer(A, 'Acme');
+    const s = await mkSession(A, c, 'PM');
+    const cab = await mkCabinet(A, s, 'CAB-01');
+    await A.plainFull(); await B.plainFull();
+    await B.put(`/api/sessions/${s}`, { session_name: 'B rename', status: 'active' });
+    await B.plainFull();
+    await sleep(20);
+    let fired = false;
+    master.onFind = async (model) => {
+      if (model === 'Session' && !fired) { fired = true; await A.put(`/api/sessions/${s}`, { session_name: 'A typed during pull', status: 'active' }); }
+    };
+    const r1 = await A.plainFull();
+    master.onFind = null;
+    let fired2 = false;
+    await A.put(`/api/cabinets/${cab}`, { cabinet_name: 'CAB-01', cabinet_type: 'cabinet', cabinet_date: '2026-12-01', inspection: { comments: 'v1' } });
+    master.onUpsert = async (model) => {
+      if (model === 'Cabinet' && !fired2) { fired2 = true; await A.put(`/api/cabinets/${cab}`, { cabinet_name: 'CAB-01', cabinet_type: 'cabinet', cabinet_date: '2026-12-01', inspection: { comments: 'v2 typed during push' } }); }
+    };
+    await A.push();
+    master.onUpsert = null;
+    const mid = (await A.sql('SELECT synced FROM cabinets WHERE id = ?', [cab]))[0];
+    await A.plainFull(); await B.plainFull();
+    const ms = masterSession(s);
+    const mc = master.dump('Cabinet').find((d) => d._id === cab);
+    const bs = (await B.sql('SELECT session_name FROM sessions WHERE id = ?', [s]))[0];
+    const bc = (await B.sql('SELECT inspection_data FROM cabinets WHERE id = ?', [cab]))[0];
+    const ok = fired && fired2 && r1.success && ms.session_name === 'A typed during pull' && bs.session_name === 'A typed during pull'
+      && r1.conflicts.some((x) => x.table === 'sessions' && x.resolution === 'local_wins') && mid.synced === 0
+      && /v2 typed during push/.test(mc.inspection_data) && /v2 typed during push/.test(bc.inspection_data);
+    check('S21', 'Edits saved during a pull or during a push are kept and synced', ok,
+      `edit during pull: master="${ms.session_name}", B="${bs.session_name}", conflicts=${JSON.stringify(r1.conflicts.map((x) => [x.table, x.resolution]))}; ` +
+      `edit during push: cabinet synced right after push=${mid.synced}; master inspection=${mc.inspection_data}; B=${bc.inspection_data}`);
+  },
+
+  // ---- Two tablets sync at the same moment, with overlapping edits; afterwards all three copies agree.
+  async S22() {
+    master.reset();
+    const A = await startTablet('S22_A');
+    const B = await startTablet('S22_B');
+    const c = await mkCustomer(A, 'Acme');
+    const s = await mkSession(A, c, 'PM');
+    await A.post(`/api/sessions/${s}/pm-notes`, { additional_work_notes: 'v0', common_tasks: [] });
+    await A.plainFull(); await B.plainFull();
+    const bc = (await B.sql('SELECT id FROM customers WHERE name = ?', ['Acme']))[0].id;
+    await A.put(`/api/sessions/${s}`, { session_name: 'A rename', status: 'active' });
+    await mkCustomer(A, 'A new customer');
+    await A.post(`/api/sessions/${s}/pm-notes`, { additional_work_notes: 'A notes', common_tasks: [] });
+    await sleep(20);
+    await B.post(`/api/sessions/${s}/pm-notes`, { additional_work_notes: 'B notes (newest)', common_tasks: [] });
+    await B.put(`/api/customers/${bc}`, { name: 'Acme Corp', location: 'Plant', contact_info: 'x' });
+    await mkCustomer(B, 'B new customer');
+    master.opDelayMs = 2;
+    const [ra, rb] = await Promise.all([A.plainFull(), B.plainFull()]);
+    master.opDelayMs = 0;
+    await A.plainFull(); await B.plainFull(); await A.plainFull();
+    const names = async (t) => (await t.sql('SELECT name FROM customers WHERE deleted = 0 ORDER BY name')).map((x) => x.name).join('|');
+    const mNames = master.live('Customer').map((d) => d.name).sort().join('|');
+    const notes = async (t) => (await t.sql('SELECT additional_work_notes n FROM session_pm_notes WHERE session_id = ?', [s]))[0].n;
+    const sname = async (t) => (await t.sql('SELECT session_name n FROM sessions WHERE id = ?', [s]))[0].n;
+    const mNotes = master.dump('SessionPMNotes');
+    const [an, bn, as, bs, ac, bcn] = [await notes(A), await notes(B), await sname(A), await sname(B), await names(A), await names(B)];
+    const stA = await A.get('/api/sync/status'); const stB = await B.get('/api/sync/status');
+    const ok = ra.success && rb.success && mNames === 'A new customer|Acme Corp|B new customer' && ac === mNames && bcn === mNames
+      && mNotes.length === 1 && mNotes[0].additional_work_notes === 'B notes (newest)' && an === 'B notes (newest)' && bn === an
+      && masterSession(s).session_name === 'A rename' && as === 'A rename' && bs === 'A rename' && stA.totalUnsynced === 0 && stB.totalUnsynced === 0;
+    check('S22', 'Two tablets syncing at the same time converge (no duplicates, newest edit wins per record)', ok,
+      `simultaneous: A success=${ra.success} B success=${rb.success}; customers master=${mNames} A=${ac} B=${bcn}; notes master=${mNotes.map((d) => d.additional_work_notes)} A=${an} B=${bn}; ` +
+      `session master=${masterSession(s).session_name} A=${as} B=${bs}; unsynced A=${stA.totalUnsynced} B=${stB.totalUnsynced}`);
+  },
+
+  // ---- A brand-new tablet pulls everything with correct relationships; pull writes are not re-pushed.
+  async S23() {
+    master.reset();
+    const A = await startTablet('S23_A');
+    const c1 = await mkCustomer(A, 'Acme');
+    const c2 = await mkCustomer(A, 'Beta');
+    const s1 = await mkSession(A, c1, 'Acme PM');
+    await mkSession(A, c2, 'Beta PM');
+    const s3 = await mkSession(A, c1, 'deleted PM');
+    await A.del(`/api/sessions/${s3}`);
+    await A.sql("INSERT INTO nodes (customer_id, node_name, node_type) VALUES (?, 'CTRL-1', 'controller')", [c1]);
+    const n1 = (await A.sql("SELECT id FROM nodes WHERE node_name = 'CTRL-1'"))[0].id;
+    await A.post(`/api/sessions/${s1}/node-maintenance`, { [n1]: { dv_checked: true } });
+    await A.post('/register', { username: 'carol', password: 'pw-carol-1', email: 'c@x' });
+    await A.post('/login', { username: 'admin', password: 'cabinet123' });
+    // local write through plain SQL: trigger must flag it and store an ISO UTC timestamp
+    await A.sql("UPDATE customers SET contact_info = 'via sql', updated_at = CURRENT_TIMESTAMP, synced = 1 WHERE id = ?", [c2]);
+    const trig = (await A.sql('SELECT synced, updated_at FROM customers WHERE id = ?', [c2]))[0];
+    await A.plainFull();
+    const C = await startTablet('S23_C');
+    await mkCustomer(C, 'C local first');               // takes local id 1 on C, so remote rows get other ids
+    const r1 = await C.plainFull();
+    const cc = await C.sql('SELECT id, name FROM customers WHERE deleted = 0 ORDER BY name');
+    const acmeC = cc.find((x) => x.name === 'Acme');
+    const sC = (await C.sql('SELECT customer_id FROM sessions WHERE id = ?', [s1]))[0];
+    const s3C = await C.sql('SELECT deleted FROM sessions WHERE id = ?', [s3]);
+    const nC = (await C.sql("SELECT id, customer_id FROM nodes WHERE node_name = 'CTRL-1'"))[0];
+    const snmC = (await C.sql('SELECT node_id, dv_checked FROM session_node_maintenance WHERE session_id = ?', [s1]))[0];
+    const stC = await C.get('/api/sync/status');
+    const carol = await new Tablet('C2', C.dir, C.port).post('/login', { username: 'carol', password: 'pw-carol-1' });
+    const r2 = await C.plainFull();
+    const moved = (o) => Object.values(o).reduce((a, b) => a + b, 0);
+    const ok = trig.synced === 0 && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(trig.updated_at) && r1.success
+      && cc.map((x) => x.name).join('|') === 'Acme|Beta|C local first' && acmeC && acmeC.id !== c1 && sC.customer_id === acmeC.id
+      && s3C.every((x) => x.deleted === 1) && nC && nC.customer_id === acmeC.id && snmC && snmC.node_id === nC.id && snmC.dv_checked === 1
+      && stC.totalUnsynced === 0 && !!carol.success && r2.success && moved(r2.pulled) === 0 && moved(r2.pushed) === 0 && r2.conflicts.length === 0;
+    check('S23', 'Fresh tablet initial sync: relationships remapped, tombstones not resurrected, pull writes not re-pushed', ok,
+      `trigger on SQL write: synced=${trig.synced} updated_at=${trig.updated_at}; C customers=${JSON.stringify(cc)}; session.customer_id=${sC && sC.customer_id} (Acme on C=${acmeC && acmeC.id}); ` +
+      `deleted session on C=${JSON.stringify(s3C)}; node=${JSON.stringify(nC)}; snm=${JSON.stringify(snmC)}; C unsynced after pull=${stC.totalUnsynced}; carol login on C=${!!carol.success}; ` +
+      `2nd sync pulled=${moved(r2.pulled)} pushed=${moved(r2.pushed)} conflicts=${r2.conflicts.length}`);
+  },
+
+  // ---- Upgrade path: an old-schema tablet DB and an old integer-keyed master. Sync refuses until the master
+  //      migration ran; the migration (dry run, real, re-run) merges master duplicates; the tablet then links
+  //      its old rows instead of duplicating them and recovers an edit the old version never pushed.
+  async S24() {
+    master.reset();
+    const dir = path.join(RUN, 'tablets', 'S24_A');
+    fs.mkdirSync(path.join(dir, 'data'), { recursive: true });
+    const SID = '11111111-aaaa-4aaa-8aaa-111111111111';
+    const SID2 = '33333333-cccc-4ccc-8ccc-333333333333';
+    const NOTES_UUID = '22222222-bbbb-4bbb-8bbb-222222222222';
+    await sqlExec(path.join(dir, 'data', 'cabinet_pm_tablet.db'), [
+      `CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL, email TEXT, created_at DATETIME DEFAULT CURRENT_TIMESTAMP)`,
+      `CREATE TABLE customers (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, location TEXT, contact_info TEXT, created_at DATETIME DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME DEFAULT CURRENT_TIMESTAMP)`,
+      `CREATE TABLE sessions (id TEXT PRIMARY KEY, customer_id INTEGER NOT NULL, user_id INTEGER NOT NULL, session_name TEXT NOT NULL, session_type TEXT DEFAULT 'pm', status TEXT DEFAULT 'active', uuid TEXT, synced INTEGER DEFAULT 0, created_at DATETIME DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME DEFAULT CURRENT_TIMESTAMP, completed_at DATETIME)`,
+      `CREATE TABLE session_pm_notes (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, common_tasks TEXT, additional_work_notes TEXT, troubleshooting_notes TEXT, recommendations_notes TEXT, uuid TEXT, synced INTEGER DEFAULT 0, deleted INTEGER DEFAULT 0, created_at DATETIME DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME DEFAULT CURRENT_TIMESTAMP, UNIQUE(session_id))`,
+      `INSERT INTO customers (id, name, created_at, updated_at) VALUES (1, 'Acme Refinery', '2026-11-01 08:00:00', '2026-11-01 08:00:00')`,
+      `INSERT INTO sessions (id, customer_id, user_id, session_name, uuid, synced, created_at, updated_at) VALUES ('${SID}', 1, 1, 'Legacy PM', 'some-other-uuid', 1, '2026-11-02 09:00:00', '2026-11-02 09:00:00')`,
+      `INSERT INTO session_pm_notes (id, session_id, additional_work_notes, uuid, synced, created_at, updated_at) VALUES (1, '${SID}', 'tech notes written offline (never pushed)', '${NOTES_UUID}', 1, '2026-11-02 09:00:00', '2026-12-01T10:00:00.000Z')`,
+    ]);
+    const A = await startTablet('S24_A', { migrate: false });
+    const adminHash = (await A.sql("SELECT password_hash FROM users WHERE username = 'admin'"))[0].password_hash;
+    const D = (s) => new Date(s);
+    master.put('User', { _id: 1, username: 'admin', password_hash: adminHash, email: 'admin@x', updated_at: D('2026-10-01T00:00:00Z') });
+    master.put('Customer', { _id: 1, name: 'Acme Refinery', created_at: D('2026-11-01T08:00:00Z'), updated_at: D('2026-11-03T00:00:00Z') });
+    master.put('Customer', { _id: 2, name: 'Beta Chemical', created_at: D('2026-11-01T09:00:00Z'), updated_at: D('2026-11-01T09:00:00Z') });
+    master.put('Customer', { _id: 7, name: 'ACME Refinery ', location: 'North gate', created_at: D('2026-11-04T00:00:00Z'), updated_at: D('2026-11-05T00:00:00Z') });
+    master.put('Session', { _id: SID, customer_id: 1, user_id: 1, session_name: 'Legacy PM', session_type: 'pm', status: 'active', uuid: 'some-other-uuid', updated_at: D('2026-11-02T09:00:00Z'), created_at: D('2026-11-02T09:00:00Z') });
+    master.put('Session', { _id: SID2, customer_id: 7, user_id: 1, session_name: 'Other tablet PM', session_type: 'pm', status: 'active', updated_at: D('2026-11-06T00:00:00Z') });
+    master.put('SessionPMNotes', { _id: 1, session_id: SID, uuid: NOTES_UUID, additional_work_notes: 'old text', updated_at: D('2026-11-02T09:30:00Z') });
+    master.put('SessionPMNotes', { _id: 5, session_id: SID, uuid: '44444444-dddd-4ddd-8ddd-444444444444', additional_work_notes: 'second copy', updated_at: D('2026-11-02T09:20:00Z') });
+    const gamma = await mkCustomer(A, 'Gamma');
+    const refused = await A.plainFull();
+    const localAfterRefusal = (await A.sql('SELECT COUNT(*) n FROM customers'))[0].n;
+    const before = JSON.stringify(Object.keys(master.stores).map((k) => master.dump(k)));
+    const lines = [];
+    const dry = await migrateMaster(true, (l) => lines.push(l));
+    const unchanged = JSON.stringify(Object.keys(master.stores).map((k) => master.dump(k))) === before;
+    const real = await migrateMaster(false, () => {});
+    const again = await migrateMaster(false, () => {});
+    const cli = runScript('migrate-master-to-uuid.js', ['--dry-run'], { MONGODB_URI: '' });
+    const mCust = master.live('Customer');
+    const acme = mCust.find((d) => /acme/i.test(d.name));
+    const r1 = await A.plainFull();
+    const r2 = await A.plainFull();
+    const localCust = await A.sql('SELECT id, name, uuid, location FROM customers WHERE deleted = 0 ORDER BY id');
+    const sid2Local = (await A.sql('SELECT customer_id FROM sessions WHERE id = ?', [SID2]))[0];
+    const mNotesLive = master.live('SessionPMNotes');
+    const moved = (o) => Object.values(o).reduce((a, b) => a + b, 0);
+    const ok = refused.success === false && refused.error === 'master_not_migrated' && localAfterRefusal === 2
+      && unchanged && dry.merges.length === 2 && dry.totalWrites > 0 && lines.some((l) => /dry-run/.test(l))
+      && real.merges.length === 2 && again.totalWrites === 0 && again.merges.length === 0 && cli.status === 2
+      && master.dump('LegacyBackup').length >= 6 && mCust.length === 2 && acme && acme.name === 'Acme Refinery' && acme.location === 'North gate'
+      && masterSession(SID2).customer_id === acme._id && r1.success && r2.success && moved(r2.pulled) === 0 && moved(r2.pushed) === 0
+      && localCust.length === 3 && localCust[0].id === 1 && localCust[0].uuid === acme._id && localCust[0].location === 'North gate'
+      && localCust.some((x) => x.id === gamma) && sid2Local && sid2Local.customer_id === 1
+      && master.live('Customer').length === 3 && mNotesLive.length === 1 && mNotesLive[0]._id === NOTES_UUID
+      && mNotesLive[0].additional_work_notes === 'tech notes written offline (never pushed)';
+    check('S24', 'Un-migrated tablet + old master: sync waits for the master migration, which merges duplicates; the tablet links instead of duplicating', ok,
+      `before migration: success=${refused.success} error=${refused.error}; dry run merges=${dry.merges.length} writes=${dry.totalWrites} master unchanged=${unchanged}; ` +
+      `real merges=${real.merges.length}; re-run writes=${again.totalWrites}; CLI without URI exit=${cli.status}; legacy backups=${master.dump('LegacyBackup').length}; ` +
+      `master live customers=${JSON.stringify(mCust.map((d) => [d.legacy_id, d.name, d.location]))}; tablet sync success=${r1.success} conflicts=${JSON.stringify(r1.conflicts.map((x) => [x.table, x.resolution]))} failed=${JSON.stringify(r1.failed)}; ` +
+      `2nd sync pulled=${moved(r2.pulled)} pushed=${moved(r2.pushed)}; local customers=${JSON.stringify(localCust)}; other tablet's session customer_id here=${sid2Local && sid2Local.customer_id}; ` +
+      `master live notes=${JSON.stringify(mNotesLive.map((d) => [d._id, d.additional_work_notes]))}`);
+  },
+
+  // ---- Master unreachable: status answers fast, sync reports failure without touching data, the connection
+  //      test never drops the shared connection; one backup per sync, last 10 kept.
+  async S25() {
+    master.reset();
+    const A = await startTablet('S25_A');
+    await mkCustomer(A, 'Acme');
+    master.unreachable = true;
+    const t0 = Date.now();
+    const st = await A.get('/api/sync/status');
+    const statusMs = Date.now() - t0;
+    const r = await A.plainFull();
+    const ct = await A.get('/api/sync/connection/test');
+    const busy = await Promise.all([A.plainFull(), A.post('/api/sync/push')]);
+    master.unreachable = false;
+    const ct2 = await A.get('/api/sync/connection/test');
+    for (let i = 0; i < 11; i++) await A.plainFull();
+    const st2 = await A.get('/api/sync/status');
+    const backups = fs.readdirSync(path.join(A.dir, 'data', 'backups')).filter((f) => f.startsWith('pre-sync-'));
+    const ok = statusMs < 3000 && st.success && st.connected === false && st.configured === true && st.totalUnsynced >= 2
+      && r.success === false && r.error === 'master_unreachable' && !!r.backupFile && ct.success === false && ct2.success === true
+      && busy.some((x) => x._status === 409 && x.error === 'sync_in_progress')
+      && st2.connected === true && st2.totalUnsynced === 0 && !!st2.lastPull && !!st2.lastPush && backups.length === 10;
+    check('S25', 'Unreachable master: fast status, failed sync reported, safe connection test, 409 when busy, backups kept (10)', ok,
+      `status took ${statusMs} ms connected=${st.connected} unsynced=${st.totalUnsynced}; sync success=${r.success} error=${r.error} backup=${!!r.backupFile}; ` +
+      `connection test down=${ct.success} up=${ct2.success}; concurrent statuses=${busy.map((x) => x._status)}; after reconnect status=${JSON.stringify({ c: st2.connected, u: st2.totalUnsynced, p: !!st2.lastPull })}; backups=${backups.length}`);
+  },
+
+  // ---- Edit vs delete: an edit made after a cascade delete restores the record and its cascade; a delete made
+  //      after an edit wins, and the losing edit is kept in sync_conflicts.
+  async S26() {
+    master.reset();
+    const A = await startTablet('S26_A');
+    const B = await startTablet('S26_B');
+    const c = await mkCustomer(A, 'Acme');
+    const s = await mkSession(A, c, 'PM');
+    const cab = await mkCabinet(A, s, 'CAB-01');
+    await A.post(`/api/sessions/${s}/pm-notes`, { additional_work_notes: 'notes v0', common_tasks: [] });
+    await A.plainFull(); await B.plainFull();
+    await A.sql('SELECT 1');
+    const cascade = await syncSchema.softDeleteCascade(A.db, 'sessions', s);
+    await sleep(20);
+    await B.put(`/api/cabinets/${cab}`, { cabinet_name: 'CAB-01', cabinet_type: 'cabinet', cabinet_date: '2026-12-01', inspection: { comments: 'B worked after the delete' } });
+    await A.plainFull();
+    const rb = await B.plainFull();
+    await A.plainFull();
+    const live = async (t) => [(await t.sql('SELECT deleted FROM sessions WHERE id = ?', [s]))[0].deleted, (await t.sql('SELECT deleted FROM cabinets WHERE id = ?', [cab]))[0].deleted,
+      (await t.sql('SELECT deleted FROM session_pm_notes WHERE session_id = ?', [s]))[0].deleted].join(',');
+    const restoredA = await live(A); const restoredB = await live(B);
+    const mRestored = [masterSession(s).deleted, master.dump('Cabinet').find((d) => d._id === cab).deleted].join(',');
+    // part 2: B edits the notes, THEN A deletes the session
+    await B.post(`/api/sessions/${s}/pm-notes`, { additional_work_notes: 'B edit before the delete', common_tasks: [] });
+    await sleep(20);
+    await syncSchema.softDeleteCascade(A.db, 'sessions', s);
+    await A.plainFull();
+    const rb2 = await B.plainFull();
+    await A.plainFull();
+    const deletedB = await live(B);
+    const logged = await B.sql("SELECT resolution, local_version FROM sync_conflicts WHERE table_name = 'session_pm_notes' ORDER BY id DESC LIMIT 1");
+    const mNotes = master.dump('SessionPMNotes').find((d) => d.session_id === s);
+    const ok = cascade.deleted.sessions === 1 && cascade.deleted.cabinets === 1 && cascade.deleted.session_pm_notes === 1
+      && restoredA === '0,0,0' && restoredB === '0,0,0' && mRestored === '0,0' && rb.success && rb.conflicts.some((x) => x.resolution === 'restored_by_later_edit')
+      && deletedB === '1,1,1' && rb2.success && rb2.conflicts.some((x) => x.resolution === 'deleted_by_later_delete')
+      && logged[0] && /B edit before the delete/.test(logged[0].local_version) && mNotes.deleted === 1;
+    check('S26', 'Edit vs delete: the later action wins (restore incl. cascade / delete), losing version kept in sync_conflicts', ok,
+      `cascade=${JSON.stringify(cascade.deleted)}; after later edit: A=${restoredA} B=${restoredB} master(session,cabinet)=${mRestored}; B conflicts=${JSON.stringify(rb.conflicts.map((x) => [x.table, x.resolution]))}; ` +
+      `after later delete: B=${deletedB}; B conflicts=${JSON.stringify(rb2.conflicts.map((x) => [x.table, x.resolution]))}; logged=${logged[0] && logged[0].resolution} keeps text=${!!(logged[0] && /B edit/.test(logged[0].local_version))}; master notes deleted=${mNotes.deleted}`);
+  },
+
 };
 
 (async () => {
