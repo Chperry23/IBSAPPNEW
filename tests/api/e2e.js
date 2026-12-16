@@ -99,6 +99,14 @@ function q(sql, params = []) {
 function exec(sql) {
   return new Promise((res) => sdb.run(sql, (e) => res(e ? e.message : 'ok')));
 }
+// Marks rows as if a sync had just pushed them. With Team A's sync triggers a plain
+// UPDATE would be flagged as a local edit again (synced=0); a write that bumps
+// local_ver itself is how the sync engine is exempted, so do the same when it exists.
+async function simulateSynced(table, where, extraSet = '') {
+  const cols = (await q(`PRAGMA table_info(${table})`)).map((c) => c.name);
+  const bump = cols.includes('local_ver') ? ', local_ver = COALESCE(local_ver, 0) + 1' : '';
+  return exec(`UPDATE ${table} SET synced = 1${extraSet}${bump} WHERE ${where}`);
+}
 
 function parseCsvLikeFrontend(text) {
   // mirrors frontend-react/src/pages/Nodes.jsx handleImport
@@ -323,12 +331,12 @@ function parseCsvLikeFrontend(text) {
   r = await req('POST', `/api/sessions/${sid}/node-maintenance`, maint);
   check('-', 'save node maintenance', r.status === 200, r);
   let before = sdb ? await q('SELECT id, uuid, node_id FROM session_node_maintenance WHERE session_id=? ORDER BY node_id', [sid]) : null;
-  if (sdb) await exec(`UPDATE session_node_maintenance SET uuid='keep-me', synced=1 WHERE session_id='${sid}'`);
+  if (sdb) await simulateSynced('session_node_maintenance', `session_id='${sid}'`, ", uuid = 'keep-me-' || id");
   r = await req('POST', `/api/sessions/${sid}/node-maintenance`, maint);
   if (sdb) {
     const after = await q('SELECT id, uuid, synced FROM session_node_maintenance WHERE session_id=? ORDER BY node_id', [sid]);
     check('API-14', 'node-maintenance re-save keeps row id and sync uuid (INSERT OR REPLACE destroys them)',
-      after.every((a, i) => a.uuid === 'keep-me' && a.id === before[i].id), { before, after });
+      after.every((a, i) => a.uuid === `keep-me-${a.id}` && a.id === before[i].id), { before, after });
     const nUuid = await q('SELECT COUNT(*) n FROM session_node_maintenance WHERE session_id=? AND uuid IS NULL', [sid]);
     check('API-20', 'node-maintenance rows created via API get a uuid', nUuid[0].n === 0, nUuid);
   }
@@ -398,7 +406,7 @@ function parseCsvLikeFrontend(text) {
   if (sdb) {
     const s = await q('SELECT synced FROM sessions WHERE id=?', [iiSid]);
     // force it to synced=1 then save header again
-    await exec(`UPDATE sessions SET synced=1 WHERE id='${iiSid}'`);
+    await simulateSynced('sessions', `id='${iiSid}'`);
     await req('POST', `/api/sessions/${iiSid}/ii-header`, { ii_location: 'B2' });
     const s2 = await q('SELECT synced FROM sessions WHERE id=?', [iiSid]);
     check('API-20', 'ii-header save sets sessions.synced=0 (sync team)', s2[0].synced === 0, s2);
@@ -567,7 +575,7 @@ function parseCsvLikeFrontend(text) {
   }
   if (orphanSessionId && sdb) await exec(`DELETE FROM sessions WHERE id='${orphanSessionId}'`);
 
-  await require('./e2e-extra')({ req, check, q, exec, sdb, NOPDF, CSV, pdfText, savePdf, SERVER_PID, parseCsvLikeFrontend });
+  await require('./e2e-extra')({ req, check, q, exec, simulateSynced, sdb, NOPDF, CSV, pdfText, savePdf, SERVER_PID, parseCsvLikeFrontend });
 
   // server still alive?
   r = await req('GET', '/api/auth/check');

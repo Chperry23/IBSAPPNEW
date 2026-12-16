@@ -9,7 +9,7 @@ const path = require('path');
 const { execSync } = require('child_process');
 
 module.exports = async function extraChecks(ctx) {
-  const { req, check, q, exec, sdb, NOPDF, pdfText, savePdf, SERVER_PID, parseCsvLikeFrontend } = ctx;
+  const { req, check, q, exec, simulateSynced, sdb, NOPDF, pdfText, savePdf, SERVER_PID, parseCsvLikeFrontend } = ctx;
   const ok200 = (r) => r.status === 200;
   console.log('\n--- route fixes (Team C) ---');
 
@@ -195,7 +195,7 @@ module.exports = async function extraChecks(ctx) {
   r = await req('POST', `/api/sessions/${s1}/node-maintenance`, m);
   check('-', 'save node maintenance', ok200(r), r);
   if (sdb) {
-    await exec(`UPDATE session_node_maintenance SET synced=1 WHERE session_id='${s1}'`);
+    await simulateSynced('session_node_maintenance', `session_id='${s1}'`);
     await req('POST', `/api/sessions/${s1}/node-maintenance`, m);
     let rows = await q('SELECT node_id, synced FROM session_node_maintenance WHERE session_id=? ORDER BY node_id', [s1]);
     check('API-14', 're-saving unchanged maintenance does not touch the rows (no needless re-sync)', rows.every((x) => x.synced === 1), rows);
