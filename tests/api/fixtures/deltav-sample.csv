@@ -1,0 +1,33 @@
+Node Name,Type,Model,Description,Serial,Firmware,Version,Status,Redundant,OS Name,OS Service Pack,Bios Version,OEM Type Description,SMS Filter,SMS Type
+PROPLUS_T,Local ProfessionalPlus,,Windows Server 2019 Standard (64-bit),Not available,,15.1.0.1000,Unclassified,No,NA,NA,1.0.0 01/01/2025,Unknown,Computer|00000000-0000-0000-0000-000000000001,IbsSystemDevice
+APP01_T,Local Application,SE0000X*,Windows Server 2019 Standard (64-bit),SN-APP-1,,15.1.0.1000,Under Warranty,No,Windows Server 2019 Standard (64-bit),None,Vendor 1.2.3 01/01/2025,SERVER MODEL,Computer|00000000-0000-0000-0001-000000000001,IbsSystemDevice
+APP02_T,Local Application,SE0000X*,Windows Server 2019 Standard (64-bit),SN-APP-2,,15.1.0.1000,Under Warranty,No,Windows Server 2019 Standard (64-bit),None,Vendor 1.2.3 01/01/2025,SERVER MODEL,Computer|00000000-0000-0000-0001-000000000002,IbsSystemDevice
+APP03_T,Local Application,SE0000X*,Windows Server 2019 Standard (64-bit),SN-APP-3,,15.1.0.1000,Under Warranty,No,Windows Server 2019 Standard (64-bit),None,Vendor 1.2.3 01/01/2025,SERVER MODEL,Computer|00000000-0000-0000-0001-000000000003,IbsSystemDevice
+OWS01_T,Local Operator,WS0000X*,Windows 10 Enterprise (64-bit),SN-OWS-1,,15.1.0.1000,Under Warranty,No,Windows 10 Enterprise (64-bit),None,Vendor 1.2.3 01/01/2025,WORKSTATION MODEL,Computer|00000000-0000-0000-0002-000000000001,IbsSystemDevice
+OWS02_T,Local Operator,WS0000X*,Windows 10 Enterprise (64-bit),SN-OWS-2,,15.1.0.1000,Under Warranty,No,Windows 10 Enterprise (64-bit),None,Vendor 1.2.3 01/01/2025,WORKSTATION MODEL,Computer|00000000-0000-0000-0002-000000000002,IbsSystemDevice
+OWS03_T,Local Operator,WS0000X*,Windows 10 Enterprise (64-bit),SN-OWS-3,,15.1.0.1000,Under Warranty,No,Windows 10 Enterprise (64-bit),None,Vendor 1.2.3 01/01/2025,WORKSTATION MODEL,Computer|00000000-0000-0000-0002-000000000003,IbsSystemDevice
+OWS04_T,Local Operator,WS0000X*,Windows 10 Enterprise (64-bit),SN-OWS-4,,15.1.0.1000,Under Warranty,No,Windows 10 Enterprise (64-bit),None,Vendor 1.2.3 01/01/2025,WORKSTATION MODEL,Computer|00000000-0000-0000-0002-000000000004,IbsSystemDevice
+OWS05_T,Local Operator,WS0000X*,Windows 10 Enterprise (64-bit),SN-OWS-5,,15.1.0.1000,Under Warranty,No,Windows 10 Enterprise (64-bit),None,Vendor 1.2.3 01/01/2025,WORKSTATION MODEL,Computer|00000000-0000-0000-0002-000000000005,IbsSystemDevice
+OWS06_T,Local Operator,WS0000X*,Windows 10 Enterprise (64-bit),SN-OWS-6,,15.1.0.1000,Under Warranty,No,Windows 10 Enterprise (64-bit),None,Vendor 1.2.3 01/01/2025,WORKSTATION MODEL,Computer|00000000-0000-0000-0002-000000000006,IbsSystemDevice
+CTRL01_T,Controller,SX Controller,SX Controller 1,SN-CTRL-1,15.1.0.1,15.1.0.1,Expired Warranty,Yes,NA,NA,NA,Unknown,Controller|00000000-0000-0000-0003-000000000001,IbsSystemDevice
+CTRL02_T,Controller,SX Controller,SX Controller 2,SN-CTRL-2,15.1.0.1,15.1.0.1,Expired Warranty,Yes,NA,NA,NA,Unknown,Controller|00000000-0000-0000-0003-000000000002,IbsSystemDevice
+CTRL03_T,Controller,SX Controller,SX Controller 3,SN-CTRL-3,15.1.0.1,15.1.0.1,Expired Warranty,No,NA,NA,NA,Unknown,Controller|00000000-0000-0000-0003-000000000003,IbsSystemDevice
+CTRL04_T,Controller,SX Controller,SX Controller 4,SN-CTRL-4,15.1.0.1,15.1.0.1,Expired Warranty,Yes,NA,NA,NA,Unknown,Controller|00000000-0000-0000-0003-000000000004,IbsSystemDevice
+CTRL05_T,Controller,SX Controller,SX Controller 5,SN-CTRL-5,15.1.0.1,15.1.0.1,Expired Warranty,Yes,NA,NA,NA,Unknown,Controller|00000000-0000-0000-0003-000000000005,IbsSystemDevice
+CTRL06_T,Controller,SX Controller,SX Controller 6,SN-CTRL-6,15.1.0.1,15.1.0.1,Expired Warranty,No,NA,NA,NA,Unknown,Controller|00000000-0000-0000-0003-000000000006,IbsSystemDevice
+CTRL07_T,Controller,SX Controller,SX Controller 7,SN-CTRL-7,15.1.0.1,15.1.0.1,Expired Warranty,Yes,NA,NA,NA,Unknown,Controller|00000000-0000-0000-0003-000000000007,IbsSystemDevice
+CTRL08_T,Controller,SX Controller,SX Controller 8,SN-CTRL-8,15.1.0.1,15.1.0.1,Expired Warranty,Yes,NA,NA,NA,Unknown,Controller|00000000-0000-0000-0003-000000000008,IbsSystemDevice
+CTRL09_T,Controller,SX Controller,SX Controller 9,SN-CTRL-9,15.1.0.1,15.1.0.1,Expired Warranty,No,NA,NA,NA,Unknown,Controller|00000000-0000-0000-0003-000000000009,IbsSystemDevice
+CTRL10_T,Controller,SX Controller,SX Controller 10,SN-CTRL-10,15.1.0.1,15.1.0.1,Expired Warranty,Yes,NA,NA,NA,Unknown,Controller|00000000-0000-0000-0003-000000000010,IbsSystemDevice
+CIOC01_T,CIOC,CIOC,Charms IO Card 1,SN-CIOC-1,15.1.0.2,15.1.0.2,Under Warranty,Yes,NA,NA,NA,Unknown,CIOC|00000000-0000-0000-0004-000000000001,IbsSystemDevice
+CIOC02_T,CIOC,CIOC,Charms IO Card 2,SN-CIOC-2,15.1.0.2,15.1.0.2,Under Warranty,No,NA,NA,NA,Unknown,CIOC|00000000-0000-0000-0004-000000000002,IbsSystemDevice
+CIOC03_T,CIOC,CIOC,Charms IO Card 3,SN-CIOC-3,15.1.0.2,15.1.0.2,Under Warranty,Yes,NA,NA,NA,Unknown,CIOC|00000000-0000-0000-0004-000000000003,IbsSystemDevice
+CIOC04_T,CIOC,CIOC,Charms IO Card 4,SN-CIOC-4,15.1.0.2,15.1.0.2,Under Warranty,No,NA,NA,NA,Unknown,CIOC|00000000-0000-0000-0004-000000000004,IbsSystemDevice
+CIOC05_T,CIOC,CIOC,Charms IO Card 5,SN-CIOC-5,15.1.0.2,15.1.0.2,Under Warranty,Yes,NA,NA,NA,Unknown,CIOC|00000000-0000-0000-0004-000000000005,IbsSystemDevice
+CIOC06_T,CIOC,CIOC,Charms IO Card 6,SN-CIOC-6,15.1.0.2,15.1.0.2,Under Warranty,No,NA,NA,NA,Unknown,CIOC|00000000-0000-0000-0004-000000000006,IbsSystemDevice
+CIOC07_T,CIOC,CIOC,Charms IO Card 7,SN-CIOC-7,15.1.0.2,15.1.0.2,Under Warranty,Yes,NA,NA,NA,Unknown,CIOC|00000000-0000-0000-0004-000000000007,IbsSystemDevice
+CIOC08_T,CIOC,CIOC,Charms IO Card 8,SN-CIOC-8,15.1.0.2,15.1.0.2,Under Warranty,No,NA,NA,NA,Unknown,CIOC|00000000-0000-0000-0004-000000000008,IbsSystemDevice
+SW01_T,Smart Network Devices,Smart Switch,Managed switch 1,SN-SW-1,5.0,5.0,Unclassified,No,NA,NA,NA,Unknown,Switch|00000000-0000-0000-0005-000000000001,IbsSystemDevice
+SW02_T,Smart Network Devices,Smart Switch,Managed switch 2,SN-SW-2,5.0,5.0,Unclassified,No,NA,NA,NA,Unknown,Switch|00000000-0000-0000-0005-000000000002,IbsSystemDevice
+SW03_T,Smart Network Devices,Smart Switch,Managed switch 3,SN-SW-3,5.0,5.0,Unclassified,No,NA,NA,NA,Unknown,Switch|00000000-0000-0000-0005-000000000003,IbsSystemDevice
+SW04_T,Smart Network Devices,Smart Switch,Managed switch 4,SN-SW-4,5.0,5.0,Unclassified,No,NA,NA,NA,Unknown,Switch|00000000-0000-0000-0005-000000000004,IbsSystemDevice
