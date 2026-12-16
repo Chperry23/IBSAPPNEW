@@ -1,62 +1,148 @@
 const express = require('express');
 const session = require('express-session');
 const bcrypt = require('bcryptjs');
-const bodyParser = require('body-parser');
 const path = require('path');
+const crypto = require('crypto');
 const { v4: uuidv4 } = require('uuid');
 const puppeteer = require('puppeteer');
-const archiver = require('archiver');
 const sqlite3 = require('sqlite3').verbose();
 const fs = require('fs');
 const os = require('os');
 
-// Add comprehensive error handling for executable
-process.on('uncaughtException', (error) => {
-    console.error('❌ UNCAUGHT EXCEPTION:', error);
-    console.error('Stack:', error.stack);
-    try {
-        fs.writeFileSync('error.log', `${new Date().toISOString()} - UNCAUGHT EXCEPTION: ${error.message}\n${error.stack}\n`, { flag: 'a' });
-        console.log('💾 Error logged to error.log');
-    } catch (e) {
-        console.error('Failed to write error log:', e);
-    }
-    console.log('🔄 Server will continue running. Press Ctrl+C to exit...');
-    console.log('📋 Check error.log for details. Window will stay open for debugging.');
-    // Don't exit - keep server running
-});
-
-process.on('unhandledRejection', (reason, promise) => {
-    console.error('❌ UNHANDLED REJECTION at:', promise, 'reason:', reason);
-    try {
-        fs.writeFileSync('error.log', `${new Date().toISOString()} - UNHANDLED REJECTION: ${reason}\n`, { flag: 'a' });
-        console.log('💾 Error logged to error.log');
-    } catch (e) {
-        console.error('Failed to write error log:', e);
-    }
-    // Don't exit - keep server running
-});
-
-// Log startup information
-console.log('🚀 Starting Cabinet PM Tablet Server...');
-console.log('📁 Working directory:', process.cwd());
-console.log('📁 __dirname:', __dirname);
-console.log('📁 Process argv:', process.argv);
-console.log('📁 Node version:', process.version);
-
-const app = express();
-const PORT = process.env.PORT || 3000;
-
+// ---------------------------------------------------------------------------
+// Paths, configuration and logging
+// ---------------------------------------------------------------------------
 // Determine if running as packaged executable
 const isPackaged = typeof process.pkg !== 'undefined';
 
 // Set up proper paths for packaged executable
 const appBasePath = isPackaged ? path.dirname(process.execPath) : __dirname;
-const dbPath = path.join(appBasePath, 'data', 'cabinet_pm_tablet.db');
+const dataDir = path.join(appBasePath, 'data');
+const logDir = path.join(appBasePath, 'logs');
+const dbPath = path.join(dataDir, 'cabinet_pm_tablet.db');
+for (const dir of [dataDir, logDir]) {
+  try { fs.mkdirSync(dir, { recursive: true }); } catch (e) { /* reported when used */ }
+}
+
+// Verbose per-request / debug logging only when DEBUG is set (PERF-11).
+const DEBUG = /^(1|true|yes|on)$/i.test(process.env.DEBUG || '') || /cabinet/i.test(process.env.DEBUG || '');
+function debugLog(...args) { if (DEBUG) console.log(...args); }
+
+function logError(label, error) {
+  const detail = error && error.stack ? error.stack : String(error);
+  console.error(`❌ ${label}:`, detail);
+  try {
+    fs.appendFileSync(path.join(logDir, 'error.log'), `${new Date().toISOString()} - ${label}: ${detail}\n`);
+  } catch (e) {
+    console.error('Failed to write error log:', e.message);
+  }
+}
+
+// config.json is written by the installer next to the exe (cabinet-pm-installer.iss).
+// Lookup order: CABINET_PM_CONFIG env, <app>/config.json, <app>/data/config.json.
+// Recognised keys: mongodbUri (also mongoUri / mongoUrl), port, host, autoOpenBrowser.
+function loadConfig() {
+  const candidates = [process.env.CABINET_PM_CONFIG, path.join(appBasePath, 'config.json'), path.join(dataDir, 'config.json')].filter(Boolean);
+  for (const file of candidates) {
+    try {
+      if (!fs.existsSync(file)) continue;
+      const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+      console.log(`⚙️  Loaded configuration from ${file}`);
+      return { file, values: parsed && typeof parsed === 'object' ? parsed : {} };
+    } catch (e) {
+      logError(`Could not read config file ${file} (ignored)`, e);
+    }
+  }
+  return { file: null, values: {} };
+}
+const config = loadConfig().values;
+
+const DEFAULT_MONGODB_URI = 'mongodb://172.16.10.124:27017/cabinet_pm_db';
+const mongoConnectionString = process.env.MONGODB_URI
+  || [config.mongodbUri, config.mongoUri, config.mongoUrl].find((v) => typeof v === 'string' && v.trim())
+  || DEFAULT_MONGODB_URI;
+
+function parsePort(value) {
+  const n = Number(value);
+  return Number.isInteger(n) && n > 0 && n < 65536 ? n : null;
+}
+const PORT = parsePort(process.env.PORT) || parsePort(config.port) || 3000;
+// Bind address (SEC-06). Default: all interfaces, as before, so the app stays reachable from
+// other devices on the LAN. Set HOST=127.0.0.1 (or "host": "127.0.0.1" in config.json) to
+// allow only local access on the tablet itself.
+const HOST = (process.env.HOST || (typeof config.host === 'string' ? config.host : '') || '').trim() || undefined;
+const AUTO_OPEN_BROWSER = process.env.AUTO_OPEN_BROWSER !== undefined
+  ? /^(1|true|yes|on)$/i.test(process.env.AUTO_OPEN_BROWSER)
+  : config.autoOpenBrowser !== false;
+
+function redactUri(uri) {
+  return String(uri).replace(/\/\/([^@/]*)@/, '//***@');
+}
+
+// ---------------------------------------------------------------------------
+// Process-level error handling (SEC-12)
+// ---------------------------------------------------------------------------
+let db; // opened below
+let httpServer = null;
+
+// An uncaught exception leaves the process in an unknown state: log it, close the DB and exit
+// non-zero so the launcher / service manager restarts a clean process.
+process.on('uncaughtException', (error) => {
+  logError('UNCAUGHT EXCEPTION (exiting)', error);
+  const finish = () => process.exit(1);
+  try {
+    if (db) db.close(() => finish()); else finish();
+    setTimeout(finish, 2000).unref();
+  } catch (e) {
+    finish();
+  }
+});
+
+// Route handlers are wrapped (see wrapAsyncRoutes) so their rejections become HTTP 500s.
+// Anything else (e.g. background sync work) is logged; the process keeps serving.
+process.on('unhandledRejection', (reason) => {
+  logError('UNHANDLED REJECTION', reason);
+});
+
+// Log startup information
+console.log('🚀 Starting Cabinet PM Tablet Server...');
+debugLog('📁 Working directory:', process.cwd());
+debugLog('📁 __dirname:', __dirname);
+debugLog('📁 Node version:', process.version);
+
+const app = express();
+app.disable('x-powered-by');
+
+// Forward errors from async route handlers to the error middleware so no request hangs (SEC-11).
+// Installed before any route is registered; wraps only (req, res, next) handlers.
+(function wrapAsyncRoutes(application) {
+  const wrap = (fn) => {
+    if (typeof fn !== 'function' || fn.length > 3) return fn;
+    const wrapped = function (req, res, next) {
+      try {
+        const result = fn.call(this, req, res, next);
+        if (result && typeof result.then === 'function') result.catch(next);
+        return result;
+      } catch (err) {
+        return next(err);
+      }
+    };
+    return wrapped;
+  };
+  for (const method of ['get', 'post', 'put', 'patch', 'delete', 'all']) {
+    const original = application[method].bind(application);
+    application[method] = function (...args) {
+      if (method === 'get' && args.length === 1) return original(...args); // app.get(setting)
+      return original(...args.map((a) => (Array.isArray(a) ? a.map(wrap) : wrap(a))));
+    };
+  }
+})(app);
 
 console.log('🔧 Environment Setup:');
 console.log(`   Packaged: ${isPackaged}`);
 console.log(`   Base Path: ${appBasePath}`);
 console.log(`   Database Path: ${dbPath}`);
+console.log(`   MongoDB: ${redactUri(mongoConnectionString)}${mongoConnectionString === DEFAULT_MONGODB_URI ? ' (built-in default; set MONGODB_URI or config.json mongodbUri)' : ''}`);
 
 // Chrome detection function for PDF generation
 async function findChrome() {
@@ -112,26 +198,49 @@ async function findChrome() {
   return undefined;
 }
 
-// SQLite Database setup for tablet deployment (using sqlite3)
-console.log('📊 Initializing database...');
-let db;
-try {
-    db = new sqlite3.Database(dbPath, (err) => {
-        if (err) {
-            console.error('❌ Database connection failed:', err);
-            fs.writeFileSync('error.log', `${new Date().toISOString()} - DATABASE ERROR: ${err.message}\n`, { flag: 'a' });
-            throw err;
-        } else {
-            console.log('✅ Database connected successfully');
-        }
-    });
-} catch (error) {
-    console.error('❌ Critical database error:', error);
-    process.exit(1);
+// Single-instance lock (SEC-12): a second copy (e.g. a double-clicked exe) must not open and
+// migrate the same DB file while the first one is running.
+const lockFile = path.join(dataDir, 'cabinet_pm.lock');
+function acquireInstanceLock() {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      fs.writeFileSync(lockFile, String(process.pid), { flag: 'wx' });
+      process.on('exit', () => {
+        try { if (fs.readFileSync(lockFile, 'utf8') === String(process.pid)) fs.unlinkSync(lockFile); } catch (e) { /* ignore */ }
+      });
+      return true;
+    } catch (e) {
+      if (e.code !== 'EEXIST') { logError('Could not create instance lock (continuing)', e); return true; }
+      const pid = parseInt(fs.readFileSync(lockFile, 'utf8'), 10);
+      let alive = false;
+      try { if (pid && pid !== process.pid) { process.kill(pid, 0); alive = true; } } catch (err) { alive = err.code === 'EPERM'; }
+      if (alive) return false;
+      try { fs.unlinkSync(lockFile); } catch (err) { /* retry once */ }
+    }
+  }
+  return false;
 }
+const haveInstanceLock = acquireInstanceLock();
+
+// SQLite Database setup for tablet deployment (using sqlite3)
+console.log('📊 Opening database...');
+const dbExistedAtStartup = fs.existsSync(dbPath) && fs.statSync(dbPath).size > 0;
+const dbReady = new Promise((resolve, reject) => {
+  db = new sqlite3.Database(dbPath, (err) => {
+    if (err) {
+      logError('DATABASE OPEN FAILED', err);
+      reject(err);
+    } else {
+      console.log('✅ Database connected successfully');
+      resolve();
+    }
+  });
+});
+dbReady.catch(() => {}); // handled in startServer
+// Wait up to 5 s for a lock instead of failing immediately with SQLITE_BUSY (PERF-04).
+db.configure('busyTimeout', 5000);
 
 // Create a better-sqlite3 compatible wrapper for easier migration
-const originalPrepare = db.prepare;
 db.prepare = function(sql) {
   return {
     get: function(params) {
@@ -197,602 +306,567 @@ db.prepare = function(sql) {
   };
 };
 
-// Initialize SQLite database tables (sqlite3 async)
-function initializeDatabase() {
+// ---------------------------------------------------------------------------
+// Database schema and startup migrations (API-01/02/18/21/27, PERF-02/04/15, SEC-07)
+// ---------------------------------------------------------------------------
+// The schema below is the single source of truth for the tablet DB. A fresh DB gets every
+// table with every column; an existing DB gets the missing columns added (one PRAGMA per table,
+// ALTER only for columns that are really missing, all inside one transaction). Sync columns and
+// triggers beyond uuid/synced/deleted/device_id/updated_at are added by Team A's ensureSyncSchema.
+const SCHEMA_VERSION = 3; // stored in PRAGMA user_version after a successful migration
+const NOW_ISO = "(strftime('%Y-%m-%dT%H:%M:%fZ','now'))";
+const TS = `DATETIME DEFAULT ${NOW_ISO}`;
+const SYNC_COLUMNS = [
+  ['uuid', 'TEXT'],
+  ['synced', 'INTEGER DEFAULT 0'],
+  ['deleted', 'INTEGER DEFAULT 0'],
+  ['device_id', 'TEXT'],
+];
+const TIMESTAMPS = [['created_at', TS], ['updated_at', TS]];
+
+const SCHEMA = [
+  {
+    name: 'users',
+    columns: [
+      ['id', 'INTEGER PRIMARY KEY AUTOINCREMENT'],
+      ['username', 'TEXT UNIQUE NOT NULL'],
+      ['password_hash', 'TEXT NOT NULL'],
+      ['email', 'TEXT'],
+      ...SYNC_COLUMNS, ...TIMESTAMPS,
+    ],
+  },
+  {
+    name: 'customers',
+    columns: [
+      ['id', 'INTEGER PRIMARY KEY AUTOINCREMENT'],
+      ['name', 'TEXT NOT NULL'],
+      ['location', 'TEXT'],
+      ['contact_info', 'TEXT'],
+      ['contact_person', 'TEXT'],
+      ['email', 'TEXT'],
+      ['phone', 'TEXT'],
+      ['address', 'TEXT'],
+      ...SYNC_COLUMNS, ...TIMESTAMPS,
+    ],
+  },
+  {
+    name: 'sessions',
+    columns: [
+      ['id', 'TEXT PRIMARY KEY'],
+      ['customer_id', 'INTEGER NOT NULL'],
+      ['user_id', 'INTEGER NOT NULL'],
+      ['session_name', 'TEXT NOT NULL'],
+      ['session_type', "TEXT DEFAULT 'pm'"],
+      ['status', "TEXT DEFAULT 'active'"],
+      ['deltav_system_id', 'TEXT'],
+      ['ii_location', 'TEXT'],
+      ['ii_performed_by', 'TEXT'],
+      ['ii_date_performed', 'DATE'],
+      ['ii_customer_name', 'TEXT'],
+      ...SYNC_COLUMNS, ...TIMESTAMPS,
+      ['completed_at', 'DATETIME'],
+    ],
+    constraints: [
+      'FOREIGN KEY (customer_id) REFERENCES customers(id)',
+      'FOREIGN KEY (user_id) REFERENCES users(id)',
+    ],
+  },
+  {
+    name: 'cabinets',
+    columns: [
+      ['id', 'TEXT PRIMARY KEY'],
+      ['pm_session_id', 'TEXT NOT NULL'],
+      ['cabinet_name', 'TEXT NOT NULL'],
+      ['cabinet_location', 'TEXT'],
+      ['cabinet_type', "TEXT DEFAULT 'cabinet'"],
+      ['cabinet_date', 'DATE'],
+      ['status', "TEXT DEFAULT 'active'"],
+      ['location_id', 'TEXT'],
+      ['power_supplies', "TEXT DEFAULT '[]'"],
+      ['distribution_blocks', "TEXT DEFAULT '[]'"],
+      ['diodes', "TEXT DEFAULT '[]'"],
+      ['network_equipment', "TEXT DEFAULT '[]'"],
+      ['controllers', "TEXT DEFAULT '[]'"],
+      ['workstations', "TEXT DEFAULT '[]'"],
+      ['inspection_data', "TEXT DEFAULT '{}'"],
+      ...SYNC_COLUMNS, ...TIMESTAMPS,
+    ],
+    constraints: ['FOREIGN KEY (pm_session_id) REFERENCES sessions(id)'],
+  },
+  {
+    name: 'nodes',
+    columns: [
+      ['id', 'INTEGER PRIMARY KEY AUTOINCREMENT'],
+      ['customer_id', 'INTEGER NOT NULL'],
+      ['node_name', 'TEXT NOT NULL'],
+      ['node_type', 'TEXT NOT NULL'],
+      ['model', 'TEXT'],
+      ['description', 'TEXT'],
+      ['serial', 'TEXT'],
+      ['firmware', 'TEXT'],
+      ['version', 'TEXT'],
+      ['status', 'TEXT'],
+      ['redundant', 'TEXT'],
+      ['os_name', 'TEXT'],
+      ['os_service_pack', 'TEXT'],
+      ['bios_version', 'TEXT'],
+      ['oem_type_description', 'TEXT'],
+      ['assigned_cabinet_id', 'TEXT'],
+      ['assigned_at', 'DATETIME'],
+      ...SYNC_COLUMNS, ...TIMESTAMPS,
+    ],
+    constraints: [
+      'FOREIGN KEY (customer_id) REFERENCES customers(id)',
+      'FOREIGN KEY (assigned_cabinet_id) REFERENCES cabinets(id)',
+      'UNIQUE(customer_id, node_name)',
+    ],
+  },
+  {
+    name: 'session_node_maintenance',
+    columns: [
+      ['id', 'INTEGER PRIMARY KEY AUTOINCREMENT'],
+      ['session_id', 'TEXT NOT NULL'],
+      ['node_id', 'INTEGER NOT NULL'],
+      ['dv_checked', 'BOOLEAN DEFAULT FALSE'],
+      ['os_checked', 'BOOLEAN DEFAULT FALSE'],
+      ['macafee_checked', 'BOOLEAN DEFAULT FALSE'],
+      ['free_time', 'TEXT'],
+      ['redundancy_checked', 'BOOLEAN DEFAULT FALSE'],
+      ['cold_restart_checked', 'BOOLEAN DEFAULT FALSE'],
+      ['no_errors_checked', 'BOOLEAN DEFAULT FALSE'],
+      ['hdd_replaced', 'BOOLEAN DEFAULT FALSE'],
+      ['performance_type', "TEXT DEFAULT 'free_time'"],
+      ['performance_value', 'TEXT'],
+      ['hf_updated', 'BOOLEAN DEFAULT FALSE'],
+      ['firmware_updated_checked', 'BOOLEAN DEFAULT FALSE'],
+      ['completed', 'BOOLEAN DEFAULT FALSE'],
+      ...SYNC_COLUMNS, ...TIMESTAMPS,
+    ],
+    constraints: [
+      'FOREIGN KEY (session_id) REFERENCES sessions(id)',
+      'FOREIGN KEY (node_id) REFERENCES nodes(id)',
+      'UNIQUE(session_id, node_id)',
+    ],
+  },
+  {
+    name: 'session_node_tracker',
+    columns: [
+      ['id', 'INTEGER PRIMARY KEY AUTOINCREMENT'],
+      ['session_id', 'TEXT NOT NULL'],
+      ['node_id', 'INTEGER NOT NULL'],
+      ['completed', 'BOOLEAN DEFAULT FALSE'],
+      ['notes', 'TEXT'],
+      ...SYNC_COLUMNS, ...TIMESTAMPS,
+    ],
+    constraints: [
+      'FOREIGN KEY (session_id) REFERENCES sessions(id)',
+      'FOREIGN KEY (node_id) REFERENCES nodes(id)',
+      'UNIQUE(session_id, node_id)',
+    ],
+  },
+  {
+    // Node data frozen at session completion
+    name: 'session_node_snapshots',
+    columns: [
+      ['id', 'INTEGER PRIMARY KEY AUTOINCREMENT'],
+      ['session_id', 'TEXT NOT NULL'],
+      ['original_node_id', 'INTEGER NOT NULL'],
+      ['node_name', 'TEXT NOT NULL'],
+      ['node_type', 'TEXT NOT NULL'],
+      ['model', 'TEXT'],
+      ['description', 'TEXT'],
+      ['serial', 'TEXT'],
+      ['firmware', 'TEXT'],
+      ['version', 'TEXT'],
+      ['status', 'TEXT'],
+      ['redundant', 'TEXT'],
+      ['os_name', 'TEXT'],
+      ['os_service_pack', 'TEXT'],
+      ['bios_version', 'TEXT'],
+      ['oem_type_description', 'TEXT'],
+      ['assigned_cabinet_name', 'TEXT'],
+      ...SYNC_COLUMNS, ...TIMESTAMPS,
+    ],
+    constraints: [
+      'FOREIGN KEY (session_id) REFERENCES sessions(id)',
+      'UNIQUE(session_id, original_node_id)',
+    ],
+  },
+  {
+    name: 'session_diagnostics',
+    columns: [
+      ['id', 'INTEGER PRIMARY KEY AUTOINCREMENT'],
+      ['session_id', 'TEXT NOT NULL'],
+      ['controller_name', 'TEXT NOT NULL'],
+      ['card_number', 'INTEGER NOT NULL'],
+      ['channel_number', 'INTEGER'],
+      ['error_type', 'TEXT NOT NULL'],
+      ['error_description', 'TEXT'],
+      ['notes', 'TEXT'],
+      ...SYNC_COLUMNS, ...TIMESTAMPS,
+    ],
+    constraints: ['FOREIGN KEY (session_id) REFERENCES sessions(id)'],
+  },
+  {
+    // Cabinet locations (renamed from cabinet_locations in v2.2.0; see migrateCabinetLocations)
+    name: 'cabinet_names',
+    columns: [
+      ['id', 'TEXT PRIMARY KEY'],
+      ['session_id', 'TEXT NOT NULL'],
+      ['location_name', 'TEXT NOT NULL'],
+      ['description', 'TEXT'],
+      ['is_collapsed', 'BOOLEAN DEFAULT 0'],
+      ['sort_order', 'INTEGER DEFAULT 0'],
+      ...SYNC_COLUMNS, ...TIMESTAMPS,
+    ],
+    constraints: [
+      'FOREIGN KEY (session_id) REFERENCES sessions(id)',
+      'UNIQUE(session_id, location_name)',
+    ],
+  },
+  {
+    name: 'session_pm_notes',
+    columns: [
+      ['id', 'INTEGER PRIMARY KEY AUTOINCREMENT'],
+      ['session_id', 'TEXT NOT NULL'],
+      ['common_tasks', 'TEXT'],
+      ['additional_work_notes', 'TEXT'],
+      ['troubleshooting_notes', 'TEXT'],
+      ['recommendations_notes', 'TEXT'],
+      ...SYNC_COLUMNS, ...TIMESTAMPS,
+    ],
+    constraints: [
+      'FOREIGN KEY (session_id) REFERENCES sessions(id)',
+      'UNIQUE(session_id)',
+    ],
+  },
+  {
+    // I&I documents (multiple per session)
+    name: 'session_ii_documents',
+    columns: [
+      ['id', 'TEXT PRIMARY KEY'],
+      ['session_id', 'TEXT NOT NULL'],
+      ['document_name', 'TEXT NOT NULL'],
+      ['deltav_system_id', 'TEXT'],
+      ['location', 'TEXT'],
+      ['revision_number', 'INTEGER DEFAULT 1'],
+      ['performed_by', 'TEXT'],
+      ['date_performed', 'DATE'],
+      ['status', "TEXT DEFAULT 'active'"],
+      ...SYNC_COLUMNS, ...TIMESTAMPS,
+    ],
+    constraints: ['FOREIGN KEY (session_id) REFERENCES sessions(id)'],
+  },
+  {
+    name: 'session_ii_equipment',
+    columns: [
+      ['id', 'INTEGER PRIMARY KEY AUTOINCREMENT'],
+      ['document_id', 'TEXT NOT NULL'],
+      ['session_id', 'TEXT'],
+      ['clamp_on_rms_ammeter', 'BOOLEAN DEFAULT FALSE'],
+      ['digit_dvm', 'BOOLEAN DEFAULT FALSE'],
+      ['fluke_1630_earth_ground', 'BOOLEAN DEFAULT FALSE'],
+      ['fluke_mt8200_micromapper', 'BOOLEAN DEFAULT FALSE'],
+      ['notes', 'TEXT'],
+      ...SYNC_COLUMNS, ...TIMESTAMPS,
+    ],
+    constraints: [
+      'FOREIGN KEY (document_id) REFERENCES session_ii_documents(id)',
+      'UNIQUE(document_id)',
+    ],
+  },
+  {
+    name: 'session_ii_checklist',
+    columns: [
+      ['id', 'INTEGER PRIMARY KEY AUTOINCREMENT'],
+      ['document_id', 'TEXT NOT NULL'],
+      ['session_id', 'TEXT'],
+      ['section_name', 'TEXT NOT NULL'],
+      ['item_name', 'TEXT NOT NULL'],
+      ['answer', 'TEXT'], // Pass/Fail/N.A.
+      ['comments', 'TEXT'],
+      ['performed_by', 'TEXT'],
+      ['date_completed', 'DATE'],
+      ['enclosure_location', 'TEXT'],
+      ['breaker_location', 'TEXT'],
+      ['recorded_value', 'TEXT'],
+      ['measurement_ohms', 'TEXT'],
+      ['measurement_ac_ma', 'TEXT'],
+      ['measurement_dc_ma', 'TEXT'],
+      ['measurement_voltage', 'TEXT'],
+      ['measurement_frequency', 'TEXT'],
+      ...SYNC_COLUMNS, ...TIMESTAMPS,
+    ],
+    constraints: ['FOREIGN KEY (document_id) REFERENCES session_ii_documents(id)'],
+  },
+  {
+    name: 'session_ii_equipment_used',
+    columns: [
+      ['id', 'INTEGER PRIMARY KEY AUTOINCREMENT'],
+      ['document_id', 'TEXT NOT NULL'],
+      ['session_id', 'TEXT'],
+      ['manufacturer', 'TEXT'],
+      ['type', 'TEXT'],
+      ['serial_number', 'TEXT'],
+      ['recalibration_date', 'DATE'],
+      ['used_in_section', 'TEXT'],
+      ...SYNC_COLUMNS, ...TIMESTAMPS,
+    ],
+    constraints: ['FOREIGN KEY (document_id) REFERENCES session_ii_documents(id)'],
+  },
+  {
+    // Key/value store used by the sync engine (device id, cursors)
+    name: 'sync_metadata',
+    columns: [
+      ['key', 'TEXT PRIMARY KEY'],
+      ['value', 'TEXT'],
+      ['updated_at', TS],
+    ],
+  },
+];
+
+// Lookup / foreign-key indexes (PERF-02). Sync-column indexes (synced, uuid, deleted) belong to
+// ensureSyncSchema (Team A).
+const INDEXES = [
+  ['idx_sessions_customer_id', 'sessions(customer_id)'],
+  ['idx_sessions_user_id', 'sessions(user_id)'],
+  ['idx_cabinets_pm_session_id', 'cabinets(pm_session_id)'],
+  ['idx_cabinets_location_id', 'cabinets(location_id)'],
+  ['idx_nodes_customer_id_node_name', 'nodes(customer_id, node_name)'],
+  ['idx_nodes_assigned_cabinet_id', 'nodes(assigned_cabinet_id)'],
+  ['idx_snm_session_id', 'session_node_maintenance(session_id)'],
+  ['idx_snm_node_id', 'session_node_maintenance(node_id)'],
+  ['idx_snt_session_id', 'session_node_tracker(session_id)'],
+  ['idx_snt_node_id', 'session_node_tracker(node_id)'],
+  ['idx_sns_session_id', 'session_node_snapshots(session_id)'],
+  ['idx_sdiag_session_id', 'session_diagnostics(session_id)'],
+  ['idx_cabinet_names_session_id', 'cabinet_names(session_id)'],
+  ['idx_ii_documents_session_id', 'session_ii_documents(session_id)'],
+  ['idx_ii_equipment_document_id', 'session_ii_equipment(document_id)'],
+  ['idx_ii_checklist_document_id', 'session_ii_checklist(document_id)'],
+  ['idx_ii_checklist_session_id', 'session_ii_checklist(session_id)'],
+  ['idx_ii_equipment_used_document_id', 'session_ii_equipment_used(document_id)'],
+  ['idx_ii_equipment_used_session_id', 'session_ii_equipment_used(session_id)'],
+];
+
+// Promise helpers on the raw sqlite3 callback API (used during startup)
+function dbRun(sql, params = []) {
   return new Promise((resolve, reject) => {
-    db.serialize(() => {
-    // Users table
-      db.run(`CREATE TABLE IF NOT EXISTS users (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      username TEXT UNIQUE NOT NULL,
-      password_hash TEXT NOT NULL,
-      email TEXT,
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-      )`, (err) => {
-        if (err) {
-          console.error('❌ Error creating users table:', err);
-        } else {
-          console.log('✅ Created (or found) users table');
-        }
-      });
-
-    // Customers table
-      db.run(`CREATE TABLE IF NOT EXISTS customers (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      name TEXT NOT NULL,
-      location TEXT,
-      contact_info TEXT,
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
-      )`, (err) => {
-        if (err) {
-          console.error('❌ Error creating customers table:', err);
-        } else {
-          console.log('✅ Created (or found) customers table');
-        }
-      });
-
-    // Sessions table
-      db.run(`CREATE TABLE IF NOT EXISTS sessions (
-      id TEXT PRIMARY KEY,
-      customer_id INTEGER NOT NULL,
-      user_id INTEGER NOT NULL,
-      session_name TEXT NOT NULL,
-      session_type TEXT DEFAULT 'pm',
-      status TEXT DEFAULT 'active',
-      uuid TEXT,
-      synced INTEGER DEFAULT 0,
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      completed_at DATETIME,
-      FOREIGN KEY (customer_id) REFERENCES customers(id),
-      FOREIGN KEY (user_id) REFERENCES users(id)
-    )`);
-
-    // Add completed_at column if it doesn't exist (for existing databases)
-      db.run(`ALTER TABLE sessions ADD COLUMN completed_at DATETIME`, (err) => {
-      // Column already exists, ignore error
-      });
-
-      // Add uuid column if it doesn't exist (for existing databases)
-      db.run(`ALTER TABLE sessions ADD COLUMN uuid TEXT`, (err) => {
-      // Column already exists, ignore error
-      });
-
-      // Add synced column if it doesn't exist (for existing databases)
-      db.run(`ALTER TABLE sessions ADD COLUMN synced INTEGER DEFAULT 0`, (err) => {
-      // Column already exists, ignore error
-      });
-
-      // Add deleted column if it doesn't exist (for soft delete sync)
-      db.run(`ALTER TABLE sessions ADD COLUMN deleted INTEGER DEFAULT 0`, (err) => {
-      // Column already exists, ignore error
-      });
-
-      // Add session_type column if it doesn't exist (for existing databases)
-      db.run(`ALTER TABLE sessions ADD COLUMN session_type TEXT DEFAULT 'pm'`, (err) => {
-      // Column already exists, ignore error
-      });
-
-    // Cabinets table
-      db.run(`CREATE TABLE IF NOT EXISTS cabinets (
-      id TEXT PRIMARY KEY,
-      pm_session_id TEXT NOT NULL,
-      cabinet_name TEXT NOT NULL,
-      cabinet_date DATE,
-      status TEXT DEFAULT 'active',
-      power_supplies TEXT DEFAULT '[]',
-      distribution_blocks TEXT DEFAULT '[]',
-      diodes TEXT DEFAULT '[]',
-      network_equipment TEXT DEFAULT '[]',
-      controllers TEXT DEFAULT '[]',
-      inspection_data TEXT DEFAULT '{}',
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      FOREIGN KEY (pm_session_id) REFERENCES sessions(id)
-    )`);
-
-    // Add deleted column to cabinets table (for soft delete sync)
-    db.run(`ALTER TABLE cabinets ADD COLUMN deleted INTEGER DEFAULT 0`, (err) => {
-      // Column already exists, ignore error
-    });
-
-    // Nodes table for customer equipment inventory
-      db.run(`CREATE TABLE IF NOT EXISTS nodes (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      customer_id INTEGER NOT NULL,
-      node_name TEXT NOT NULL,
-      node_type TEXT NOT NULL,
-      model TEXT,
-      description TEXT,
-      serial TEXT,
-      firmware TEXT,
-      version TEXT,
-      status TEXT,
-      redundant TEXT,
-      os_name TEXT,
-      os_service_pack TEXT,
-      bios_version TEXT,
-      oem_type_description TEXT,
-      assigned_cabinet_id TEXT,
-      assigned_at DATETIME,
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      FOREIGN KEY (customer_id) REFERENCES customers(id),
-      FOREIGN KEY (assigned_cabinet_id) REFERENCES cabinets(id),
-      UNIQUE(customer_id, node_name)
-    )`);
-
-    // Session node maintenance tracking table
-      db.run(`CREATE TABLE IF NOT EXISTS session_node_maintenance (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      session_id TEXT NOT NULL,
-      node_id INTEGER NOT NULL,
-      dv_checked BOOLEAN DEFAULT FALSE,
-      os_checked BOOLEAN DEFAULT FALSE,
-      macafee_checked BOOLEAN DEFAULT FALSE,
-      free_time TEXT,
-      redundancy_checked BOOLEAN DEFAULT FALSE,
-      cold_restart_checked BOOLEAN DEFAULT FALSE,
-      no_errors_checked BOOLEAN DEFAULT FALSE,
-      hdd_replaced BOOLEAN DEFAULT FALSE,
-      performance_type TEXT DEFAULT 'free_time',
-      performance_value TEXT,
-      hf_updated BOOLEAN DEFAULT FALSE,
-      firmware_updated_checked BOOLEAN DEFAULT FALSE,
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      FOREIGN KEY (session_id) REFERENCES sessions(id),
-      FOREIGN KEY (node_id) REFERENCES nodes(id),
-      UNIQUE(session_id, node_id)
-    )`);
-
-    // Add missing columns to existing session_node_maintenance tables
-    db.run(`ALTER TABLE session_node_maintenance ADD COLUMN hdd_replaced BOOLEAN DEFAULT FALSE`, (err) => {
-      // Column already exists, ignore error
-    });
-    db.run(`ALTER TABLE session_node_maintenance ADD COLUMN performance_type TEXT DEFAULT 'free_time'`, (err) => {
-      // Column already exists, ignore error
-    });
-    db.run(`ALTER TABLE session_node_maintenance ADD COLUMN performance_value TEXT`, (err) => {
-      // Column already exists, ignore error
-    });
-    db.run(`ALTER TABLE session_node_maintenance ADD COLUMN hf_updated BOOLEAN DEFAULT FALSE`, (err) => {
-      // Column already exists, ignore error
-    });
-    db.run(`ALTER TABLE session_node_maintenance ADD COLUMN firmware_updated_checked BOOLEAN DEFAULT FALSE`, (err) => {
-      // Column already exists, ignore error
-    });
-    db.run(`ALTER TABLE session_node_maintenance ADD COLUMN completed BOOLEAN DEFAULT FALSE`, (err) => {
-      // Column already exists, ignore error
-    });
-
-    // Add sync columns to session_node_maintenance table
-    db.run(`ALTER TABLE session_node_maintenance ADD COLUMN uuid TEXT`, (err) => {
-      // Column already exists, ignore error
-    });
-    db.run(`ALTER TABLE session_node_maintenance ADD COLUMN synced INTEGER DEFAULT 0`, (err) => {
-      // Column already exists, ignore error
-    });
-    db.run(`ALTER TABLE session_node_maintenance ADD COLUMN device_id TEXT`, (err) => {
-      // Column already exists, ignore error
-    });
-    db.run(`ALTER TABLE session_node_maintenance ADD COLUMN deleted INTEGER DEFAULT 0`, (err) => {
-      // Column already exists, ignore error
-    });
-
-    // Session node tracker table
-      db.run(`CREATE TABLE IF NOT EXISTS session_node_tracker (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      session_id TEXT NOT NULL,
-      node_id INTEGER NOT NULL,
-      completed BOOLEAN DEFAULT FALSE,
-      notes TEXT,
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      FOREIGN KEY (session_id) REFERENCES sessions(id),
-      FOREIGN KEY (node_id) REFERENCES nodes(id),
-      UNIQUE(session_id, node_id)
-    )`);
-
-    // Add deleted column to session_node_tracker table (for soft delete sync)
-    db.run(`ALTER TABLE session_node_tracker ADD COLUMN deleted INTEGER DEFAULT 0`, (err) => {
-      // Column already exists, ignore error
-    });
-
-    // Session node snapshots table - stores node data at completion time
-      db.run(`CREATE TABLE IF NOT EXISTS session_node_snapshots (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      session_id TEXT NOT NULL,
-      original_node_id INTEGER NOT NULL,
-      node_name TEXT NOT NULL,
-      node_type TEXT NOT NULL,
-      model TEXT,
-      description TEXT,
-      serial TEXT,
-      firmware TEXT,
-      version TEXT,
-      status TEXT,
-      redundant TEXT,
-      os_name TEXT,
-      os_service_pack TEXT,
-      bios_version TEXT,
-      oem_type_description TEXT,
-      assigned_cabinet_name TEXT,
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      FOREIGN KEY (session_id) REFERENCES sessions(id),
-      UNIQUE(session_id, original_node_id)
-    )`);
-
-    // Session diagnostics table - stores controller diagnostics
-      db.run(`CREATE TABLE IF NOT EXISTS session_diagnostics (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      session_id TEXT NOT NULL,
-      controller_name TEXT NOT NULL,
-      card_number INTEGER NOT NULL,
-      channel_number INTEGER,
-      error_type TEXT NOT NULL,
-      error_description TEXT,
-      notes TEXT,
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      FOREIGN KEY (session_id) REFERENCES sessions(id)
-    )`);
-
-    // Add new columns for existing databases
-      db.run(`ALTER TABLE session_node_maintenance ADD COLUMN free_time TEXT`, (err) => {
-      // Column already exists, ignore error
-      });
-    
-      db.run(`ALTER TABLE session_node_maintenance ADD COLUMN redundancy_checked BOOLEAN DEFAULT FALSE`, (err) => {
-      // Column already exists, ignore error
-      });
-    
-      db.run(`ALTER TABLE session_node_maintenance ADD COLUMN cold_restart_checked BOOLEAN DEFAULT FALSE`, (err) => {
-      // Column already exists, ignore error
-      });
-    
-      db.run(`ALTER TABLE session_node_maintenance ADD COLUMN no_errors_checked BOOLEAN DEFAULT FALSE`, (err) => {
-      // Column already exists, ignore error
-      });
-    
-      // Add sync columns to session_diagnostics table
-      db.run(`ALTER TABLE session_diagnostics ADD COLUMN deleted INTEGER DEFAULT 0`, (err) => {
-      // Column already exists, ignore error
-      });
-    
-      db.run(`ALTER TABLE session_diagnostics ADD COLUMN synced INTEGER DEFAULT 0`, (err) => {
-      // Column already exists, ignore error
-      });
-
-      // Add new columns for enhanced node maintenance
-      db.run(`ALTER TABLE session_node_maintenance ADD COLUMN hdd_replaced BOOLEAN DEFAULT FALSE`, (err) => {
-        // Column already exists, ignore error
-      });
-      
-      db.run(`ALTER TABLE session_node_maintenance ADD COLUMN performance_type TEXT`, (err) => {
-        // Column already exists, ignore error - values: 'perf_index' or 'free_time'
-      });
-      
-      db.run(`ALTER TABLE session_node_maintenance ADD COLUMN performance_value INTEGER`, (err) => {
-        // Column already exists, ignore error - 1-5 for perf_index, 1-100 for free_time
-      });
-      
-      db.run(`ALTER TABLE session_node_maintenance ADD COLUMN hf_updated BOOLEAN DEFAULT FALSE`, (err) => {
-        // Column already exists, ignore error - for controller HF updates
-      });
-      
-      db.run(`ALTER TABLE session_node_maintenance ADD COLUMN firmware_updated_checked BOOLEAN DEFAULT FALSE`, (err) => {
-        // Column already exists, ignore error - for switches firmware updates
-      });
-
-    // Cabinet Locations table
-    db.run(`CREATE TABLE IF NOT EXISTS cabinet_names (
-      id TEXT PRIMARY KEY,
-      session_id TEXT NOT NULL,
-      location_name TEXT NOT NULL,
-      description TEXT,
-      is_collapsed BOOLEAN DEFAULT 0,
-      sort_order INTEGER DEFAULT 0,
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      FOREIGN KEY (session_id) REFERENCES sessions(id),
-      UNIQUE(session_id, location_name)
-    )`);
-
-    // Add deleted column to cabinet_names table (for soft delete sync)
-    db.run(`ALTER TABLE cabinet_names ADD COLUMN deleted INTEGER DEFAULT 0`, (err) => {
-      // Column already exists, ignore error
-    });
-
-    // Add location_id column to cabinets table (check if exists first)
-    db.run(`PRAGMA table_info(cabinets)`, (err, rows) => {
-      if (!err) {
-        db.all(`PRAGMA table_info(cabinets)`, (err, columns) => {
-          if (!err) {
-            const hasLocationId = columns.some(col => col.name === 'location_id');
-            if (!hasLocationId) {
-              console.log('Adding location_id column to cabinets table...');
-              db.run(`ALTER TABLE cabinets ADD COLUMN location_id TEXT`, (err) => {
-                if (err) {
-                  console.log('Column location_id already exists or error:', err.message);
-                } else {
-                  console.log('✅ Added location_id column to cabinets table');
-                }
-              });
-            }
-          }
-        });
-      }
-    });
-
-    // PM Notes table
-    db.run(`CREATE TABLE IF NOT EXISTS session_pm_notes (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      session_id TEXT NOT NULL,
-      common_tasks TEXT,
-      additional_work_notes TEXT,
-      troubleshooting_notes TEXT,
-      recommendations_notes TEXT,
-      uuid TEXT,
-      synced INTEGER DEFAULT 0,
-      deleted INTEGER DEFAULT 0,
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      FOREIGN KEY (session_id) REFERENCES sessions(id),
-      UNIQUE(session_id)
-    )`, (err) => {
-      if (err) {
-        console.error('❌ Error creating session_pm_notes table:', err);
-      } else {
-        console.log('✅ Created (or found) session_pm_notes table');
-      }
-    });
-
-    // Add new columns to existing session_pm_notes table if they don't exist
-    db.run(`ALTER TABLE session_pm_notes ADD COLUMN common_tasks TEXT`, (err) => {
-      // Column already exists, ignore error
-    });
-    
-    db.run(`ALTER TABLE session_pm_notes ADD COLUMN additional_work_notes TEXT`, (err) => {
-      // Column already exists, ignore error
-    });
-    
-    db.run(`ALTER TABLE session_pm_notes ADD COLUMN troubleshooting_notes TEXT`, (err) => {
-      // Column already exists, ignore error
-    });
-    
-    db.run(`ALTER TABLE session_pm_notes ADD COLUMN recommendations_notes TEXT`, (err) => {
-      // Column already exists, ignore error
-    });
-
-    // Add sync columns to session_pm_notes table if they don't exist
-    db.run(`ALTER TABLE session_pm_notes ADD COLUMN uuid TEXT`, (err) => {
-      // Column already exists, ignore error
-    });
-    
-    db.run(`ALTER TABLE session_pm_notes ADD COLUMN synced INTEGER DEFAULT 0`, (err) => {
-      // Column already exists, ignore error
-    });
-    
-    db.run(`ALTER TABLE session_pm_notes ADD COLUMN deleted INTEGER DEFAULT 0`, (err) => {
-      // Column already exists, ignore error
-    });
-
-    // I&I Documents table (multiple documents per session)
-    db.run(`CREATE TABLE IF NOT EXISTS session_ii_documents (
-      id TEXT PRIMARY KEY,
-      session_id TEXT NOT NULL,
-      document_name TEXT NOT NULL,
-      deltav_system_id TEXT,
-      location TEXT,
-      revision_number INTEGER DEFAULT 1,
-      performed_by TEXT,
-      date_performed DATE,
-      status TEXT DEFAULT 'active',
-      uuid TEXT,
-      synced INTEGER DEFAULT 0,
-      deleted INTEGER DEFAULT 0,
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      FOREIGN KEY (session_id) REFERENCES sessions(id)
-    )`, (err) => {
-      if (err) {
-        console.error('❌ Error creating session_ii_documents table:', err);
-      } else {
-        console.log('✅ Created (or found) session_ii_documents table');
-      }
-    });
-
-    // I&I Equipment Necessary table
-    db.run(`CREATE TABLE IF NOT EXISTS session_ii_equipment (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      document_id TEXT NOT NULL,
-      clamp_on_rms_ammeter BOOLEAN DEFAULT FALSE,
-      digit_dvm BOOLEAN DEFAULT FALSE,
-      fluke_1630_earth_ground BOOLEAN DEFAULT FALSE,
-      fluke_mt8200_micromapper BOOLEAN DEFAULT FALSE,
-      notes TEXT,
-      uuid TEXT,
-      synced INTEGER DEFAULT 0,
-      deleted INTEGER DEFAULT 0,
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      FOREIGN KEY (document_id) REFERENCES session_ii_documents(id),
-      UNIQUE(document_id)
-    )`, (err) => {
-      if (err) {
-        console.error('❌ Error creating session_ii_equipment table:', err);
-      } else {
-        console.log('✅ Created (or found) session_ii_equipment table');
-      }
-    });
-
-    // I&I Checklist Items table
-    db.run(`CREATE TABLE IF NOT EXISTS session_ii_checklist (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      document_id TEXT NOT NULL,
-      section_name TEXT NOT NULL,
-      item_name TEXT NOT NULL,
-      answer TEXT, -- Pass/Fail/N.A.
-      comments TEXT,
-      performed_by TEXT,
-      date_completed DATE,
-      enclosure_location TEXT,
-      breaker_location TEXT,
-      recorded_value TEXT,
-      measurement_ohms TEXT,
-      measurement_ac_ma TEXT,
-      measurement_dc_ma TEXT,
-      measurement_voltage TEXT,
-      measurement_frequency TEXT,
-      uuid TEXT,
-      synced INTEGER DEFAULT 0,
-      deleted INTEGER DEFAULT 0,
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      FOREIGN KEY (document_id) REFERENCES session_ii_documents(id)
-    )`, (err) => {
-      if (err) {
-        console.error('❌ Error creating session_ii_checklist table:', err);
-      } else {
-        console.log('✅ Created (or found) session_ii_checklist table');
-      }
-    });
-
-    // I&I Equipment Used table
-    db.run(`CREATE TABLE IF NOT EXISTS session_ii_equipment_used (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      document_id TEXT NOT NULL,
-      manufacturer TEXT,
-      type TEXT,
-      serial_number TEXT,
-      recalibration_date DATE,
-      used_in_section TEXT,
-      uuid TEXT,
-      synced INTEGER DEFAULT 0,
-      deleted INTEGER DEFAULT 0,
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      FOREIGN KEY (document_id) REFERENCES session_ii_documents(id)
-    )`, (err) => {
-      if (err) {
-        console.error('❌ Error creating session_ii_equipment_used table:', err);
-      } else {
-        console.log('✅ Created (or found) session_ii_equipment_used table');
-      }
-    });
-
-    // Database migrations - add columns if they don't exist
-    const addColumnIfNotExists = (tableName, columnName, columnType) => {
-      console.log(`🔍 DEBUG: Checking if column ${columnName} exists in table ${tableName}`);
-      db.all(`PRAGMA table_info(${tableName})`, (err, columns) => {
-        if (err) {
-          console.error(`❌ DEBUG: Error getting table info for ${tableName}:`, err);
-          return;
-        }
-        if (!columns) {
-          console.error(`❌ DEBUG: No column info returned for table ${tableName}`);
-          return;
-        }
-        
-        console.log(`🔍 DEBUG: Table ${tableName} has columns:`, columns.map(col => col.name).join(', '));
-        const columnExists = columns.some(col => col.name === columnName);
-        
-        if (!columnExists) {
-          console.log(`⚠️  DEBUG: Column ${columnName} does NOT exist in ${tableName}, adding it...`);
-          db.run(`ALTER TABLE ${tableName} ADD COLUMN ${columnName} ${columnType}`, (alterErr) => {
-            if (alterErr) {
-              console.error(`❌ DEBUG: Error adding column ${columnName} to ${tableName}:`, alterErr);
-            } else {
-              console.log(`✅ DEBUG: Successfully added column ${columnName} to ${tableName}`);
-            }
-          });
-        } else {
-          console.log(`✅ DEBUG: Column ${columnName} already exists in ${tableName}`);
-        }
-      });
-    };
-
-    // Add new measurement columns to existing session_ii_checklist table
-    addColumnIfNotExists('session_ii_checklist', 'measurement_ohms', 'TEXT');
-    addColumnIfNotExists('session_ii_checklist', 'measurement_ac_ma', 'TEXT');
-    addColumnIfNotExists('session_ii_checklist', 'measurement_dc_ma', 'TEXT');
-    addColumnIfNotExists('session_ii_checklist', 'measurement_voltage', 'TEXT');
-    addColumnIfNotExists('session_ii_checklist', 'measurement_frequency', 'TEXT');
-    
-    // Add I&I header fields to sessions table
-    addColumnIfNotExists('sessions', 'deltav_system_id', 'TEXT');
-    addColumnIfNotExists('sessions', 'ii_location', 'TEXT');
-    addColumnIfNotExists('sessions', 'ii_performed_by', 'TEXT');
-    addColumnIfNotExists('sessions', 'ii_date_performed', 'DATE');
-    addColumnIfNotExists('sessions', 'ii_customer_name', 'TEXT');
-    
-    // Add document_id column to equipment tables (migration from session_id to document_id)
-    addColumnIfNotExists('session_ii_equipment', 'document_id', 'TEXT');
-    addColumnIfNotExists('session_ii_equipment_used', 'document_id', 'TEXT');
-
-    console.log('✅ Database tables initialized successfully');
-    
-    // Debug: Check cabinet data after initialization
-    db.all('SELECT id, cabinet_name, power_supplies, distribution_blocks, diodes, network_equipment, controllers FROM cabinets', (err, cabinets) => {
-      if (!err) {
-        console.log(`🔍 DEBUG: Found ${cabinets.length} cabinets in database after initialization`);
-        cabinets.forEach(cabinet => {
-          console.log(`📦 Cabinet: ${cabinet.cabinet_name} (ID: ${cabinet.id})`);
-          console.log(`   Power Supplies: ${cabinet.power_supplies ? cabinet.power_supplies.length : 0} chars`);
-          console.log(`   Distribution Blocks: ${cabinet.distribution_blocks ? cabinet.distribution_blocks.length : 0} chars`);
-          console.log(`   Diodes: ${cabinet.diodes ? cabinet.diodes.length : 0} chars`);
-          console.log(`   Network Equipment: ${cabinet.network_equipment ? cabinet.network_equipment.length : 0} chars`);
-          console.log(`   Controllers: ${cabinet.controllers ? cabinet.controllers.length : 0} chars`);
-        });
-      }
-    });
-    
-      createDefaultUser().then(() => {
-        console.log('✅ Database ready for tablet deployment');
-        resolve(true);
-      }).catch(reject);
-    });
+    db.run(sql, params, function (err) { if (err) reject(err); else resolve({ lastID: this.lastID, changes: this.changes }); });
   });
 }
+function dbAll(sql, params = []) {
+  return new Promise((resolve, reject) => db.all(sql, params, (err, rows) => (err ? reject(err) : resolve(rows || []))));
+}
+function dbGet(sql, params = []) {
+  return new Promise((resolve, reject) => db.get(sql, params, (err, row) => (err ? reject(err) : resolve(row))));
+}
+function dbExec(sql) {
+  return new Promise((resolve, reject) => db.exec(sql, (err) => (err ? reject(err) : resolve())));
+}
 
-// Create default admin user for tablet (sqlite3 async)
-async function createDefaultUser() {
-  const defaultUsername = 'admin';
-  const defaultPassword = 'cabinet123';
-  
-  return new Promise(async (resolve, reject) => {
-  try {
-      db.get('SELECT id FROM users WHERE username = ?', [defaultUsername], async (err, existingUser) => {
-        if (err) {
-          console.error('❌ Error checking for existing user:', err);
-          return reject(err);
-        }
-    
-    if (!existingUser) {
-      const hashedPassword = await bcrypt.hash(defaultPassword, 10);
-          db.run('INSERT INTO users (username, password_hash, email) VALUES (?, ?, ?)', 
-            [defaultUsername, hashedPassword, 'admin@cabinet-pm.tablet'], 
-            function(err) {
-              if (err) {
-                console.error('❌ Error creating default user:', err);
-                return reject(err);
-              }
-      console.log(`✅ Default user created: ${defaultUsername} / ${defaultPassword}`);
-              resolve();
-            });
-    } else {
-      console.log('✅ Default user already exists');
-          resolve();
-    }
-      });
-  } catch (error) {
-    console.error('❌ Error creating default user:', error);
-      reject(error);
-    }
-  });
+function quoteIdent(name) {
+  return `"${String(name).replace(/"/g, '""')}"`;
+}
+
+// ALTER TABLE ADD COLUMN cannot use PRIMARY KEY / UNIQUE, a non-constant default, or NOT NULL
+// without a default. Strip those for columns added to an existing table.
+function alterColumnType(type) {
+  let t = type.replace(/\s+DEFAULT\s+\(.*\)\s*$/i, '');
+  if (!/DEFAULT/i.test(t)) t = t.replace(/\s+NOT NULL/i, '');
+  return t.replace(/\s+UNIQUE/i, '').trim();
+}
+
+async function tableColumns(table) {
+  const rows = await dbAll(`PRAGMA table_info(${quoteIdent(table)})`);
+  return rows.map((r) => r.name);
+}
+
+async function tableExists(table) {
+  const row = await dbGet("SELECT name FROM sqlite_master WHERE type='table' AND name = ?", [table]);
+  return !!row;
+}
+
+// Back up the DB before any startup migration (SEC-07). Prefers Team A's backupDatabase,
+// falls back to VACUUM INTO data/backups/<reason>-<ts>.db keeping the newest 10.
+async function backupBeforeMigration(syncSchema) {
+  if (syncSchema && typeof syncSchema.backupDatabase === 'function') {
+    return syncSchema.backupDatabase(db, dataDir, 'startup');
   }
+  const backupDir = path.join(dataDir, 'backups');
+  fs.mkdirSync(backupDir, { recursive: true });
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const file = path.join(backupDir, `startup-${stamp}.db`);
+  await dbRun('VACUUM INTO ?', [file]);
+  const old = fs.readdirSync(backupDir)
+    .filter((f) => /^startup-.*\.db$/.test(f))
+    .sort()
+    .reverse()
+    .slice(10);
+  for (const f of old) {
+    try { fs.unlinkSync(path.join(backupDir, f)); } catch (e) { /* ignore */ }
+  }
+  return file;
+}
+
+function hoursSinceLastStartupBackup() {
+  try {
+    const dir = path.join(dataDir, 'backups');
+    const newest = fs.readdirSync(dir)
+      .filter((f) => /^startup-.*\.db$/.test(f))
+      .map((f) => fs.statSync(path.join(dir, f)).mtimeMs)
+      .reduce((a, b) => Math.max(a, b), 0);
+    return newest ? (Date.now() - newest) / 3600000 : Infinity;
+  } catch (e) {
+    return Infinity;
+  }
+}
+
+// API-18: v2.2.0 renamed cabinet_locations to cabinet_names without moving the data. Copy any
+// rows that are only in the old table and repoint cabinets.location_id when a same-named
+// location already exists in cabinet_names. The old table is left in place. Idempotent.
+async function migrateCabinetLocations() {
+  if (!(await tableExists('cabinet_locations'))) return 0;
+  const oldCols = await tableColumns('cabinet_locations');
+  const newCols = await tableColumns('cabinet_names');
+  const shared = oldCols.filter((c) => newCols.includes(c) && c !== 'synced');
+  if (!shared.includes('id') || !shared.includes('session_id') || !shared.includes('location_name')) return 0;
+  const colList = shared.map(quoteIdent).join(', ');
+  const selList = shared.map((c) => `cl.${quoteIdent(c)}`).join(', ');
+  const inserted = await dbRun(
+    `INSERT INTO cabinet_names (${colList}, synced)
+     SELECT ${selList}, 0 FROM cabinet_locations cl
+     WHERE NOT EXISTS (
+       SELECT 1 FROM cabinet_names cn
+       WHERE cn.id = cl.id OR (cn.session_id = cl.session_id AND cn.location_name = cl.location_name)
+     )`
+  );
+  const repointed = await dbRun(
+    `UPDATE cabinets SET location_id = (
+       SELECT cn.id FROM cabinet_locations cl
+       JOIN cabinet_names cn ON cn.session_id = cl.session_id AND cn.location_name = cl.location_name
+       WHERE cl.id = cabinets.location_id
+     )
+     WHERE location_id IS NOT NULL
+       AND location_id NOT IN (SELECT id FROM cabinet_names)
+       AND location_id IN (
+         SELECT cl.id FROM cabinet_locations cl
+         JOIN cabinet_names cn ON cn.session_id = cl.session_id AND cn.location_name = cl.location_name
+       )`
+  );
+  if (inserted.changes || repointed.changes) {
+    console.log(`🔄 Migrated ${inserted.changes} location(s) from cabinet_locations to cabinet_names, repointed ${repointed.changes} cabinet(s)`);
+  }
+  return inserted.changes;
+}
+
+function loadSyncSchemaModule() {
+  try {
+    return require('./backend/services/sync-schema');
+  } catch (e) {
+    if (e && e.code === 'MODULE_NOT_FOUND' && /sync-schema/.test(e.message)) {
+      console.warn('⚠️  backend/services/sync-schema.js not found: sync triggers/columns not ensured (sync engine update not installed)');
+      return null;
+    }
+    throw e;
+  }
+}
+
+async function initializeDatabase() {
+  // PERF-04: WAL lets UI reads continue while a sync writes. foreign_keys stays OFF on purpose:
+  // existing field DBs contain orphan rows that would start failing writes.
+  await dbGet('PRAGMA journal_mode=WAL');
+  await dbRun('PRAGMA synchronous=NORMAL');
+
+  const check = await dbAll('PRAGMA quick_check');
+  const checkResult = check.map((r) => Object.values(r)[0]).join('; ');
+  if (checkResult !== 'ok') {
+    throw new Error(`Database integrity check failed (${checkResult}). Restore a copy from ${path.join(dataDir, 'backups')} or contact support.`);
+  }
+
+  const syncSchema = loadSyncSchemaModule();
+
+  const existingTables = new Set((await dbAll("SELECT name FROM sqlite_master WHERE type='table'")).map((r) => r.name));
+  const hasUserTables = SCHEMA.some((t) => existingTables.has(t.name));
+  const { user_version: fromVersion } = await dbGet('PRAGMA user_version');
+  let schemaOutdated = fromVersion < SCHEMA_VERSION;
+  for (const table of SCHEMA) {
+    if (schemaOutdated) break;
+    if (!existingTables.has(table.name)) { schemaOutdated = true; break; }
+    const have = new Set(await tableColumns(table.name));
+    schemaOutdated = table.columns.some(([c]) => !have.has(c));
+  }
+  // Back up an existing DB before migrating it, and otherwise at most once a day at startup
+  // (the tablet DB is often the only copy of unsynced work).
+  if (dbExistedAtStartup && hasUserTables && (schemaOutdated || hoursSinceLastStartupBackup() >= 24)) {
+    const backupFile = await backupBeforeMigration(syncSchema);
+    console.log(`💾 Database backed up${schemaOutdated ? ' before migration' : ''}: ${backupFile}`);
+  }
+
+  let added = 0;
+  await dbExec('BEGIN IMMEDIATE');
+  try {
+    for (const table of SCHEMA) {
+      if (!existingTables.has(table.name)) {
+        const defs = table.columns.map(([c, t]) => `${c} ${t}`).concat(table.constraints || []);
+        await dbRun(`CREATE TABLE IF NOT EXISTS ${table.name} (\n  ${defs.join(',\n  ')}\n)`);
+        continue;
+      }
+      const have = new Set(await tableColumns(table.name));
+      for (const [col, type] of table.columns) {
+        if (have.has(col)) continue;
+        await dbRun(`ALTER TABLE ${table.name} ADD COLUMN ${col} ${alterColumnType(type)}`);
+        added++;
+        console.log(`   + ${table.name}.${col}`);
+      }
+    }
+    await migrateCabinetLocations();
+    for (const [name, target] of INDEXES) {
+      await dbRun(`CREATE INDEX IF NOT EXISTS ${name} ON ${target}`);
+    }
+    await dbRun(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+    await dbExec('COMMIT');
+  } catch (err) {
+    await dbExec('ROLLBACK').catch(() => {});
+    throw err;
+  }
+  console.log(`✅ Database schema ready (version ${fromVersion} -> ${SCHEMA_VERSION}, ${added} column(s) added)`);
+
+  // Self-check: every expected column must now exist.
+  for (const table of SCHEMA) {
+    const have = new Set(await tableColumns(table.name));
+    const missing = table.columns.map(([c]) => c).filter((c) => !have.has(c));
+    if (missing.length) throw new Error(`Schema self-check failed: ${table.name} is missing ${missing.join(', ')}`);
+  }
+
+  if (syncSchema && typeof syncSchema.ensureSyncSchema === 'function') {
+    await syncSchema.ensureSyncSchema(db);
+    console.log('✅ Sync schema ensured');
+  }
+
+  await createDefaultUser();
+  console.log('✅ Database ready for tablet deployment');
+  return true;
+}
+
+// Seed the default admin only on a brand-new install (empty users table). SEC-04: the password is
+// not printed; techs are told it out of band and should change it (POST /api/auth/change-password).
+const DEFAULT_ADMIN_USERNAME = 'admin';
+const DEFAULT_ADMIN_PASSWORD = 'cabinet123';
+async function createDefaultUser() {
+  const row = await dbGet('SELECT COUNT(*) AS n FROM users');
+  if (row && row.n > 0) {
+    const admin = await dbGet('SELECT password_hash FROM users WHERE username = ?', [DEFAULT_ADMIN_USERNAME]);
+    if (admin && admin.password_hash && await bcrypt.compare(DEFAULT_ADMIN_PASSWORD, admin.password_hash)) {
+      console.warn('⚠️  The admin account still uses the factory default password. Change it in the app.');
+    }
+    return;
+  }
+  const hashedPassword = await bcrypt.hash(DEFAULT_ADMIN_PASSWORD, 10);
+  await dbRun('INSERT INTO users (username, password_hash, email) VALUES (?, ?, ?)',
+    [DEFAULT_ADMIN_USERNAME, hashedPassword, 'admin@cabinet-pm.tablet']);
+  console.log(`✅ Default user "${DEFAULT_ADMIN_USERNAME}" created with the factory default password (change it after first login)`);
+}
 
 // Helper function to check if session is completed
 async function isSessionCompleted(sessionId) {
@@ -800,44 +874,76 @@ async function isSessionCompleted(sessionId) {
   return session && session.status === 'completed';
 }
 
-// Body parsing middleware
-app.use(bodyParser.json({ limit: '10mb' }));
-app.use(bodyParser.urlencoded({ extended: true, limit: '10mb' }));
+// ---------------------------------------------------------------------------
+// Middleware, session and authentication
+// ---------------------------------------------------------------------------
+// Body parsing (JSON only; the UIs never post url-encoded forms). Malformed JSON -> 400 (API-24).
+app.use(express.json({ limit: '10mb' }));
 
-// Debug middleware to log all requests
-app.use((req, res, next) => {
-  console.log(`📨 ${req.method} ${req.path}`);
-  next();
-});
+// Per-request logging only with DEBUG=1 (PERF-11)
+if (DEBUG) {
+  app.use((req, res, next) => {
+    console.log(`📨 ${req.method} ${req.path}`);
+    next();
+  });
+}
+
+// SEC-10: per-install random session secret, stored in the data dir (created on first run).
+function loadSessionSecret() {
+  if (process.env.SESSION_SECRET) return process.env.SESSION_SECRET;
+  const secretFile = path.join(dataDir, 'session-secret');
+  try {
+    const existing = fs.readFileSync(secretFile, 'utf8').trim();
+    if (existing.length >= 32) return existing;
+  } catch (e) { /* not created yet */ }
+  const secret = crypto.randomBytes(48).toString('hex');
+  try {
+    fs.writeFileSync(secretFile, secret, { mode: 0o600 });
+  } catch (e) {
+    logError('Could not persist session secret (sessions will not survive a restart)', e);
+  }
+  return secret;
+}
 
 // Session configuration
 app.use(session({
-  secret: 'cabinet-pm-secret-key',
+  name: 'connect.sid',
+  secret: loadSessionSecret(),
   resave: false,
   saveUninitialized: false,
-  cookie: { 
-    secure: false,
+  cookie: {
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: false, // served over plain HTTP on the tablet / LAN
     maxAge: 24 * 60 * 60 * 1000 // 24 hours
   }
 }));
 
-// Serve static files
-// Detect if running as executable and adjust paths (reuse isPackaged from above)
-const basePath = isPackaged ? path.dirname(process.execPath) : __dirname;
-
-// Check if React build exists, otherwise use old HTML frontend
-const reactBuildPath = path.join(basePath, 'frontend-react', 'dist');
-const useReactBuild = fs.existsSync(reactBuildPath);
+// Serve static files. On-disk folders next to the exe win (so the UI can be updated without a
+// rebuild); otherwise the copy embedded in the exe (pkg snapshot) is used.
+const basePath = appBasePath;
+function firstExisting(candidates) {
+  return candidates.find((p) => { try { return fs.existsSync(p); } catch (e) { return false; } });
+}
+const reactBuildPath = firstExisting([
+  path.join(basePath, 'frontend-react', 'dist', 'index.html'),
+  path.join(__dirname, 'frontend-react', 'dist', 'index.html'),
+]);
+const useReactBuild = !!reactBuildPath;
+const reactBuildDir = useReactBuild ? path.dirname(reactBuildPath) : null;
 
 if (useReactBuild) {
-  console.log('✨ Serving React build from:', reactBuildPath);
-  // Serve React app static files
-  app.use(express.static(reactBuildPath));
+  console.log('✨ Serving React build from:', reactBuildDir);
+  app.use(express.static(reactBuildDir));
 } else {
-  console.log('📄 Serving HTML frontend from:', path.join(basePath, 'frontend', 'public'));
+  const legacyDir = firstExisting([
+    path.join(basePath, 'frontend', 'public'),
+    path.join(__dirname, 'frontend', 'public'),
+  ]) || path.join(basePath, 'frontend', 'public');
+  console.log('📄 Serving HTML frontend from:', legacyDir);
   // Serve static files from frontend/public directory (legacy)
-  app.use(express.static(path.join(basePath, 'frontend', 'public')));
-  app.use('/assets', express.static(path.join(basePath, 'frontend', 'public', 'assets')));
+  app.use(express.static(legacyDir));
+  app.use('/assets', express.static(path.join(legacyDir, 'assets')));
 }
 
 // Authentication middleware
@@ -849,18 +955,63 @@ function requireAuth(req, res, next) {
   }
 }
 
+// SEC-04: simple in-memory login throttle, per IP+username and per IP.
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const LOGIN_MAX_PER_USER = 5;
+const LOGIN_MAX_PER_IP = 30;
+const loginFailures = new Map(); // key -> { count, first }
+function failureEntry(key, now) {
+  const e = loginFailures.get(key);
+  if (!e || now - e.first > LOGIN_WINDOW_MS) return null;
+  return e;
+}
+function loginBlockedFor(ip, username) {
+  const now = Date.now();
+  const user = failureEntry(`u|${ip}|${username}`, now);
+  const host = failureEntry(`i|${ip}`, now);
+  const blockedBy = (user && user.count >= LOGIN_MAX_PER_USER && user) || (host && host.count >= LOGIN_MAX_PER_IP && host);
+  return blockedBy ? Math.ceil((blockedBy.first + LOGIN_WINDOW_MS - now) / 1000) : 0;
+}
+function recordLoginFailure(ip, username) {
+  const now = Date.now();
+  for (const key of [`u|${ip}|${username}`, `i|${ip}`]) {
+    const e = failureEntry(key, now);
+    if (e) e.count++; else loginFailures.set(key, { count: 1, first: now });
+  }
+}
+setInterval(() => {
+  const now = Date.now();
+  for (const [key, e] of loginFailures) if (now - e.first > LOGIN_WINDOW_MS) loginFailures.delete(key);
+}, 5 * 60 * 1000).unref();
+
+function validCredentialsBody(body, { minPassword = 1 } = {}) {
+  if (!body || typeof body !== 'object') return 'Request body must be JSON';
+  const { username, password } = body;
+  if (typeof username !== 'string' || !username.trim()) return 'Username is required';
+  if (username.trim().length > 64 || /[\u0000-\u001f]/.test(username)) return 'Invalid username';
+  if (typeof password !== 'string' || !password) return 'Password is required';
+  if (password.length > 256) return 'Password is too long';
+  if (password.length < minPassword) return `Password must be at least ${minPassword} characters long`;
+  return null;
+}
+
+function regenerateSession(req) {
+  return new Promise((resolve, reject) => req.session.regenerate((err) => (err ? reject(err) : resolve())));
+}
+
 // Routes
 // Note: All page routes are now handled by React Router via the catch-all route at the end
 
 // Auth check endpoint (for persistent login)
 app.get('/api/auth/check', (req, res) => {
   if (req.session && req.session.userId) {
-    res.json({ 
-      authenticated: true, 
-      user: { 
-        id: req.session.userId, 
-        username: req.session.username 
-      } 
+    res.json({
+      authenticated: true,
+      user: {
+        id: req.session.userId,
+        username: req.session.username
+      },
+      mustChangePassword: !!req.session.mustChangePassword
     });
   } else {
     res.json({ authenticated: false });
@@ -869,58 +1020,85 @@ app.get('/api/auth/check', (req, res) => {
 
 // Login endpoint
 app.post('/login', async (req, res) => {
-  const { username, password } = req.body;
-  
-  try {
-    const user = await db.prepare('SELECT * FROM users WHERE username = ?').get([username]);
-    
-    if (!user || !user.password_hash) {
-      return res.status(401).json({ error: 'Invalid credentials' });
-    }
-    
-    const passwordMatch = await bcrypt.compare(password, user.password_hash);
-    if (!passwordMatch) {
-      return res.status(401).json({ error: 'Invalid credentials' });
-    }
-    
-    req.session.userId = user.id;
-    req.session.username = user.username;
-    res.json({ success: true, message: 'Login successful' });
-  } catch (error) {
-    console.error('Login error:', error);
-    res.status(500).json({ error: 'Database error' });
+  const invalid = validCredentialsBody(req.body);
+  if (invalid) return res.status(400).json({ error: invalid });
+  const username = req.body.username.trim();
+  const { password } = req.body;
+  const ip = req.ip || (req.socket && req.socket.remoteAddress) || 'unknown';
+  const key = username.toLowerCase();
+
+  const retryAfter = loginBlockedFor(ip, key);
+  if (retryAfter) {
+    res.set('Retry-After', String(retryAfter));
+    return res.status(429).json({ error: 'Too many failed login attempts. Try again later.' });
   }
+
+  const user = await db.prepare('SELECT * FROM users WHERE username = ? AND (deleted IS NULL OR deleted = 0)').get([username]);
+  const passwordMatch = !!(user && user.password_hash) && await bcrypt.compare(password, user.password_hash);
+  if (!passwordMatch) {
+    recordLoginFailure(ip, key);
+    return res.status(401).json({ error: 'Invalid credentials' });
+  }
+
+  loginFailures.delete(`u|${ip}|${key}`);
+  await regenerateSession(req); // avoid session fixation
+  req.session.userId = user.id;
+  req.session.username = user.username;
+  req.session.mustChangePassword = user.username === DEFAULT_ADMIN_USERNAME && password === DEFAULT_ADMIN_PASSWORD;
+  res.json({ success: true, message: 'Login successful', mustChangePassword: req.session.mustChangePassword });
 });
 
-// Register endpoint
+// Register endpoint (SEC-03): open only to create the very first account on an empty DB;
+// afterwards only a logged-in user can add accounts. The caller's own session is kept.
 app.post('/register', async (req, res) => {
-  const { username, password, email } = req.body;
-  
-  if (password.length < 6) {
-    return res.status(400).json({ error: 'Password must be at least 6 characters long' });
+  const invalid = validCredentialsBody(req.body, { minPassword: 8 });
+  if (invalid) return res.status(400).json({ error: invalid });
+  const username = req.body.username.trim();
+  const email = typeof req.body.email === 'string' && req.body.email.trim() ? req.body.email.trim().slice(0, 254) : null;
+
+  const loggedIn = !!(req.session && req.session.userId);
+  const { n: userCount } = await db.prepare('SELECT COUNT(*) AS n FROM users').get();
+  if (!loggedIn && userCount > 0) {
+    return res.status(403).json({ error: 'Registration is closed. Ask an existing user to create your account.' });
   }
-  
+
+  const existing = await db.prepare('SELECT id FROM users WHERE username = ?').get([username]);
+  if (existing) return res.status(400).json({ error: 'Username already exists' });
+
+  const hashedPassword = await bcrypt.hash(req.body.password, 10);
+  let result;
   try {
-    const hashedPassword = await bcrypt.hash(password, 10);
-    db.run('INSERT INTO users (username, password_hash, email) VALUES (?, ?, ?)', 
-      [username, hashedPassword, email], 
-      function(err) {
-        if (err) {
-          if (err.code === 'SQLITE_CONSTRAINT_UNIQUE') {
-            return res.status(400).json({ error: 'Username already exists' });
-          }
-          console.error('Registration error:', err);
-          return res.status(500).json({ error: 'Server error' });
-        }
-        
-        req.session.userId = this.lastID;
-    req.session.username = username;
-    res.json({ success: true, message: 'Registration successful' });
-      });
-  } catch (error) {
-    console.error('Registration error:', error);
-    res.status(500).json({ error: 'Server error' });
+    result = await db.prepare('INSERT INTO users (username, password_hash, email) VALUES (?, ?, ?)').run([username, hashedPassword, email]);
+  } catch (err) {
+    if (err && /UNIQUE/i.test(err.message || '')) return res.status(400).json({ error: 'Username already exists' });
+    throw err;
   }
+
+  if (!loggedIn) {
+    await regenerateSession(req);
+    req.session.userId = result.lastInsertRowid;
+    req.session.username = username;
+  }
+  res.json({ success: true, message: 'Registration successful', user: { id: result.lastInsertRowid, username } });
+});
+
+// Change own password
+app.post('/api/auth/change-password', requireAuth, async (req, res) => {
+  const { currentPassword, newPassword } = req.body || {};
+  if (typeof currentPassword !== 'string' || typeof newPassword !== 'string') {
+    return res.status(400).json({ error: 'currentPassword and newPassword are required' });
+  }
+  if (newPassword.length < 8 || newPassword.length > 256) {
+    return res.status(400).json({ error: 'New password must be 8-256 characters long' });
+  }
+  const user = await db.prepare('SELECT id, password_hash FROM users WHERE id = ?').get([req.session.userId]);
+  if (!user || !(await bcrypt.compare(currentPassword, user.password_hash))) {
+    return res.status(401).json({ error: 'Current password is incorrect' });
+  }
+  const hash = await bcrypt.hash(newPassword, 10);
+  await db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run([hash, user.id]);
+  req.session.mustChangePassword = false;
+  res.json({ success: true, message: 'Password changed' });
 });
 
 // Logout endpoint
@@ -929,6 +1107,7 @@ app.post('/logout', (req, res) => {
     if (err) {
       return res.status(500).json({ error: 'Could not log out' });
     }
+    res.clearCookie('connect.sid');
     res.json({ success: true, message: 'Logout successful' });
   });
 });
@@ -7548,298 +7727,136 @@ app.delete('/api/sessions/:sessionId/node-maintenance', requireAuth, async (req,
   }
 });
 
-// Sync functionality removed for now
+// Error handling middleware (registered last, in startServer, after the sync routes and catch-all)
+// SEC-15: clients get a generic message; details go to the log only.
+function errorHandler(err, req, res, next) { // eslint-disable-line no-unused-vars
+  const status = Number(err && (err.status || err.statusCode));
+  if (status >= 400 && status < 500) {
+    // e.g. body-parser: malformed JSON (400), payload too large (413) (API-24)
+    if (!res.headersSent) {
+      res.status(status).json({ error: err.type === 'entity.parse.failed' ? 'Malformed JSON body' : (err.expose && err.message) || 'Bad request' });
+    }
+    return;
+  }
+  logError(`Request failed: ${req.method} ${req.path}`, err);
+  if (res.headersSent) return next(err);
+  res.status(500).json({ error: 'Internal server error' });
+}
 
-// Error handling middleware
-app.use((err, req, res, next) => {
-  console.error(err.stack);
-  res.status(500).json({ error: 'Something went wrong!' });
-});
+// Open the browser on the tablet (SEC-17: no shell string interpolation)
+function openBrowser(url) {
+  const { spawn } = require('child_process');
+  let child;
+  if (process.platform === 'win32') {
+    child = spawn('cmd', ['/c', 'start', '""', url], { detached: true, stdio: 'ignore', windowsVerbatimArguments: true });
+  } else if (process.platform === 'darwin') {
+    child = spawn('open', [url], { detached: true, stdio: 'ignore' });
+  } else {
+    child = spawn('xdg-open', [url], { detached: true, stdio: 'ignore' });
+  }
+  child.on('error', () => console.log('⚠️  Could not auto-open browser, please open manually'));
+  child.unref();
+}
+
+function failStartup(message, error) {
+  logError(message, error);
+  console.log('🔴 Server startup failed. Check the error above (also written to logs/error.log).');
+  const exit = () => { try { db && db.close(); } catch (e) { /* ignore */ } process.exit(1); };
+  if (isPackaged && process.stdin.isTTY) {
+    // Keep the console window open so the technician can read the error.
+    console.log('📋 Press any key to exit...');
+    process.stdin.setRawMode(true);
+    process.stdin.resume();
+    process.stdin.on('data', exit);
+  } else {
+    exit();
+  }
+}
 
 // Start server function
 async function startServer() {
   console.log('🔧 Initializing database...');
   console.log('🔧 Opening SQLite DB at:', dbPath);
-  
+
+  if (!haveInstanceLock) {
+    return failStartup('Cabinet PM is already running on this computer', new Error(`instance lock held: ${lockFile}`));
+  }
+
   try {
+    await dbReady;
     await initializeDatabase();
     console.log('✅ Database is ready');
-    
-    // Add Enhanced Merge Replication endpoints BEFORE starting server
-    console.log('🔧 Loading Enhanced Merge Replication endpoints...');
-    try {
-      const mongoConnectionString = process.env.MONGODB_URI || 'mongodb://172.16.10.124:27017/cabinet_pm_db';
-      const setupEnhancedMergeSyncEndpoints = require('./backend/services/enhanced-merge-sync-endpoints');
-      
-      setupEnhancedMergeSyncEndpoints(app, db, mongoConnectionString);
-      console.log('✅ Enhanced Merge Replication endpoints added to app');
-      console.log(`   MongoDB: ${mongoConnectionString}`);
-    } catch (error) {
-      console.log('❌ Enhanced Merge Replication endpoints not available:', error.message);
-      console.log('❌ Error stack:', error.stack);
-    }
-    
-    // Catch-all route for React Router (must be last)
-    // Serves index.html for all routes that don't match API endpoints
-    if (useReactBuild) {
-      console.log('✅ Adding catch-all route for React Router');
-      console.log('📂 React build path:', reactBuildPath);
-      console.log('📄 Index.html path:', path.join(reactBuildPath, 'index.html'));
-      console.log('📄 Index.html exists?', fs.existsSync(path.join(reactBuildPath, 'index.html')));
-      
-      app.get('*', (req, res) => {
-        console.log('🎯 Catch-all route hit for:', req.path);
-        try {
-          const indexPath = path.join(reactBuildPath, 'index.html');
-          console.log('📤 Sending file:', indexPath);
-          res.sendFile(indexPath, (err) => {
-            if (err) {
-              console.error('❌ Error sending file:', err);
-              res.status(500).send('Error loading page');
-            }
-          });
-        } catch (error) {
-          console.error('❌ Catch-all route error:', error);
-          res.status(500).send('Server error');
-        }
+  } catch (error) {
+    return failStartup('Failed to initialize database', error);
+  }
+
+  // Every /api/sync/* request needs a logged-in user, whatever the sync module registers.
+  app.use('/api/sync', requireAuth);
+
+  // Add Enhanced Merge Replication endpoints BEFORE starting server
+  console.log('🔧 Loading Enhanced Merge Replication endpoints...');
+  try {
+    const setupEnhancedMergeSyncEndpoints = require('./backend/services/enhanced-merge-sync-endpoints');
+    setupEnhancedMergeSyncEndpoints(app, db, mongoConnectionString, { requireAuth, dataDir });
+    console.log('✅ Enhanced Merge Replication endpoints added to app');
+  } catch (error) {
+    logError('Enhanced Merge Replication endpoints not available', error);
+  }
+
+  // Unknown API routes get a JSON 404 instead of the SPA page (API-23)
+  app.all('/api/*', (req, res) => {
+    res.status(404).json({ error: 'Not found' });
+  });
+
+  // Catch-all route for React Router (must be last)
+  // Serves index.html for all routes that don't match API endpoints
+  if (useReactBuild) {
+    debugLog('✅ Adding catch-all route for React Router:', reactBuildPath);
+    app.get('*', (req, res, next) => {
+      debugLog('🎯 Catch-all route hit for:', req.path);
+      res.sendFile(reactBuildPath, (err) => {
+        if (err && !res.headersSent) next(err);
       });
-    } else {
-      console.log('⚠️  React build not found, not adding catch-all route');
-    }
-    
-    // Start listening only after everything is initialized
-    try {
-        app.listen(PORT, () => {
-            console.log(`🚀 Cabinet PM Tablet App running on port ${PORT}`);
-            console.log(`📱 Visit http://localhost:${PORT} to get started`);
-            console.log('');
-            console.log('💾 Tablet version with SQLite database (sqlite3)');
-            console.log('🔑 Default login: admin / cabinet123');
-            console.log('✅ Database ready for tablet deployment');
-      
-      // Auto-open browser when running as executable
-      if (isPackaged) {
-        console.log('🌐 Auto-opening browser...');
-        const { exec } = require('child_process');
-        exec(`start http://localhost:${PORT}`, (error) => {
-          if (error) {
-            console.log('⚠️  Could not auto-open browser, please open manually');
-          }
-        });
-      }
     });
-  } catch (error) {
-    console.error('❌ Failed to start server:', error);
-    console.log('🔴 Server startup failed. Check the error above.');
-    console.log('📋 Press any key to exit...');
-    process.stdin.setRawMode(true);
-    process.stdin.resume();
-    process.stdin.on('data', process.exit.bind(process, 1));
+  } else {
+    console.log('⚠️  React build not found, not adding catch-all route');
   }
-  } catch (error) {
-    console.error('❌ Failed to initialize database:', error);
-    console.log('🔴 Database initialization failed. Check the error above.');
-    console.log('📋 Press any key to exit...');
-    process.stdin.setRawMode(true);
-    process.stdin.resume();
-    process.stdin.on('data', process.exit.bind(process, 1));
-  }
+
+  app.use(errorHandler);
+
+  // Start listening only after everything is initialized
+  httpServer = app.listen(PORT, HOST);
+  httpServer.on('error', (error) => {
+    const hint = error && error.code === 'EADDRINUSE'
+      ? `Port ${PORT} is already in use. Is Cabinet PM already running? Close it or set PORT.`
+      : 'Could not start the web server';
+    failStartup(hint, error);
+  });
+  httpServer.on('listening', () => {
+    const localUrl = `http://localhost:${PORT}`;
+    console.log(`🚀 Cabinet PM Tablet App running on ${HOST || 'all interfaces'}, port ${PORT}`);
+    console.log(`📱 Visit ${localUrl} to get started`);
+    console.log('💾 Tablet version with SQLite database (sqlite3)');
+
+    // Auto-open browser when running as executable
+    if (isPackaged && AUTO_OPEN_BROWSER) {
+      console.log('🌐 Auto-opening browser...');
+      openBrowser(localUrl);
+    }
+  });
 }
 
-// Old sync endpoints code (now moved inside startServer function above)
-
-// Legacy sync endpoints disabled - using distributed sync only
-// OLD SYNC SYSTEMS REMOVED - Using Enhanced Merge Sync only
-// All old sync endpoints (mongo-sync, clean-sync, distributed-sync) have been deleted
-// Only enhanced-merge-sync-endpoints is now active (loaded above)
-
-/*
-  // Fallback code removed - not needed with Enhanced Merge Sync
-  // Keeping as reference only
-  
-  try {
-    const mongoConnectionString = 'mongodb://172.16.10.124:27017/cabinet_pm_db';
-  
-  app.get('/api/mongo-sync/status', (req, res) => {
-    console.log('📊 Fallback MongoDB sync status endpoint called');
-    res.json({ 
-      success: true, 
-      status: { 
-        configured: true,
-        deviceId: require('os').hostname() + '_' + require('os').platform(),
-        mongoConnectionString: '✅ Configured',
-        unsyncedRecords: { sessions: 0, cabinets: 0, session_node_maintenance: 0, session_node_tracker: 0 }, 
-        totalUnsynced: 0 
-      } 
-    });
-  });
-  
-  app.get('/api/mongo-sync/device-info', (req, res) => {
-    console.log('📱 Fallback device info endpoint called');
-    const os = require('os');
-    res.json({ 
-      success: true, 
-      deviceInfo: {
-        deviceId: os.hostname() + '_' + os.platform() + '_' + os.arch(),
-        hostname: os.hostname(),
-        platform: os.platform(),
-        arch: os.arch(),
-        nodeVersion: process.version
-      }
-    });
-  });
-  
-  app.post('/api/mongo-sync/configure', (req, res) => {
-    console.log('🔧 Fallback MongoDB configure endpoint called');
-    res.json({ success: true, message: 'MongoDB connection configured (fallback mode)' });
-  });
-  
-  app.post('/api/mongo-sync/setup', (req, res) => {
-    console.log('🔧 Fallback MongoDB setup endpoint called');
-    res.json({ success: true, message: 'MongoDB setup completed (fallback mode)' });
-  });
-  
-  app.post('/api/mongo-sync/test', (req, res) => {
-    console.log('🧪 Fallback MongoDB test endpoint called');
-    res.json({ success: true, message: 'Connection test passed (fallback mode)' });
-  });
-  
-  app.post('/api/mongo-sync/pull', (req, res) => {
-    console.log('📥 Fallback MongoDB pull endpoint called');
-    res.json({ 
-      success: true, 
-      results: { 
-        totalPulled: 0,
-        readOnlyTables: { customers: 0, users: 0, nodes: 0 },
-        syncTables: { sessions: 0, cabinets: 0 }
-      },
-      message: 'Pull completed (fallback mode - MongoDB not fully configured)' 
-    });
-  });
-  
-  app.post('/api/mongo-sync/push', async (req, res) => {
-    console.log('📤 Fallback MongoDB push endpoint called');
-    try {
-      // For packaged executable, use the correct paths
-      const currentBasePath = isPackaged ? path.dirname(process.execPath) : __dirname;
-      let MongoCloudSyncManager;
-      try {
-        MongoCloudSyncManager = require('./mongo-cloud-sync');
-      } catch (err) {
-        // Try absolute path for packaged executable
-        const mongoCloudSyncPath = path.join(currentBasePath, 'mongo-cloud-sync.js');
-        MongoCloudSyncManager = require(mongoCloudSyncPath);
-      }
-      
-      // Use the same database path as the main server
-      const localDbPath = isPackaged ? path.join(process.cwd(), 'cabinet_pm_tablet.db') : path.join(__dirname, 'cabinet_pm_tablet.db');
-      const sync = new MongoCloudSyncManager(localDbPath, mongoConnectionString);
-      await sync.init();
-      
-      const result = await sync.pushToCloud();
-      
-      res.json(result);
-    } catch (error) {
-      console.error('Push error:', error);
-      res.json({ 
-        success: false, 
-        error: error.message
-      });
-    }
-  });
-  
-  app.post('/api/mongo-sync/full-sync', (req, res) => {
-    console.log('🔄 Fallback MongoDB full-sync endpoint called');
-    res.json({ 
-      success: true, 
-      pull: { success: true, results: { totalPulled: 0 } },
-      push: { success: true, results: { totalPushed: 0 } },
-      message: 'Full sync completed (fallback mode - MongoDB not fully configured)' 
-    });
-  });
-  
-  app.post('/api/mongo-sync/full-refresh', async (req, res) => {
-    console.log('🔄 Fallback MongoDB full-refresh endpoint called');
-    try {
-      // For packaged executable, use the correct paths
-      const currentBasePath = isPackaged ? path.dirname(process.execPath) : __dirname;
-      let MongoCloudSyncManager;
-      try {
-        MongoCloudSyncManager = require('./mongo-cloud-sync');
-      } catch (err) {
-        // Try absolute path for packaged executable
-        const mongoCloudSyncPath = path.join(currentBasePath, 'mongo-cloud-sync.js');
-        MongoCloudSyncManager = require(mongoCloudSyncPath);
-      }
-      
-      // Use the same database path as the main server
-      const localDbPath = isPackaged ? path.join(process.cwd(), 'cabinet_pm_tablet.db') : path.join(__dirname, 'cabinet_pm_tablet.db');
-      const sync = new MongoCloudSyncManager(localDbPath, mongoConnectionString);
-      await sync.init();
-      
-      const result = await sync.fullRefresh();
-      
-      res.json(result);
-    } catch (error) {
-      console.error('Full refresh error:', error);
-      res.json({ 
-        success: false, 
-        error: error.message
-      });
-    }
-  });
-  
-  app.post('/api/mongo-sync/initial-migration', async (req, res) => {
-    console.log('📦 Fallback MongoDB initial-migration endpoint called');
-    try {
-      // For packaged executable, use the correct paths
-      const currentBasePath = isPackaged ? path.dirname(process.execPath) : __dirname;
-      let MongoCloudSyncManager;
-      try {
-        MongoCloudSyncManager = require('./mongo-cloud-sync');
-      } catch (err) {
-        // Try absolute path for packaged executable
-        const mongoCloudSyncPath = path.join(currentBasePath, 'mongo-cloud-sync.js');
-        MongoCloudSyncManager = require(mongoCloudSyncPath);
-      }
-      
-      // Use the same database path as the main server  
-      const localDbPath = isPackaged ? path.join(process.cwd(), 'cabinet_pm_tablet.db') : path.join(__dirname, 'cabinet_pm_tablet.db');
-      const sync = new MongoCloudSyncManager(localDbPath, mongoConnectionString);
-      await sync.init();
-      
-      const totalMarked = await sync.initialMigration();
-      
-      res.json({ 
-        success: true, 
-        message: `Initial migration completed: ${totalMarked} records marked for sync`,
-        recordsMarked: totalMarked
-      });
-    } catch (error) {
-      console.error('Migration error:', error);
-      res.json({ 
-        success: false, 
-        error: error.message
-      });
-    }
-  });
-  
-  // List all registered endpoints for debugging
-  console.log('✅ Fallback MongoDB sync endpoints added');
-  console.log('📋 Registered endpoints:');
-  app._router.stack.forEach(function(r){
-    if (r.route && r.route.path) {
-      console.log(`   ${Object.keys(r.route.methods)[0].toUpperCase()} ${r.route.path}`);
-    }
-  });
-  
-  } catch (fallbackError) {
-    console.error('❌ Error in fallback sync endpoints:', fallbackError);
-    console.log('⚠️ Continuing without sync functionality');
-  }
-*/
+function shutdown(signal) {
+  console.log(`\n${signal} received, shutting down...`);
+  const done = () => process.exit(0);
+  setTimeout(done, 3000).unref();
+  const closeDb = () => (db ? db.close((e) => { if (e) console.error("db close:", e.message); done(); }) : done());
+  if (httpServer) httpServer.close(closeDb); else closeDb();
+}
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));
 
 // Start the server
 startServer();
 
-module.exports = app; 
+module.exports = app;
