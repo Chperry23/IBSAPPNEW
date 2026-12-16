@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react';
 import { Link } from 'react-router-dom';
 import Layout from '../components/Layout';
-import api from '../services/api';
+import api, { errorMessage } from '../services/api';
 
 export default function Dashboard() {
   const [stats, setStats] = useState({
@@ -12,26 +12,21 @@ export default function Dashboard() {
   });
   const [recentSessions, setRecentSessions] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState(null);
 
   useEffect(() => {
-    loadDashboardData();
+    Promise.all([api.getDashboardStats(), api.getSessions()]).then(
+      ([statsData, sessionsData]) => {
+        if (statsData && typeof statsData === 'object') setStats((prev) => ({ ...prev, ...statsData }));
+        setRecentSessions(Array.isArray(sessionsData) ? sessionsData.slice(0, 5) : []);
+        setLoading(false);
+      },
+      (error) => {
+        setLoadError(errorMessage(error, 'Could not load dashboard'));
+        setLoading(false);
+      }
+    );
   }, []);
-
-  const loadDashboardData = async () => {
-    try {
-      // Load stats
-      const statsData = await api.getDashboardStats();
-      setStats(statsData);
-
-      // Load recent sessions
-      const sessionsData = await api.getSessions();
-      setRecentSessions(sessionsData.slice(0, 5));
-    } catch (error) {
-      console.error('Error loading dashboard:', error);
-    } finally {
-      setLoading(false);
-    }
-  };
 
   if (loading) {
     return (
@@ -50,6 +45,12 @@ export default function Dashboard() {
         <h1 className="text-4xl font-bold gradient-text mb-2">Dashboard</h1>
         <p className="text-gray-400">Professional Control Cabinet Preventative Maintenance System</p>
       </div>
+
+      {loadError && (
+        <div className="mb-6 px-4 py-3 rounded-lg bg-red-900/50 text-red-200 border border-red-500" role="alert">
+          {loadError}
+        </div>
+      )}
 
       {/* Stats Cards */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6 mb-8">

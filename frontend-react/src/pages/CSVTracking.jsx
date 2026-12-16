@@ -1,27 +1,28 @@
-import { useState, useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import Layout from '../components/Layout';
-import api from '../services/api';
+import api, { errorMessage } from '../services/api';
 
 export default function CSVTracking() {
   const [csvHistory, setCSVHistory] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState(null);
+  const [unavailable, setUnavailable] = useState(false);
 
   useEffect(() => {
-    loadCSVHistory();
+    api.getCSVHistory().then(
+      (data) => {
+        const rows = Array.isArray(data) ? data : Array.isArray(data?.history) ? data.history : Array.isArray(data?.data) ? data.data : [];
+        setCSVHistory(rows);
+        setLoading(false);
+      },
+      (error) => {
+        if (error.status === 404) setUnavailable(true);
+        else setLoadError(errorMessage(error, 'Could not load CSV history'));
+        setLoading(false);
+      }
+    );
   }, []);
-
-  const loadCSVHistory = async () => {
-    try {
-      // This endpoint will need to be created
-      const data = await api.request('/api/csv-history');
-      setCSVHistory(data || []);
-    } catch (error) {
-      console.error('Error loading CSV history:', error);
-    } finally {
-      setLoading(false);
-    }
-  };
 
   if (loading) {
     return (
@@ -40,6 +41,17 @@ export default function CSVTracking() {
         <p className="text-gray-400">Track node CSV imports for each customer</p>
       </div>
 
+      {unavailable && (
+        <div className="mb-6 px-4 py-3 rounded-lg bg-yellow-900/40 text-yellow-100 border border-yellow-500" role="status">
+          CSV import history is not available on this server version. Imports still work from each customer’s Nodes page.
+        </div>
+      )}
+      {loadError && (
+        <div className="mb-6 px-4 py-3 rounded-lg bg-red-900/50 text-red-200 border border-red-500" role="alert">
+          {loadError}
+        </div>
+      )}
+
       <div className="card">
         <div className="card-header">
           <h2 className="text-xl font-semibold text-gray-100">Import History</h2>
@@ -56,15 +68,15 @@ export default function CSVTracking() {
               </tr>
             </thead>
             <tbody>
-              {csvHistory.length === 0 ? (
+              {csvHistory.length === 0 && !unavailable && !loadError ? (
                 <tr>
                   <td colSpan="5" className="text-center py-12 text-gray-400">
                     No CSV imports yet. Import nodes from a customer profile to see history here.
                   </td>
                 </tr>
               ) : (
-                csvHistory.map((record) => (
-                  <tr key={record.id}>
+                csvHistory.map((record, i) => (
+                  <tr key={record.id ?? i}>
                     <td>
                       <Link
                         to={`/customer/${record.customer_id}`}
@@ -73,8 +85,8 @@ export default function CSVTracking() {
                         {record.customer_name}
                       </Link>
                     </td>
-                    <td>{record.node_count} nodes</td>
-                    <td>{new Date(record.imported_at).toLocaleString()}</td>
+                    <td>{record.node_count ?? '?'} nodes</td>
+                    <td>{record.imported_at ? new Date(record.imported_at).toLocaleString() : '—'}</td>
                     <td className="text-sm text-gray-400">{record.filename || 'N/A'}</td>
                     <td>
                       <Link

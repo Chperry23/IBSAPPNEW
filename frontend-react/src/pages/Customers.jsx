@@ -1,7 +1,10 @@
-import { useState, useEffect } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import Layout from '../components/Layout';
-import api from '../services/api';
+import FlashMessage from '../components/FlashMessage';
+import api, { errorMessage } from '../services/api';
+import useFlash from '../hooks/useFlash';
+import { parseCSVRows } from '../utils/csv';
 import soundSystem from '../utils/sounds';
 
 export default function Customers() {
@@ -10,30 +13,29 @@ export default function Customers() {
   const [loading, setLoading] = useState(true);
   const [showModal, setShowModal] = useState(false);
   const [editingCustomer, setEditingCustomer] = useState(null);
-  const [message, setMessage] = useState(null);
+  const [message, showMessage, dismissMessage] = useFlash();
   const [searchTerm, setSearchTerm] = useState('');
   const [sortBy, setSortBy] = useState('name');
   const [showBulkImportModal, setShowBulkImportModal] = useState(false);
 
-  useEffect(() => {
-    loadCustomers();
-  }, []);
-
-  const loadCustomers = async () => {
+  const loadCustomers = useCallback(async () => {
     try {
       const [customersData, sessionsData] = await Promise.all([
         api.getCustomers(),
         api.getSessions(),
       ]);
-      setCustomers(customersData);
-      setSessions(sessionsData);
+      setCustomers(Array.isArray(customersData) ? customersData : []);
+      setSessions(Array.isArray(sessionsData) ? sessionsData : []);
     } catch (error) {
-      console.error('Error loading customers:', error);
-      showMessage('Error loading customers', 'error');
+      showMessage(`Error loading customers: ${errorMessage(error)}`, 'error');
     } finally {
       setLoading(false);
     }
-  };
+  }, [showMessage]);
+
+  useEffect(() => {
+    loadCustomers();
+  }, [loadCustomers]);
 
   // Calculate session counts for each customer
   const getCustomerStats = (customerId) => {
@@ -44,38 +46,25 @@ export default function Customers() {
     };
   };
 
-  const showMessage = (text, type = 'info') => {
-    setMessage({ text, type });
-    setTimeout(() => setMessage(null), 5000);
-  };
 
   const handleSubmit = async (e) => {
     e.preventDefault();
     const formData = new FormData(e.target);
     const data = Object.fromEntries(formData);
 
+    const form = e.target;
     try {
-      const result = editingCustomer
-        ? await api.updateCustomer(editingCustomer.id, data)
-        : await api.createCustomer(data);
-
-      if (result.success) {
-        soundSystem.playSuccess();
-        setShowModal(false);
-        setEditingCustomer(null);
-        loadCustomers();
-        showMessage(
-          editingCustomer ? 'Customer updated successfully' : 'Customer created successfully',
-          'success'
-        );
-        e.target.reset();
-      } else {
-        soundSystem.playError();
-        showMessage(result.error || 'Error saving customer', 'error');
-      }
+      if (editingCustomer) await api.updateCustomer(editingCustomer.id, data);
+      else await api.createCustomer(data);
+      soundSystem.playSuccess();
+      setShowModal(false);
+      setEditingCustomer(null);
+      loadCustomers();
+      showMessage(editingCustomer ? 'Customer updated successfully' : 'Customer created successfully', 'success');
+      form.reset();
     } catch (error) {
       soundSystem.playError();
-      showMessage('Error saving customer', 'error');
+      showMessage(`Error saving customer: ${errorMessage(error)}`, 'error');
     }
   };
 
@@ -92,18 +81,13 @@ export default function Customers() {
     }
 
     try {
-      const result = await api.deleteCustomer(customerId);
-      if (result.success) {
-        soundSystem.playSuccess();
-        loadCustomers();
-        showMessage('Customer deleted successfully', 'success');
-      } else {
-        soundSystem.playError();
-        showMessage(result.error || 'Error deleting customer', 'error');
-      }
+      await api.deleteCustomer(customerId);
+      soundSystem.playSuccess();
+      loadCustomers();
+      showMessage('Customer deleted successfully', 'success');
     } catch (error) {
       soundSystem.playError();
-      showMessage('Error deleting customer', 'error');
+      showMessage(`Error deleting customer: ${errorMessage(error)}`, 'error');
     }
   };
   
@@ -114,7 +98,7 @@ export default function Customers() {
     .filter((customer) => {
       const search = searchTerm.toLowerCase();
       return (
-        customer.name.toLowerCase().includes(search) ||
+        String(customer.name || '').toLowerCase().includes(search) ||
         (customer.location && customer.location.toLowerCase().includes(search)) ||
         (customer.contact_info && customer.contact_info.toLowerCase().includes(search)) ||
         (customer.contact_person && customer.contact_person.toLowerCase().includes(search)) ||
@@ -124,7 +108,7 @@ export default function Customers() {
     })
     .sort((a, b) => {
       if (sortBy === 'name') {
-        return a.name.localeCompare(b.name);
+        return String(a.name || '').localeCompare(String(b.name || ''));
       } else if (sortBy === 'location') {
         return (a.location || '').localeCompare(b.location || '');
       } else if (sortBy === 'sessions') {
@@ -207,20 +191,7 @@ export default function Customers() {
         </div>
       </div>
 
-      {/* Message */}
-      {message && (
-        <div
-          className={`mb-6 px-4 py-3 rounded-lg ${
-            message.type === 'success'
-              ? 'bg-green-900/50 text-green-200 border border-green-500'
-              : message.type === 'error'
-              ? 'bg-red-900/50 text-red-200 border border-red-500'
-              : 'bg-blue-900/50 text-blue-200 border border-blue-500'
-          }`}
-        >
-          {message.text}
-        </div>
-      )}
+      <FlashMessage message={message} onDismiss={dismissMessage} />
 
       {/* Customers Grid */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
@@ -449,35 +420,42 @@ export default function Customers() {
                 e.preventDefault();
                 const csvData = e.target.csv_data.value;
                 
-                // Parse CSV
-                const lines = csvData.split('\n').filter((l) => l.trim());
-                if (lines.length < 2) {
+                // Parse CSV (quoted values with commas are supported)
+                const rows = parseCSVRows(csvData);
+                if (rows.length < 2) {
                   showMessage('CSV must have header and at least one row', 'error');
                   return;
                 }
 
-                const customers = lines.slice(1).map((line) => {
-                  const [name, location, contact_info] = line.split(',').map((v) => v.trim());
-                  return { name, location: location || '', contact_info: contact_info || '' };
-                }).filter((c) => c.name);
+                const customersToImport = rows
+                  .slice(1)
+                  .map(([name, location, contact_info]) => ({
+                    name: name || '',
+                    location: location || '',
+                    contact_info: contact_info || '',
+                  }))
+                  .filter((c) => c.name);
 
-                try {
-                  soundSystem.playSuccess();
-                  showMessage(`Importing ${customers.length} customers...`, 'info');
-                  
-                  let successCount = 0;
-                  for (const customer of customers) {
-                    const result = await api.createCustomer(customer);
-                    if (result.success) successCount++;
+                showMessage(`Importing ${customersToImport.length} customers...`, 'info', { persist: true });
+                let successCount = 0;
+                const failures = [];
+                for (const customer of customersToImport) {
+                  try {
+                    await api.createCustomer(customer);
+                    successCount++;
+                  } catch (error) {
+                    failures.push(`${customer.name}: ${errorMessage(error)}`);
                   }
-                  
-                  setShowBulkImportModal(false);
-                  loadCustomers();
+                }
+
+                setShowBulkImportModal(false);
+                loadCustomers();
+                if (failures.length === 0) {
                   soundSystem.playSuccess();
                   showMessage(`Successfully imported ${successCount} customers`, 'success');
-                } catch (error) {
+                } else {
                   soundSystem.playError();
-                  showMessage('Error importing customers', 'error');
+                  showMessage(`Imported ${successCount} customers, ${failures.length} failed:\n${failures.join('\n')}`, 'error');
                 }
               }}
             >
