@@ -141,7 +141,9 @@ function parseCsvLikeFrontend(text) {
   check('API-05', 'POST /register without username returns 400', r.status === 400, r);
 
   r = await req('POST', '/register', { username: 'admin', password: 'whatever1' }, { auth: false });
-  check('API-17', 'POST /register with existing username -> 400 "Username already exists" (not 500)', r.status === 400, r);
+  // server core (Team B) closes self-registration once a user exists: 403 is a correct answer too
+  check('API-17', 'POST /register with existing username -> 400 "Username already exists" or 403 registration closed (not 500)',
+    r.status === 400 || (r.status === 403 && /closed/i.test(String(r.data && r.data.error))), r);
 
   r = await req('POST', '/api/customers', undefined, { rawBody: '{bad json' });
   check('API-24', 'malformed JSON body returns 400 (not 500)', r.status === 400, r);

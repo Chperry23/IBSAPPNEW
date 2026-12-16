@@ -9,7 +9,7 @@ const path = require('path');
 const { execSync } = require('child_process');
 
 module.exports = async function extraChecks(ctx) {
-  const { req, check, q, exec, sdb, NOPDF, CSV, pdfText, savePdf, SERVER_PID, parseCsvLikeFrontend } = ctx;
+  const { req, check, q, exec, sdb, NOPDF, pdfText, savePdf, SERVER_PID, parseCsvLikeFrontend } = ctx;
   const ok200 = (r) => r.status === 200;
   console.log('\n--- route fixes (Team C) ---');
 
@@ -60,7 +60,8 @@ module.exports = async function extraChecks(ctx) {
   check('API-12', 'DELETE nonexistent session -> 404', r.status === 404, r);
 
   // ---------------- nodes (API-13/16, UI-15) ----------------
-  const nodes = parseCsvLikeFrontend(fs.readFileSync(CSV, 'utf8'));
+  // always the suite's own synthetic fixture (the checks below use its node names), whatever CSV e2e.js imported
+  const nodes = parseCsvLikeFrontend(fs.readFileSync(path.join(__dirname, 'fixtures', 'deltav-sample.csv'), 'utf8'));
   r = await req('POST', `/api/customers/${cust}/nodes/import`, { nodes, merge: true, filename: 'plant <x>.csv' });
   check('-', 'import fixture nodes', ok200(r) && r.data.imported === nodes.length, r.data);
   r = await req('POST', `/api/customers/${cust}/nodes/import`, { nodes: [{ node_name: 'CANON_RED', node_type: 'Controller', redundant: 'Yes' }] });
