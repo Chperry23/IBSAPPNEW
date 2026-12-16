@@ -9,7 +9,9 @@
 #   EXTRA="--patch-schema" npm run test:api   # also add the columns older builds lacked
 #   EXTRA="--no-pdf" ...                  # skip the Chromium PDF checks
 # Env: APP (copy dir, default $TMPDIR/cabinet-pm-api-test/app), PORT (4310),
-#      CHROME / PUPPETEER_EXECUTABLE_PATH (Chromium binary for PDFs).
+#      CHROME / PUPPETEER_EXECUTABLE_PATH (Chromium binary for PDFs),
+#      CSV (DeltaV physical-network export to import; default: tests/api/fixtures/deltav-sample.csv,
+#      data/sample-deltav-physical-network.csv works too).
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"
@@ -48,7 +50,7 @@ trap 'kill $SRV 2>/dev/null; wait $SRV 2>/dev/null' EXIT
 for i in $(seq 1 80); do curl -s "localhost:$PORT/api/auth/check" >/dev/null && break; sleep 0.25; done
 
 BASE=http://localhost:$PORT DB="$APP/data/cabinet_pm_tablet.db" NODE_PATH="$APP/node_modules" \
-  SERVER_PID=$SRV OUTDIR="$OUT" CSV="$HERE/fixtures/deltav-sample.csv" \
+  SERVER_PID=$SRV OUTDIR="$OUT" CSV="${CSV:-$HERE/fixtures/deltav-sample.csv}" \
   node "$HERE/e2e.js" $EXTRA --json "$OUT/last-run.json"
 RC=$?
 echo "server log: $OUT/server.log   results: $OUT/last-run.json"
