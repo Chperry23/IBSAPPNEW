@@ -326,11 +326,15 @@ const scenarios = {
     const B = await startTablet('S10_B');
     const c = await mkCustomer(A, 'Acme');
     const s = await mkSession(A, c, 'PM');
-    await A.post(`/api/sessions/${s}/node-maintenance`, { 101: { dv_checked: true } });
-    await A.post(`/api/sessions/${s}/node-tracker`, { 101: { completed: false, notes: 'started' } });
+    // The maintenance route now rejects node ids that don't exist for the customer, so use a real node.
+    await A.post(`/api/customers/${c}/nodes/import`, { nodes: [{ node_name: 'CTRL-S10', node_type: 'Controller' }] });
+    const nl = await A.sql('SELECT id FROM nodes WHERE customer_id=? AND node_name=?', [c, 'CTRL-S10']);
+    const nid = nl[0].id;
+    await A.post(`/api/sessions/${s}/node-maintenance`, { [nid]: { dv_checked: true } });
+    await A.post(`/api/sessions/${s}/node-tracker`, { [nid]: { completed: false, notes: 'started' } });
     await A.plainFull();
-    await A.post(`/api/sessions/${s}/node-maintenance`, { 101: { dv_checked: true, os_checked: true } });
-    await A.post(`/api/sessions/${s}/node-tracker`, { 101: { completed: true, notes: 'done' } });
+    await A.post(`/api/sessions/${s}/node-maintenance`, { [nid]: { dv_checked: true, os_checked: true } });
+    await A.post(`/api/sessions/${s}/node-tracker`, { [nid]: { completed: true, notes: 'done' } });
     await A.plainFull();
     await A.plainFull();
     await B.plainFull();
