@@ -1,3 +1,14 @@
+function escapeHtml(value) {
+    // SEC-08: escape user/synced text before inserting it with innerHTML
+    if (value === null || value === undefined) return '';
+    return String(value)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
 /**
  * PM.Nodes Module - Node Management
  * 
@@ -193,11 +204,11 @@
             row.dataset.nodeId = controller.id;
             row.className = maintenance.completed ? 'node-completed' : '';
             row.innerHTML = `
-                <td class="px-3 py-2 text-sm font-medium text-gray-900">${controller.node_name}</td>
+                <td class="px-3 py-2 text-sm font-medium text-gray-900">${escapeHtml(controller.node_name)}</td>
                 <td class="px-3 py-2 text-sm text-gray-600">
                     <span class="badge badge-${controllerType.toLowerCase()}">${controllerType}</span>
                 </td>
-                <td class="px-3 py-2 text-sm text-gray-600">${controller.serial || ''}</td>
+                <td class="px-3 py-2 text-sm text-gray-600">${escapeHtml(controller.serial || '')}</td>
                 <td class="px-3 py-2 text-center performance-column">
                     ${performanceUI}
                 </td>
@@ -262,9 +273,9 @@
             row.dataset.nodeId = computer.id;
             row.className = maintenance.completed ? 'node-completed' : '';
             row.innerHTML = `
-                <td class="px-3 py-2 text-sm font-medium text-gray-900">${computer.node_name}</td>
-                <td class="px-3 py-2 text-sm text-gray-600">${computer.node_type || ''}</td>
-                <td class="px-3 py-2 text-sm text-gray-600">${computer.model || ''}</td>
+                <td class="px-3 py-2 text-sm font-medium text-gray-900">${escapeHtml(computer.node_name)}</td>
+                <td class="px-3 py-2 text-sm text-gray-600">${escapeHtml(computer.node_type || '')}</td>
+                <td class="px-3 py-2 text-sm text-gray-600">${escapeHtml(computer.model || '')}</td>
                 <td class="px-3 py-2 text-center">
                     <input type="checkbox" 
                            class="node-checkbox" 
@@ -322,9 +333,9 @@
             row.dataset.nodeId = switchNode.id;
             row.className = maintenance.completed ? 'node-completed' : '';
             row.innerHTML = `
-                <td class="px-3 py-2 text-sm font-medium text-gray-900">${switchNode.node_name}</td>
+                <td class="px-3 py-2 text-sm font-medium text-gray-900">${escapeHtml(switchNode.node_name)}</td>
                 <td class="px-3 py-2 text-sm text-gray-600">${switchNode.node_type || switchNode.description || ''}</td>
-                <td class="px-3 py-2 text-sm text-gray-600">${switchNode.firmware || 'N/A'}</td>
+                <td class="px-3 py-2 text-sm text-gray-600">${escapeHtml(switchNode.firmware || 'N/A')}</td>
                 <td class="px-3 py-2 text-center">
                     <input type="checkbox" 
                            class="node-checkbox" 

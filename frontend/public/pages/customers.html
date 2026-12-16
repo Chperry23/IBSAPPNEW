@@ -246,6 +246,17 @@
     <div id="message" class="message"></div>
 
     <script>
+        function escapeHtml(value) {
+            // SEC-08: escape user/synced text before inserting it with innerHTML
+            if (value === null || value === undefined) return '';
+            return String(value)
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
+
         let customers = [];
         let currentEditingCustomer = null;
         
@@ -339,25 +350,25 @@
                 customerCard.onclick = () => viewCustomerDetail(customer.id);
                 customerCard.innerHTML = `
                     <div class="card-header">
-                        <h3 class="text-lg font-semibold text-gray-900">${customer.name}</h3>
+                        <h3 class="text-lg font-semibold text-gray-900">${escapeHtml(customer.name)}</h3>
                     </div>
                     <div class="card-body">
                         <div class="mb-4">
                             <p class="text-sm text-gray-600 mb-1">
-                                <strong>Location:</strong> ${customer.location || 'Not specified'}
+                                <strong>Location:</strong> ${escapeHtml(customer.location || 'Not specified')}
                             </p>
                             <p class="text-sm text-gray-600">
-                                <strong>Contact:</strong> ${customer.contact_info || 'Not specified'}
+                                <strong>Contact:</strong> ${escapeHtml(customer.contact_info || 'Not specified')}
                             </p>
                         </div>
                         
                         <div class="grid grid-cols-2 gap-4 mb-4">
                             <div class="text-center">
-                                <div class="text-2xl font-bold text-blue-600">${customer.session_count || 0}</div>
+                                <div class="text-2xl font-bold text-blue-600">${escapeHtml(customer.session_count || 0)}</div>
                                 <div class="text-xs text-gray-500">Total Sessions</div>
                             </div>
                             <div class="text-center">
-                                <div class="text-2xl font-bold text-green-600">${customer.active_sessions || 0}</div>
+                                <div class="text-2xl font-bold text-green-600">${escapeHtml(customer.active_sessions || 0)}</div>
                                 <div class="text-xs text-gray-500">Active Sessions</div>
                             </div>
                         </div>

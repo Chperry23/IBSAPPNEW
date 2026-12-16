@@ -1,5 +1,6 @@
 import { useState } from 'react';
-import { useAuth } from '../contexts/AuthContext';
+import { Navigate, useSearchParams } from 'react-router-dom';
+import { safeNextPath, useAuth } from '../contexts/useAuth';
 
 export default function Login() {
   const [isLogin, setIsLogin] = useState(true);
@@ -11,7 +12,10 @@ export default function Login() {
   });
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
-  const { login, register } = useAuth();
+  const { user, loading: authLoading, login, register } = useAuth();
+  const [searchParams] = useSearchParams();
+  const next = searchParams.get('next');
+  const expired = searchParams.get('expired') === '1';
 
   const handleChange = (e) => {
     setFormData({
@@ -42,18 +46,22 @@ export default function Login() {
 
     try {
       const result = isLogin
-        ? await login(formData.username, formData.password)
-        : await register(formData);
+        ? await login(formData.username, formData.password, next)
+        : await register(formData, next);
 
       if (!result.success) {
         setError(result.error || 'An error occurred');
       }
     } catch (err) {
-      setError('Network error. Please try again.');
+      setError(err?.message || 'Network error. Please try again.');
     } finally {
       setLoading(false);
     }
   };
+
+  if (!authLoading && user) {
+    return <Navigate to={safeNextPath(next)} replace />;
+  }
 
   return (
     <div className="min-h-screen flex items-center justify-center bg-gradient-to-br from-gray-900 via-blue-900 to-gray-900 py-12 px-4 sm:px-6 lg:px-8">
@@ -68,6 +76,13 @@ export default function Login() {
               {isLogin ? 'Preventative Maintenance Documentation' : 'Create Your Account'}
             </p>
           </div>
+
+          {expired && !error && (
+            <div className="mb-4 bg-yellow-900/50 border border-yellow-500 text-yellow-200 px-4 py-3 rounded-lg">
+              Your session has expired (for example the app was restarted). Please log in again to continue
+              where you left off.
+            </div>
+          )}
 
           {/* Error Message */}
           {error && (
@@ -159,6 +174,7 @@ export default function Login() {
             <p className="text-sm text-gray-400">
               {isLogin ? "Don't have an account? " : 'Already have an account? '}
               <button
+                type="button"
                 onClick={() => {
                   setIsLogin(!isLogin);
                   setError('');

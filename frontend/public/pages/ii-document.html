@@ -453,6 +453,17 @@
     <div id="message" class="message"></div>
 
     <script>
+        function escapeHtml(value) {
+            // SEC-08: escape user/synced text before inserting it with innerHTML
+            if (value === null || value === undefined) return '';
+            return String(value)
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
+
         let currentDocumentId = null;
         let documentData = null;
         let sessionData = null;
@@ -523,7 +534,7 @@
                 // Update page title and info
                 document.getElementById('document-title').textContent = `I&I Document: ${documentData.document_name}`;
                 document.getElementById('session-info').innerHTML = 
-                    `Customer: ${sessionData.customer_name} | Session: ${sessionData.session_name}`;
+                    `Customer: ${escapeHtml(sessionData.customer_name)} | Session: ${escapeHtml(sessionData.session_name)}`;
                 
                 // Setup customer navigation
                 if (sessionData.customer_id && sessionData.customer_name) {

@@ -1,7 +1,9 @@
-import { useState, useEffect } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import Layout from '../components/Layout';
-import api from '../services/api';
+import FlashMessage from '../components/FlashMessage';
+import api, { errorMessage } from '../services/api';
+import useFlash from '../hooks/useFlash';
 import soundSystem from '../utils/sounds';
 
 export default function Sessions() {
@@ -16,36 +18,36 @@ export default function Sessions() {
   const [showDuplicateModal, setShowDuplicateModal] = useState(false);
   const [showEditModal, setShowEditModal] = useState(false);
   const [selectedSession, setSelectedSession] = useState(null);
-  const [message, setMessage] = useState(null);
+  const [message, showMessage, dismissMessage] = useFlash();
+
+  const loadData = useCallback(
+    () =>
+      Promise.all([api.getSessions(), api.getCustomers()]).then(
+        ([sessionsData, customersData]) => {
+          setSessions(Array.isArray(sessionsData) ? sessionsData : []);
+          setCustomers(Array.isArray(customersData) ? customersData : []);
+          setLoading(false);
+        },
+        (error) => {
+          showMessage(`Error loading data: ${errorMessage(error)}`, 'error');
+          setLoading(false);
+        }
+      ),
+    [showMessage]
+  );
 
   useEffect(() => {
     loadData();
-    // Check if we should open new session modal
-    if (searchParams.get('action') === 'new') {
-      setShowNewModal(true);
-    }
-  }, [searchParams]);
+  }, [loadData]);
 
-  const loadData = async () => {
-    try {
-      const [sessionsData, customersData] = await Promise.all([
-        api.getSessions(),
-        api.getCustomers(),
-      ]);
-      setSessions(sessionsData);
-      setCustomers(customersData);
-    } catch (error) {
-      console.error('Error loading data:', error);
-      showMessage('Error loading data', 'error');
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const showMessage = (text, type = 'info') => {
-    setMessage({ text, type });
-    setTimeout(() => setMessage(null), 5000);
-  };
+  // Open the "new session" modal when linked with ?action=new (adjusting
+  // state while rendering, as recommended over an effect).
+  const action = searchParams.get('action');
+  const [handledAction, setHandledAction] = useState(null);
+  if (action !== handledAction) {
+    setHandledAction(action);
+    if (action === 'new') setShowNewModal(true);
+  }
 
   const handleCreateSession = async (e) => {
     e.preventDefault();
@@ -66,7 +68,7 @@ export default function Sessions() {
       }
     } catch (error) {
       soundSystem.playError();
-      showMessage('Error creating session', 'error');
+      showMessage(`Error creating session: ${errorMessage(error)}`, 'error');
     }
   };
 
@@ -85,7 +87,7 @@ export default function Sessions() {
         showMessage(result.error || 'Error deleting session', 'error');
       }
     } catch (error) {
-      showMessage('Error deleting session', 'error');
+      showMessage(`Error deleting session: ${errorMessage(error)}`, 'error');
     }
   };
 
@@ -104,7 +106,7 @@ export default function Sessions() {
         showMessage(result.error || 'Error completing session', 'error');
       }
     } catch (error) {
-      showMessage('Error completing session', 'error');
+      showMessage(`Error completing session: ${errorMessage(error)}`, 'error');
     }
   };
 
@@ -127,7 +129,7 @@ export default function Sessions() {
       }
     } catch (error) {
       soundSystem.playError();
-      showMessage('Error duplicating session', 'error');
+      showMessage(`Error duplicating session: ${errorMessage(error)}`, 'error');
     }
   };
 
@@ -150,7 +152,7 @@ export default function Sessions() {
       }
     } catch (error) {
       soundSystem.playError();
-      showMessage('Error updating session', 'error');
+      showMessage(`Error updating session: ${errorMessage(error)}`, 'error');
     }
   };
 
@@ -164,8 +166,8 @@ export default function Sessions() {
 
   const filteredSessions = sessions.filter((session) => {
     const matchesSearch =
-      session.session_name.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      session.customer_name.toLowerCase().includes(searchTerm.toLowerCase());
+      String(session.session_name || '').toLowerCase().includes(searchTerm.toLowerCase()) ||
+      String(session.customer_name || '').toLowerCase().includes(searchTerm.toLowerCase());
     const matchesStatus = !statusFilter || (session.status || 'active') === statusFilter;
     const matchesCustomer =
       !customerFilter || session.customer_id.toString() === customerFilter;
@@ -198,20 +200,7 @@ export default function Sessions() {
         </button>
       </div>
 
-      {/* Message */}
-      {message && (
-        <div
-          className={`mb-6 px-4 py-3 rounded-lg ${
-            message.type === 'success'
-              ? 'bg-green-900/50 text-green-200 border border-green-500'
-              : message.type === 'error'
-              ? 'bg-red-900/50 text-red-200 border border-red-500'
-              : 'bg-blue-900/50 text-blue-200 border border-blue-500'
-          }`}
-        >
-          {message.text}
-        </div>
-      )}
+      <FlashMessage message={message} onDismiss={dismissMessage} />
 
       {/* Filters */}
       <div className="card mb-6">

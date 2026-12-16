@@ -1,213 +1,163 @@
-import { useState, useEffect } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import api, { errorMessage } from '../services/api';
+import useFlash from '../hooks/useFlash';
+import useUnsavedChangesGuard from '../hooks/useUnsavedChangesGuard';
 import soundSystem from '../utils/sounds';
+import FlashMessage from './FlashMessage';
+
+const TEXT_SAVE_DELAY_MS = 800;
 
 export default function NodeMaintenance({ sessionId, customerId, isCompleted }) {
   const [nodes, setNodes] = useState([]);
-  const [maintenanceData, setMaintenanceData] = useState({});
-  const [loading, setLoading] = useState(true);
-  const [message, setMessage] = useState(null);
+  const [maintenanceData, setMaintenanceState] = useState({});
+  const maintRef = useRef({});
+  const [loadState, setLoadState] = useState('loading');
+  const loadedRef = useRef(false);
+  const [message, showMessage, dismissMessage] = useFlash(3000);
   const [searchTerm, setSearchTerm] = useState('');
-  const [saving, setSaving] = useState(false);
-  const [saveTimeout, setSaveTimeout] = useState(null);
+  const [saveState, setSaveState] = useState({ status: 'idle', error: null });
+  const [pendingCount, setPendingCount] = useState(0);
+
+  // Save queue (UI-21/22): only changed nodes are sent, always with their
+  // latest values, one request at a time.
+  const pendingNodesRef = useRef(new Set());
+  const saveLoopRef = useRef(null);
+  const timerRef = useRef(null);
+
+  const loadData = useCallback(async () => {
+    loadedRef.current = false;
+    try {
+      const [nodesData, maintenance] = await Promise.all([
+        api.getNodes(customerId, sessionId),
+        api.getNodeMaintenance(sessionId),
+      ]);
+      const nodesArray = Array.isArray(nodesData) ? nodesData : [];
+      // Filter out partner controllers
+      setNodes(nodesArray.filter((n) => !String(n.node_name || '').endsWith('-partner')));
+
+      let mapped = {};
+      if (Array.isArray(maintenance)) {
+        maintenance.forEach((item) => {
+          mapped[item.node_id] = item;
+        });
+      } else if (maintenance && typeof maintenance === 'object') {
+        mapped = maintenance;
+      }
+      maintRef.current = mapped;
+      setMaintenanceState(mapped);
+      loadedRef.current = true;
+      setLoadState('loaded');
+    } catch (error) {
+      setLoadState('error');
+      showMessage(`Could not load equipment checklist: ${errorMessage(error)}`, 'error');
+    }
+  }, [customerId, sessionId, showMessage]);
 
   useEffect(() => {
     loadData();
-  }, [sessionId, customerId]);
+  }, [loadData]);
 
-  const loadData = async () => {
-    try {
-      // Load nodes
-      const nodesResponse = await fetch(`/api/customers/${customerId}/nodes?sessionId=${sessionId}`);
-      if (nodesResponse.ok) {
-        const nodesData = await nodesResponse.json();
-        console.log('Nodes data received:', nodesData);
-        // Ensure it's an array
-        const nodesArray = Array.isArray(nodesData) ? nodesData : [];
-        // Filter out partner controllers
-        const filtered = nodesArray.filter((n) => !n.node_name?.endsWith('-partner'));
-        setNodes(filtered);
-      }
-
-      // Load maintenance data
-      const maintenanceResponse = await fetch(`/api/sessions/${sessionId}/node-maintenance`);
-      if (maintenanceResponse.ok) {
-        const data = await maintenanceResponse.json();
-        console.log('Maintenance data received:', data);
-        
-        // Check if it's already an object (expected format) or needs conversion
-        if (typeof data === 'object' && !Array.isArray(data)) {
-          // Already in {nodeId: {data}} format
-          setMaintenanceData(data);
-        } else if (Array.isArray(data)) {
-          // Convert array to object format
-          const mapped = {};
-          data.forEach((item) => {
-            mapped[item.node_id] = item;
+  const flush = useCallback(() => {
+    clearTimeout(timerRef.current);
+    timerRef.current = null;
+    if (saveLoopRef.current) return saveLoopRef.current;
+    if (pendingNodesRef.current.size === 0) return Promise.resolve();
+    const loop = (async () => {
+      setSaveState({ status: 'saving', error: null });
+      try {
+        while (pendingNodesRef.current.size > 0) {
+          const ids = [...pendingNodesRef.current];
+          pendingNodesRef.current.clear();
+          const partial = {};
+          ids.forEach((nodeId) => {
+            partial[nodeId] = maintRef.current[nodeId] || {};
           });
-          setMaintenanceData(mapped);
-        } else {
-          console.warn('Unexpected maintenance data format:', data);
-          setMaintenanceData({});
+          try {
+            await api.saveNodeMaintenance(sessionId, partial);
+          } catch (error) {
+            ids.forEach((nodeId) => pendingNodesRef.current.add(nodeId));
+            throw error;
+          }
         }
+        setSaveState({ status: 'idle', error: null });
+      } catch (error) {
+        setSaveState({ status: 'error', error: errorMessage(error, 'Save failed') });
+        showMessage(`Equipment checklist not saved: ${errorMessage(error)}`, 'error');
+        throw error;
+      } finally {
+        saveLoopRef.current = null;
+        setPendingCount(pendingNodesRef.current.size);
       }
-    } catch (error) {
-      console.error('Error loading:', error);
-    } finally {
-      setLoading(false);
-    }
-  };
+    })();
+    saveLoopRef.current = loop;
+    return loop;
+  }, [sessionId, showMessage]);
 
-  const showMessage = (text, type = 'info') => {
-    setMessage({ text, type });
-    setTimeout(() => setMessage(null), 3000);
-  };
-
-  const autoSave = async (nodeId, field, value, debounce = false) => {
-    if (isCompleted) return;
-
-    // Update local state immediately
-    const updatedNodeData = { ...maintenanceData[nodeId], [field]: value };
-    const allMaintenanceData = {
-      ...maintenanceData,
-      [nodeId]: updatedNodeData,
-    };
-    setMaintenanceData(allMaintenanceData);
-
-    // If debounce (for text inputs), wait before saving
-    if (debounce) {
-      if (saveTimeout) clearTimeout(saveTimeout);
-      
-      const timeout = setTimeout(async () => {
-        await performSave(allMaintenanceData, nodeId, field, value);
-      }, 1000); // Wait 1 second after user stops typing
-      
-      setSaveTimeout(timeout);
-      return;
-    }
-
-    // For checkboxes, save immediately
-    await performSave(allMaintenanceData, nodeId, field, value);
-  };
-
-  const performSave = async (dataToSave, nodeId, field, value) => {
-    setSaving(true);
-    try {
-      const response = await fetch(`/api/sessions/${sessionId}/node-maintenance`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        body: JSON.stringify(dataToSave),
+  /** Apply `patch` to the given nodes and queue them for saving. */
+  const updateNodes = useCallback(
+    (nodeIds, patch, { debounce = false } = {}) => {
+      if (isCompleted || !loadedRef.current) return Promise.resolve();
+      const next = { ...maintRef.current };
+      nodeIds.forEach((nodeId) => {
+        next[nodeId] = { ...(next[nodeId] || {}), ...patch };
+        pendingNodesRef.current.add(String(nodeId));
       });
-
-      if (response.ok) {
-        console.log('✅ Auto-saved node:', nodeId, field, value);
-      } else if (response.status === 401) {
-        showMessage('Session expired. Please refresh and login again.', 'error');
-      } else {
-        const errorText = await response.text();
-        console.error('Save failed:', response.status, errorText);
+      maintRef.current = next;
+      setMaintenanceState(next);
+      setPendingCount(pendingNodesRef.current.size);
+      if (debounce) {
+        clearTimeout(timerRef.current);
+        timerRef.current = setTimeout(() => {
+          flush().catch((error) => console.error('Node maintenance save failed:', error));
+        }, TEXT_SAVE_DELAY_MS);
+        return Promise.resolve();
       }
-    } catch (error) {
-      console.error('Auto-save error:', error);
-    } finally {
-      setSaving(false);
-    }
+      return flush();
+    },
+    [isCompleted, flush]
+  );
+
+  const autoSave = (nodeId, field, value) => {
+    updateNodes([nodeId], { [field]: value }).catch((error) => console.error('Node maintenance save failed:', error));
   };
 
-  // Bulk action functions
-  const bulkCheckControllers = async (field) => {
-    if (isCompleted) return;
-    
-    // Create completely new object to force re-render
-    const updatedData = {};
-    // Copy all existing data
-    Object.keys(maintenanceData).forEach(key => {
-      updatedData[key] = { ...maintenanceData[key] };
-    });
-    
-    // Update all filtered controllers
-    for (const controller of filteredControllers) {
-      if (!updatedData[controller.id]) {
-        updatedData[controller.id] = {};
+  // Flush pending text edits when the tab is switched (component unmounts).
+  const flushRef = useRef(flush);
+  useEffect(() => {
+    flushRef.current = flush;
+  }, [flush]);
+  useEffect(
+    () => () => {
+      if (pendingNodesRef.current.size > 0) {
+        flushRef.current().catch((error) => console.error('Node maintenance save on leave failed:', error));
       }
-      updatedData[controller.id][field] = true;
-    }
-    
-    // Force state update
-    setMaintenanceData(updatedData);
-    
-    // Save ALL maintenance data to backend (backend expects complete data)
-    console.log('💾 Saving bulk action:', field, 'for', filteredControllers.length, 'controllers');
+    },
+    []
+  );
+
+  const hasPendingWork = pendingCount > 0 || saveState.status === 'saving';
+  useUnsavedChangesGuard(hasPendingWork && !isCompleted, {
+    message: 'Some equipment checklist changes could not be saved. Leave anyway?',
+    flush,
+  });
+
+  const bulkSet = async (items, field, label) => {
+    if (isCompleted || items.length === 0) return;
     try {
-      const response = await fetch(`/api/sessions/${sessionId}/node-maintenance`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        body: JSON.stringify(updatedData), // Send ALL maintenance data
-      });
-      
-      if (response.ok) {
-        console.log('✅ Bulk save successful!');
-      } else {
-        const errorText = await response.text();
-        console.error('Bulk save failed:', response.status, errorText);
-        showMessage('Save failed. Check console for details.', 'error');
-      }
-    } catch (err) {
-      console.error('Bulk save error:', err);
-      showMessage('Save failed. Check console for details.', 'error');
+      await updateNodes(
+        items.map((n) => n.id),
+        { [field]: true }
+      );
+      soundSystem.playSuccess();
+      showMessage(`All ${label} ${field.replace(/_/g, ' ')} checked!`, 'success');
+    } catch {
+      soundSystem.playError();
+      // error message already shown by flush()
     }
-    
-    soundSystem.playSuccess();
-    showMessage(`All controllers ${field.replace(/_/g, ' ')} checked!`, 'success');
   };
 
-  const bulkCheckComputers = async (field) => {
-    if (isCompleted) return;
-    
-    // Create completely new object to force re-render
-    const updatedData = {};
-    // Copy all existing data
-    Object.keys(maintenanceData).forEach(key => {
-      updatedData[key] = { ...maintenanceData[key] };
-    });
-    
-    // Update all filtered computers
-    for (const computer of filteredComputers) {
-      if (!updatedData[computer.id]) {
-        updatedData[computer.id] = {};
-      }
-      updatedData[computer.id][field] = true;
-    }
-    
-    // Force state update
-    setMaintenanceData(updatedData);
-    
-    // Save ALL maintenance data to backend (backend expects complete data)
-    console.log('💾 Saving bulk action:', field, 'for', filteredComputers.length, 'computers');
-    try {
-      const response = await fetch(`/api/sessions/${sessionId}/node-maintenance`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        body: JSON.stringify(updatedData), // Send ALL maintenance data
-      });
-      
-      if (response.ok) {
-        console.log('✅ Bulk save successful!');
-      } else {
-        const errorText = await response.text();
-        console.error('Bulk save failed:', response.status, errorText);
-        showMessage('Save failed. Check console for details.', 'error');
-      }
-    } catch (err) {
-      console.error('Bulk save error:', err);
-      showMessage('Save failed. Check console for details.', 'error');
-    }
-    
-    soundSystem.playSuccess();
-    showMessage(`All computers ${field.replace(/_/g, ' ')} checked!`, 'success');
-  };
+  const bulkCheckControllers = (field) => bulkSet(filteredControllers, field, 'controllers');
+  const bulkCheckComputers = (field) => bulkSet(filteredComputers, field, 'computers');
 
   const getControllerType = (node) => {
     const model = (node.model || '').toLowerCase();
@@ -230,19 +180,30 @@ export default function NodeMaintenance({ sessionId, customerId, isCompleted }) 
   const switches = nodes.filter((n) => n.node_type === 'Smart Network Devices');
 
   const filteredControllers = controllers.filter((c) =>
-    c.node_name.toLowerCase().includes(searchTerm.toLowerCase())
+    String(c.node_name || '').toLowerCase().includes(searchTerm.toLowerCase())
   );
   const filteredComputers = computers.filter((c) =>
-    c.node_name.toLowerCase().includes(searchTerm.toLowerCase())
+    String(c.node_name || '').toLowerCase().includes(searchTerm.toLowerCase())
   );
   const filteredSwitches = switches.filter((s) =>
-    s.node_name.toLowerCase().includes(searchTerm.toLowerCase())
+    String(s.node_name || '').toLowerCase().includes(searchTerm.toLowerCase())
   );
 
-  if (loading) {
+  if (loadState === 'loading') {
     return (
       <div className="flex items-center justify-center h-64">
         <div className="spinner h-12 w-12"></div>
+      </div>
+    );
+  }
+
+  if (loadState === 'error') {
+    return (
+      <div className="space-y-4">
+        <FlashMessage message={message} onDismiss={dismissMessage} className="" />
+        <button type="button" className="btn btn-primary" onClick={loadData}>
+          Retry
+        </button>
       </div>
     );
   }
@@ -253,22 +214,19 @@ export default function NodeMaintenance({ sessionId, customerId, isCompleted }) 
       <div className="flex justify-between items-center">
         <div>
           <h3 className="text-2xl font-bold text-gray-100">🖥️ Equipment Maintenance Checklist</h3>
-          <p className="text-sm text-gray-400 mt-1">
-            {saving && '💾 Auto-saving...'}
+          <p className="text-sm mt-1" data-testid="node-maint-save-state">
+            {saveState.status === 'saving' ? (
+              <span className="text-blue-300">💾 Saving…</span>
+            ) : saveState.status === 'error' ? (
+              <span className="text-red-300">❌ Not saved: {saveState.error}</span>
+            ) : pendingCount > 0 ? (
+              <span className="text-yellow-300">✏️ Unsaved changes</span>
+            ) : null}
           </p>
         </div>
       </div>
 
-      {/* Message */}
-      {message && (
-        <div className={`px-4 py-3 rounded-lg ${
-            message.type === 'success' ? 'bg-green-900/50 text-green-200 border border-green-500' :
-            message.type === 'error' ? 'bg-red-900/50 text-red-200 border border-red-500' :
-            'bg-blue-900/50 text-blue-200 border border-blue-500'
-          }`}>
-          {message.text}
-        </div>
-      )}
+      <FlashMessage message={message} onDismiss={dismissMessage} className="" />
 
       {/* Search */}
       <div className="card">
@@ -372,16 +330,12 @@ export default function NodeMaintenance({ sessionId, customerId, isCompleted }) 
                                 type="number"
                                 min={typeInfo.min}
                                 max={typeInfo.max}
-                                value={maint.performance_value || ''}
+                                value={maint.performance_value ?? ''}
                                 onChange={(e) => {
-                                  const val = parseInt(e.target.value);
-                                  // Update state immediately
-                                  const updated = { ...maintenanceData };
-                                  if (!updated[controller.id]) updated[controller.id] = {};
-                                  updated[controller.id].performance_value = val;
-                                  setMaintenanceData(updated);
+                                  const val = e.target.value === '' ? null : parseInt(e.target.value, 10);
+                                  updateNodes([controller.id], { performance_value: Number.isNaN(val) ? null : val }, { debounce: true });
                                 }}
-                                onBlur={(e) => autoSave(controller.id, 'performance_value', parseInt(e.target.value))}
+                                onBlur={() => flush().catch(() => {})}
                                 disabled={isCompleted}
                                 className="w-16 px-2 py-1 text-center bg-gray-700 border border-gray-600 rounded text-gray-200 text-sm"
                                 placeholder={`${typeInfo.min}-${typeInfo.max}`}
@@ -579,28 +533,14 @@ export default function NodeMaintenance({ sessionId, customerId, isCompleted }) 
                 <h4 className="text-lg font-semibold text-gray-100">🔌 Network Switches</h4>
                 <div className="flex gap-2">
                   <button
-                    onClick={async () => {
-                      if (isCompleted) return;
-                      for (const switchNode of filteredSwitches) {
-                        await autoSave(switchNode.id, 'firmware_updated_checked', true);
-                      }
-                      soundSystem.playSuccess();
-                      showMessage('All switches firmware checked!', 'success');
-                    }}
+                    onClick={() => bulkSet(filteredSwitches, 'firmware_updated_checked', 'switches')}
                     disabled={isCompleted}
                     className="btn btn-secondary btn-sm text-xs"
                   >
                     All Firmware
                   </button>
                   <button
-                    onClick={async () => {
-                      if (isCompleted) return;
-                      for (const switchNode of filteredSwitches) {
-                        await autoSave(switchNode.id, 'completed', true);
-                      }
-                      soundSystem.playSuccess();
-                      showMessage('All switches marked done!', 'success');
-                    }}
+                    onClick={() => bulkSet(filteredSwitches, 'completed', 'switches')}
                     disabled={isCompleted}
                     className="btn btn-success btn-sm text-xs"
                   >

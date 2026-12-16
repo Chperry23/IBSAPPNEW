@@ -1,192 +1,240 @@
-import { useState, useEffect } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useParams, Link, useNavigate } from 'react-router-dom';
 import Layout from '../components/Layout';
-import api from '../services/api';
+import FlashMessage from '../components/FlashMessage';
+import api, { errorMessage } from '../services/api';
+import useFlash from '../hooks/useFlash';
 import soundSystem from '../utils/sounds';
+import { parseNodeCSV } from '../utils/csv';
+import { isRedundant } from '../utils/nodes';
 
 export default function Nodes() {
   const { customerId } = useParams();
   const navigate = useNavigate();
   const [customer, setCustomer] = useState(null);
   const [nodes, setNodes] = useState([]);
-  const [loading, setLoading] = useState(true);
+  const [loadState, setLoadState] = useState('loading');
+  const [loadError, setLoadError] = useState(null);
   const [showNewNodeModal, setShowNewNodeModal] = useState(false);
   const [showBulkImportModal, setShowBulkImportModal] = useState(false);
-  const [message, setMessage] = useState(null);
+  const [message, showMessage, dismissMessage] = useFlash();
   const [searchTerm, setSearchTerm] = useState('');
   const [filterType, setFilterType] = useState('');
+  const [importing, setImporting] = useState(false);
 
-  useEffect(() => {
-    loadNodesData();
-  }, [customerId]);
-
-  const loadNodesData = async () => {
+  const loadNodesData = useCallback(async () => {
     try {
       const [customerData, nodesData] = await Promise.all([
         api.getCustomer(customerId),
         api.getNodes(customerId),
       ]);
       setCustomer(customerData);
-      setNodes(nodesData);
+      setNodes(Array.isArray(nodesData) ? nodesData : []);
+      setLoadState('loaded');
     } catch (error) {
-      console.error('Error loading nodes:', error);
-      showMessage('Error loading nodes data', 'error');
-    } finally {
-      setLoading(false);
+      if (error.status === 404) {
+        setLoadState('notfound');
+      } else {
+        setLoadError(errorMessage(error, 'Error loading nodes data'));
+        setLoadState('error');
+      }
     }
-  };
+  }, [customerId]);
 
-  const showMessage = (text, type = 'info') => {
-    setMessage({ text, type });
-    setTimeout(() => setMessage(null), 5000);
-  };
+  useEffect(() => {
+    loadNodesData();
+  }, [loadNodesData]);
 
   const handleCreateNode = async (e) => {
     e.preventDefault();
-    const formData = new FormData(e.target);
-    const data = Object.fromEntries(formData);
+    const form = e.target;
+    const fields = Object.fromEntries(new FormData(form));
+    const data = {
+      node_name: fields.node_name,
+      node_type: fields.node_type,
+      description: fields.description || '',
+      redundant: fields.redundant ? 'Yes' : 'No',
+    };
 
     try {
-      const result = await api.createNode(customerId, data);
-      if (result.success) {
-        soundSystem.playSuccess();
-        setShowNewNodeModal(false);
-        loadNodesData();
-        showMessage('Node created successfully', 'success');
-        e.target.reset();
-      } else {
-        soundSystem.playError();
-        showMessage(result.error || 'Error creating node', 'error');
-      }
+      await api.createNode(customerId, data);
+      soundSystem.playSuccess();
+      setShowNewNodeModal(false);
+      loadNodesData();
+      showMessage('Node created successfully', 'success');
+      form.reset();
     } catch (error) {
       soundSystem.playError();
-      showMessage('Error creating node', 'error');
+      showMessage(`Error creating node: ${errorMessage(error)}`, 'error');
     }
   };
+
+  const readFileText = (file) =>
+    new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = (event) => resolve(event.target.result);
+      reader.onerror = () => reject(new Error('Could not read the selected file'));
+      reader.readAsText(file);
+    });
 
   const handleBulkImport = async (e) => {
     e.preventDefault();
-    
-    // Get file or text input
-    const fileInput = e.target.csv_file.files[0];
+    const file = e.target.csv_file.files[0];
     const textInput = e.target.csv_data.value;
-    
-    let csvText = '';
-    
-    if (fileInput) {
-      // Read file
-      const reader = new FileReader();
-      reader.onload = async (event) => {
-        csvText = event.target.result;
-        await processCSVImport(csvText);
-      };
-      reader.readAsText(fileInput);
+
+    let csvText;
+    try {
+      if (file) csvText = await readFileText(file);
+      else if (textInput.trim()) csvText = textInput;
+      else {
+        showMessage('Please select a file or paste CSV data', 'error');
+        return;
+      }
+    } catch (error) {
+      showMessage(errorMessage(error), 'error');
       return;
-    } else if (textInput) {
-      csvText = textInput;
-      await processCSVImport(csvText);
-    } else {
-      showMessage('Please select a file or paste CSV data', 'error');
     }
+    await processCSVImport(csvText, file ? file.name : null);
   };
 
-  const processCSVImport = async (csvText) => {
+  const processCSVImport = async (csvText, filename) => {
+    let parsed;
     try {
-      const lines = csvText.split('\n').filter(line => line.trim());
-      
-      if (lines.length < 2) {
-        showMessage('CSV must have header and at least one row', 'error');
-        return;
-      }
+      parsed = parseNodeCSV(csvText);
+    } catch (error) {
+      soundSystem.playError();
+      showMessage(`Error parsing CSV: ${errorMessage(error)}`, 'error');
+      return;
+    }
+    const { nodes: parsedNodes, skipped } = parsed;
+    if (parsedNodes.length === 0) {
+      showMessage('No valid nodes found in CSV (each row needs "Node Name" and "Type")', 'error');
+      return;
+    }
 
-      // Parse header
-      const headers = lines[0].split(',').map(h => h.trim());
-      
-      // Parse nodes
-      const nodes = [];
-      for (let i = 1; i < lines.length; i++) {
-        const values = lines[i].split(',');
-        if (values.length < headers.length) continue;
-        
-        const node = {
-          node_name: values[0]?.trim(),
-          node_type: values[1]?.trim(),
-          model: values[2]?.trim() || '',
-          description: values[3]?.trim() || '',
-          serial: values[4]?.trim() || '',
-          firmware: values[5]?.trim() || '',
-          version: values[6]?.trim() || '',
-          status: values[7]?.trim() || '',
-          is_redundant: values[8]?.trim().toLowerCase() === 'yes',
-          os_name: values[9]?.trim() || '',
-          os_service_pack: values[10]?.trim() || '',
-          bios_version: values[11]?.trim() || '',
-          oem_type_description: values[12]?.trim() || '',
-        };
-        
-        if (node.node_name) {
-          nodes.push(node);
-        }
-      }
+    const byType = {};
+    parsedNodes.forEach((n) => {
+      byType[n.node_type] = (byType[n.node_type] || 0) + 1;
+    });
+    const summary = Object.entries(byType)
+      .map(([type, count]) => `  ${type}: ${count}`)
+      .join('\n');
+    const redundantCount = parsedNodes.filter((n) => isRedundant(n)).length;
+    if (
+      !window.confirm(
+        `Import ${parsedNodes.length} nodes${skipped ? ` (${skipped} rows skipped)` : ''}?\n\n${summary}\n\n` +
+          `${redundantCount} marked redundant. Existing nodes with the same name are updated.`
+      )
+    ) {
+      return;
+    }
 
-      if (nodes.length === 0) {
-        showMessage('No valid nodes found in CSV', 'error');
-        return;
-      }
-
-      showMessage(`Importing ${nodes.length} nodes...`, 'info');
-      
-      const result = await api.bulkImportNodes(customerId, nodes);
-      
-      if (result.success) {
-        soundSystem.playSuccess();
-        setShowBulkImportModal(false);
-        loadNodesData();
-        showMessage(`Successfully imported ${result.imported || nodes.length} nodes`, 'success');
+    setImporting(true);
+    showMessage(`Importing ${parsedNodes.length} nodes...`, 'info', { persist: true });
+    try {
+      const result = await api.bulkImportNodes(customerId, parsedNodes, { filename });
+      soundSystem.playSuccess();
+      setShowBulkImportModal(false);
+      loadNodesData();
+      const imported = result?.imported ?? result?.importedCount;
+      const updated = result?.updated ?? result?.updatedCount;
+      const extra = imported != null || updated != null ? ` (${imported ?? 0} new, ${updated ?? 0} updated)` : '';
+      const errors = Array.isArray(result?.errors) ? result.errors : [];
+      if (errors.length) {
+        showMessage(
+          `Imported with ${errors.length} error(s)${extra}:\n${errors.slice(0, 10).map((x) => (typeof x === 'string' ? x : JSON.stringify(x))).join('\n')}`,
+          'error'
+        );
       } else {
-        soundSystem.playError();
-        showMessage(result.error || 'Error importing nodes', 'error');
+        showMessage(`Successfully imported ${parsedNodes.length} nodes${extra}`, 'success');
       }
     } catch (error) {
       soundSystem.playError();
-      showMessage('Error importing nodes: ' + error.message, 'error');
+      showMessage(`Error importing nodes: ${errorMessage(error)}`, 'error');
+    } finally {
+      setImporting(false);
     }
   };
 
-  const handleDeleteNode = async (nodeId) => {
-    if (!confirm('Delete this node?')) return;
+  const handleDeleteNode = async (node) => {
+    if (!confirm(`Delete node "${node.node_name}"?`)) return;
 
     try {
-      const result = await api.deleteNode(nodeId);
-      if (result.success) {
-        soundSystem.playSuccess();
-        loadNodesData();
-        showMessage('Node deleted successfully', 'success');
-      } else {
-        soundSystem.playError();
-        showMessage(result.error || 'Error deleting node', 'error');
-      }
+      await api.deleteNode(node.id);
+      soundSystem.playSuccess();
+      loadNodesData();
+      showMessage('Node deleted successfully', 'success');
     } catch (error) {
       soundSystem.playError();
-      showMessage('Error deleting node', 'error');
+      showMessage(`Error deleting node: ${errorMessage(error)}`, 'error');
+    }
+  };
+
+  const handleUnassignNode = async (node) => {
+    if (!confirm(`Unassign "${node.node_name}" from ${node.assigned_cabinet_name || 'its cabinet'}?`)) return;
+    try {
+      await api.unassignNode(node.id);
+      soundSystem.playSuccess();
+      loadNodesData();
+      showMessage('Node unassigned', 'success');
+    } catch (error) {
+      soundSystem.playError();
+      showMessage(`Error unassigning node: ${errorMessage(error)}`, 'error');
+    }
+  };
+
+  const handleDeleteAll = async () => {
+    if (!confirm(`Delete ALL ${nodes.length} nodes for this customer? This cannot be undone.`)) return;
+    try {
+      const result = await api.deleteAllNodes(customerId);
+      soundSystem.playSuccess();
+      loadNodesData();
+      showMessage(`Deleted ${result?.deleted ?? nodes.length} nodes`, 'success');
+    } catch (error) {
+      soundSystem.playError();
+      showMessage(`Error deleting nodes: ${errorMessage(error)}`, 'error');
     }
   };
 
   const filteredNodes = nodes.filter((node) => {
     const matchesSearch =
-      node.node_name?.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      node.description?.toLowerCase().includes(searchTerm.toLowerCase());
+      String(node.node_name || '').toLowerCase().includes(searchTerm.toLowerCase()) ||
+      String(node.description || '').toLowerCase().includes(searchTerm.toLowerCase());
     const matchesType = !filterType || node.node_type === filterType;
     return matchesSearch && matchesType;
   });
 
-  const nodeTypes = ['Controller', 'CIOC', 'CSLS', 'Wireless', 'Operator', 'Application', 'Other'];
+  const baseNodeTypes = ['Controller', 'CIOC', 'SIS', 'Local Operator', 'Local ProfessionalPlus', 'Local Application', 'Smart Network Devices', 'Other'];
+  // Offer every type present in the data too (imported DeltaV types vary).
+  const nodeTypes = [...new Set([...baseNodeTypes, ...nodes.map((n) => n.node_type).filter(Boolean)])];
 
-  if (loading) {
+  if (loadState === 'loading') {
     return (
       <Layout>
         <div className="flex items-center justify-center h-64">
           <div className="spinner h-12 w-12"></div>
+        </div>
+      </Layout>
+    );
+  }
+
+  if (loadState !== 'loaded') {
+    return (
+      <Layout>
+        <div className="text-center py-12">
+          <div className="text-5xl mb-4">{loadState === 'notfound' ? '🔍' : '⚠️'}</div>
+          <p className="text-gray-300 text-lg">{loadState === 'notfound' ? 'Customer not found' : 'Could not load nodes'}</p>
+          {loadError && <p className="text-red-300 mt-2">{loadError}</p>}
+          <div className="flex gap-3 justify-center mt-4">
+            {loadState === 'error' && (
+              <button onClick={loadNodesData} className="btn btn-primary">
+                Retry
+              </button>
+            )}
+            <Link to="/customers" className="btn btn-secondary">
+              Back to Customers
+            </Link>
+          </div>
         </div>
       </Layout>
     );
@@ -228,23 +276,7 @@ export default function Nodes() {
           </button>
           {nodes.length > 0 && (
             <button
-              onClick={async () => {
-                if (!confirm(`Delete ALL ${nodes.length} nodes for this customer? This cannot be undone.`)) return;
-                try {
-                  const result = await api.deleteAllNodes(customerId);
-                  if (result.success) {
-                    soundSystem.playSuccess();
-                    loadNodesData();
-                    showMessage(`Deleted ${result.deleted || nodes.length} nodes`, 'success');
-                  } else {
-                    soundSystem.playError();
-                    showMessage('Error deleting nodes', 'error');
-                  }
-                } catch (error) {
-                  soundSystem.playError();
-                  showMessage('Error deleting nodes', 'error');
-                }
-              }}
+              onClick={handleDeleteAll}
               className="btn btn-danger"
             >
               🗑️ Delete All
@@ -261,20 +293,7 @@ export default function Nodes() {
         </div>
       </div>
 
-      {/* Message */}
-      {message && (
-        <div
-          className={`mb-6 px-4 py-3 rounded-lg ${
-            message.type === 'success'
-              ? 'bg-green-900/50 text-green-200 border border-green-500'
-              : message.type === 'error'
-              ? 'bg-red-900/50 text-red-200 border border-red-500'
-              : 'bg-blue-900/50 text-blue-200 border border-blue-500'
-          }`}
-        >
-          {message.text}
-        </div>
-      )}
+      <FlashMessage message={message} onDismiss={dismissMessage} />
 
       {/* Stats */}
       <div className="grid grid-cols-1 md:grid-cols-4 gap-6 mb-8">
@@ -360,47 +379,31 @@ export default function Nodes() {
                     </td>
                     <td className="text-sm">{node.description || 'N/A'}</td>
                     <td>
-                      <span className={`badge ${node.is_redundant ? 'badge-red' : 'badge-green'}`}>
-                        {node.is_redundant ? 'Redundant' : 'Active'}
-                      </span>
+                      {isRedundant(node) ? (
+                        <span className="badge badge-green">Redundant</span>
+                      ) : (
+                        <span className="badge badge-gray">Simplex</span>
+                      )}
+                      {node.assigned_cabinet_name && (
+                        <div className="text-xs text-yellow-300 mt-1">In: {node.assigned_cabinet_name}</div>
+                      )}
                     </td>
                     <td>
                       <div className="flex gap-2">
-                        {node.assigned_to ? (
+                        {node.assigned_cabinet_id ? (
                           <button
-                            onClick={async () => {
-                              if (!confirm('Unassign this node from its cabinet?')) return;
-                              try {
-                                const result = await api.request(`/api/nodes/${node.id}/unassign`, {
-                                  method: 'POST',
-                                });
-                                if (result.success) {
-                                  soundSystem.playSuccess();
-                                  loadNodesData();
-                                  showMessage('Node unassigned', 'success');
-                                } else {
-                                  soundSystem.playError();
-                                  showMessage('Error unassigning node', 'error');
-                                }
-                              } catch (error) {
-                                soundSystem.playError();
-                                showMessage('Error unassigning node', 'error');
-                              }
-                            }}
+                            onClick={() => handleUnassignNode(node)}
                             className="text-yellow-400 hover:text-yellow-300 font-medium"
                           >
                             Unassign
                           </button>
                         ) : (
-                          <button
-                            onClick={() => showMessage('Assign node from cabinet inspection page', 'info')}
-                            className="text-green-400 hover:text-green-300 font-medium"
-                          >
+                          <span className="text-green-400 font-medium" title="Assign from the cabinet inspection page">
                             Available
-                          </button>
+                          </span>
                         )}
                         <button
-                          onClick={() => handleDeleteNode(node.id)}
+                          onClick={() => handleDeleteNode(node)}
                           className="text-red-400 hover:text-red-300 font-medium"
                         >
                           Delete
@@ -463,11 +466,11 @@ export default function Nodes() {
                 <div className="flex items-center gap-2">
                   <input
                     type="checkbox"
-                    name="is_redundant"
-                    id="is_redundant"
+                    name="redundant"
+                    id="redundant"
                     className="w-4 h-4"
                   />
-                  <label htmlFor="is_redundant" className="text-gray-300">
+                  <label htmlFor="redundant" className="text-gray-300">
                     Mark as Redundant
                   </label>
                 </div>
@@ -528,7 +531,7 @@ export default function Nodes() {
                     className="form-textarea font-mono text-sm"
                   ></textarea>
                   <p className="text-sm text-gray-400 mt-2">
-                    💡 Or paste CSV data directly (DeltaV format)
+                    💡 Or paste CSV data directly (DeltaV format). Columns are matched by header name; quoted values are supported.
                   </p>
                 </div>
               </div>
@@ -540,8 +543,8 @@ export default function Nodes() {
                 >
                   Cancel
                 </button>
-                <button type="submit" className="btn btn-primary">
-                  📤 Import Nodes
+                <button type="submit" className="btn btn-primary" disabled={importing}>
+                  {importing ? '⏳ Importing…' : '📤 Import Nodes'}
                 </button>
               </div>
             </form>

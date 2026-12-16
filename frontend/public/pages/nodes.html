@@ -328,6 +328,17 @@
     <div id="message" class="message"></div>
 
     <script>
+        function escapeHtml(value) {
+            // SEC-08: escape user/synced text before inserting it with innerHTML
+            if (value === null || value === undefined) return '';
+            return String(value)
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
+
         let currentCustomerId = null;
         let currentCustomerName = '';
         let nodes = [];
@@ -524,12 +535,12 @@
                     `<span class="assignment-status available">Available</span>`;
                 
                 row.innerHTML = `
-                    <td><strong>${node.node_name}</strong>${redundancyBadge}</td>
+                    <td><strong>${escapeHtml(node.node_name)}</strong>${redundancyBadge}</td>
                     <td>${nodeTypeBadge}</td>
-                    <td>${node.model || '-'}</td>
-                    <td>${node.serial || '-'}</td>
-                    <td>${node.firmware || '-'}</td>
-                    <td>${node.status || '-'}</td>
+                    <td>${escapeHtml(node.model || '-')}</td>
+                    <td>${escapeHtml(node.serial || '-')}</td>
+                    <td>${escapeHtml(node.firmware || '-')}</td>
+                    <td>${escapeHtml(node.status || '-')}</td>
                     <td>${assignmentStatus}</td>
                     <td>
                         ${node.assigned_cabinet_id ? 
@@ -572,12 +583,12 @@
                     `<span class="assignment-status available">Available</span>`;
                 
                 row.innerHTML = `
-                    <td><strong>${node.node_name}</strong></td>
+                    <td><strong>${escapeHtml(node.node_name)}</strong></td>
                     <td>${nodeTypeBadge}</td>
                     <td>${node.model || node.oem_type_description || '-'}</td>
-                    <td>${node.serial || '-'}</td>
+                    <td>${escapeHtml(node.serial || '-')}</td>
                     <td>${osInfo}</td>
-                    <td>${node.status || '-'}</td>
+                    <td>${escapeHtml(node.status || '-')}</td>
                     <td>${assignmentStatus}</td>
                     <td>
                         ${node.assigned_cabinet_id ? 
@@ -668,8 +679,8 @@
                 <div style="max-height: 150px; overflow-y: auto;">
                     ${parsedNodes.map((node, index) => `
                         <div class="p-2 border-b text-sm">
-                            <strong>${node.node_name}</strong> - ${node.node_type} 
-                            ${node.model ? `(${node.model})` : ''}
+                            <strong>${escapeHtml(node.node_name)}</strong> - ${escapeHtml(node.node_type)} 
+                            ${node.model ? `(${escapeHtml(node.model)})` : ''}
                         </div>
                     `).join('')}
                 </div>
