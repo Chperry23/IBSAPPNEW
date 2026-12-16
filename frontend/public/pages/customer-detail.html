@@ -733,6 +733,17 @@
     <div id="message" class="message"></div>
 
     <script>
+        function escapeHtml(value) {
+            // SEC-08: escape user/synced text before inserting it with innerHTML
+            if (value === null || value === undefined) return '';
+            return String(value)
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
+
         let currentCustomer = null;
         let customerSessions = [];
         let customerNodes = [];
@@ -932,9 +943,9 @@
                 const isRecent = (Date.now() - createdDate.getTime()) < (7 * 24 * 60 * 60 * 1000);
                 
                 row.innerHTML = `
-                    <td class="px-4 py-3 cursor-pointer" onclick="console.log('DEBUG: Row cell clicked - Session ID:', '${session.id}', 'Session Name:', '${session.session_name}'); viewSession('${session.id}')">
+                    <td class="px-4 py-3 cursor-pointer" onclick="console.log('DEBUG: Row cell clicked - Session ID:', '${session.id}', 'Session Name:', '${escapeHtml(session.session_name)}'); viewSession('${session.id}')">
                         <div class="flex items-center gap-2">
-                            <span class="font-medium text-gray-900">${session.session_name}</span>
+                            <span class="font-medium text-gray-900">${escapeHtml(session.session_name)}</span>
                             ${isRecent ? '<span class="badge bg-blue-100 text-blue-800 text-xs">New</span>' : ''}
                         </div>
                     </td>
@@ -943,9 +954,9 @@
                     </td>
                     <td class="px-4 py-3 text-sm text-gray-600 cursor-pointer" onclick="console.log('DEBUG: Row cell clicked - Session ID:', '${session.id}'); viewSession('${session.id}')">${createdDate.toLocaleDateString('en-US')}</td>
                     <td class="px-4 py-3 cursor-pointer" onclick="console.log('DEBUG: Row cell clicked - Session ID:', '${session.id}'); viewSession('${session.id}')">
-                        <span class="badge badge-${session.status || 'active'}">${(session.status || 'active').toUpperCase()}</span>
+                        <span class="badge badge-${escapeHtml(session.status || 'active')}">${(session.status || 'active').toUpperCase()}</span>
                     </td>
-                    <td class="px-4 py-3 text-sm text-gray-600 cursor-pointer" onclick="console.log('DEBUG: Row cell clicked - Session ID:', '${session.id}'); viewSession('${session.id}')">${session.cabinet_count || 0}</td>
+                    <td class="px-4 py-3 text-sm text-gray-600 cursor-pointer" onclick="console.log('DEBUG: Row cell clicked - Session ID:', '${session.id}'); viewSession('${session.id}')">${escapeHtml(session.cabinet_count || 0)}</td>
                     <td class="relative z-20" style="overflow: visible !important;">
                         <div class="flex gap-1 justify-center">
                             <button class="btn btn-xs btn-primary" onclick="console.log('DEBUG: View button clicked - Session ID:', '${session.id}'); viewSession('${session.id}')" title="View Session">
@@ -963,7 +974,7 @@
                                     <button class="dropdown-item" onclick="console.log('DEBUG: Duplicate button clicked - Session ID:', '${session.id}'); duplicateSession('${session.id}'); closeDropdown()">
                                         📋 Duplicate
                                     </button>
-                                    <button class="dropdown-item" onclick="console.log('DEBUG: Complete button clicked - Session ID:', '${session.id}', 'Session Name:', '${session.session_name}'); completeSession('${session.id}', '${session.session_name.replace(/'/g, "\\'")}'); closeDropdown()">
+                                    <button class="dropdown-item" onclick="console.log('DEBUG: Complete button clicked - Session ID:', '${session.id}', 'Session Name:', '${escapeHtml(session.session_name)}'); completeSession('${session.id}', '${session.session_name.replace(/'/g, "\\'")}'); closeDropdown()">
                                         ✓ Complete
                                     </button>
                                     <hr class="dropdown-divider">
@@ -1035,15 +1046,15 @@
                 const completedDate = session.completed_at ? new Date(session.completed_at) : null;
                 
                 row.innerHTML = `
-                    <td class="px-4 py-3 cursor-pointer" onclick="console.log('DEBUG: Completed row cell clicked - Session ID:', '${session.id}', 'Session Name:', '${session.session_name}'); viewSession('${session.id}')">
-                        <span class="font-medium text-gray-900">${session.session_name}</span>
+                    <td class="px-4 py-3 cursor-pointer" onclick="console.log('DEBUG: Completed row cell clicked - Session ID:', '${session.id}', 'Session Name:', '${escapeHtml(session.session_name)}'); viewSession('${session.id}')">
+                        <span class="font-medium text-gray-900">${escapeHtml(session.session_name)}</span>
                     </td>
                     <td class="px-4 py-3 text-sm cursor-pointer" onclick="console.log('DEBUG: Completed row cell clicked - Session ID:', '${session.id}'); viewSession('${session.id}')">
                         <span class="badge ${session.session_type === 'ii' ? 'bg-purple-100 text-purple-800' : 'bg-green-100 text-green-800'}">${session.session_type === 'ii' ? 'I&I' : 'PM'}</span>
                     </td>
                     <td class="px-4 py-3 text-sm text-gray-600 cursor-pointer" onclick="console.log('DEBUG: Completed row cell clicked - Session ID:', '${session.id}'); viewSession('${session.id}')">${createdDate.toLocaleDateString('en-US')}</td>
                     <td class="px-4 py-3 text-sm text-gray-600 cursor-pointer" onclick="console.log('DEBUG: Completed row cell clicked - Session ID:', '${session.id}'); viewSession('${session.id}')">${completedDate ? completedDate.toLocaleDateString('en-US') : 'N/A'}</td>
-                    <td class="px-4 py-3 text-sm text-gray-600 cursor-pointer" onclick="console.log('DEBUG: Completed row cell clicked - Session ID:', '${session.id}'); viewSession('${session.id}')">${session.cabinet_count || 0}</td>
+                    <td class="px-4 py-3 text-sm text-gray-600 cursor-pointer" onclick="console.log('DEBUG: Completed row cell clicked - Session ID:', '${session.id}'); viewSession('${session.id}')">${escapeHtml(session.cabinet_count || 0)}</td>
                     <td class="relative z-20" style="overflow: visible !important;">
                         <div class="flex gap-1 justify-center">
                             <button class="btn btn-xs btn-primary" onclick="console.log('DEBUG: Completed view button clicked - Session ID:', '${session.id}'); viewSession('${session.id}')" title="View Session">
@@ -2044,9 +2055,9 @@
                 
                 const row = document.createElement('tr');
                 row.innerHTML = `
-                    <td class="px-3 py-2 font-medium text-sm">${controller.node_name}</td>
-                    <td class="px-3 py-2 text-sm">${controller.description || 'N/A'}</td>
-                    <td class="px-3 py-2 text-sm">${controller.serial || 'N/A'}</td>
+                    <td class="px-3 py-2 font-medium text-sm">${escapeHtml(controller.node_name)}</td>
+                    <td class="px-3 py-2 text-sm">${escapeHtml(controller.description || 'N/A')}</td>
+                    <td class="px-3 py-2 text-sm">${escapeHtml(controller.serial || 'N/A')}</td>
                     <td class="px-3 py-2 text-center">
                         ${hasRedundancy ? 
                             '<span class="badge bg-green-100 text-green-800 text-xs">✓ Redundant</span>' : 
@@ -2054,7 +2065,7 @@
                         }
                     </td>
                     <td class="px-3 py-2">
-                        <span class="badge badge-${controller.status?.toLowerCase() || 'active'} text-xs">${controller.status || 'Active'}</span>
+                        <span class="badge badge-${controller.status?.toLowerCase() || 'active'} text-xs">${escapeHtml(controller.status || 'Active')}</span>
                     </td>
                 `;
                 tbody.appendChild(row);
@@ -2079,9 +2090,9 @@
                 
                 const row = document.createElement('tr');
                 row.innerHTML = `
-                    <td class="px-3 py-2 font-medium text-sm">${cioc.node_name}</td>
-                    <td class="px-3 py-2 text-sm">${cioc.description || 'N/A'}</td>
-                    <td class="px-3 py-2 text-sm">${cioc.serial || 'N/A'}</td>
+                    <td class="px-3 py-2 font-medium text-sm">${escapeHtml(cioc.node_name)}</td>
+                    <td class="px-3 py-2 text-sm">${escapeHtml(cioc.description || 'N/A')}</td>
+                    <td class="px-3 py-2 text-sm">${escapeHtml(cioc.serial || 'N/A')}</td>
                     <td class="px-3 py-2 text-center">
                         ${hasRedundancy ? 
                             '<span class="badge bg-green-100 text-green-800 text-xs">✓ Redundant</span>' : 
@@ -2089,7 +2100,7 @@
                         }
                     </td>
                     <td class="px-3 py-2">
-                        <span class="badge badge-${cioc.status?.toLowerCase() || 'active'} text-xs">${cioc.status || 'Active'}</span>
+                        <span class="badge badge-${cioc.status?.toLowerCase() || 'active'} text-xs">${escapeHtml(cioc.status || 'Active')}</span>
                     </td>
                 `;
                 tbody.appendChild(row);
@@ -2127,9 +2138,9 @@
                 
                 const row = document.createElement('tr');
                 row.innerHTML = `
-                    <td class="px-3 py-2 font-medium text-sm">${sis.node_name}</td>
-                    <td class="px-3 py-2 text-sm">${sis.description || 'N/A'}</td>
-                    <td class="px-3 py-2 text-sm">${sis.serial || 'N/A'}</td>
+                    <td class="px-3 py-2 font-medium text-sm">${escapeHtml(sis.node_name)}</td>
+                    <td class="px-3 py-2 text-sm">${escapeHtml(sis.description || 'N/A')}</td>
+                    <td class="px-3 py-2 text-sm">${escapeHtml(sis.serial || 'N/A')}</td>
                     <td class="px-3 py-2 text-center">
                         ${hasRedundancy ? 
                             '<span class="badge bg-green-100 text-green-800 text-xs">✓ Redundant</span>' : 
@@ -2137,7 +2148,7 @@
                         }
                     </td>
                     <td class="px-3 py-2">
-                        <span class="badge badge-${sis.status?.toLowerCase() || 'active'} text-xs">${sis.status || 'Active'}</span>
+                        <span class="badge badge-${sis.status?.toLowerCase() || 'active'} text-xs">${escapeHtml(sis.status || 'Active')}</span>
                     </td>
                 `;
                 tbody.appendChild(row);
@@ -2156,12 +2167,12 @@
             workstations.forEach(workstation => {
                 const row = document.createElement('tr');
                 row.innerHTML = `
-                    <td class="px-3 py-2 font-medium text-sm">${workstation.node_name}</td>
-                    <td class="px-3 py-2 text-sm">${workstation.node_type || 'N/A'}</td>
-                    <td class="px-3 py-2 text-sm">${workstation.model || 'N/A'}</td>
-                    <td class="px-3 py-2 text-sm">${workstation.os_name || 'N/A'}</td>
+                    <td class="px-3 py-2 font-medium text-sm">${escapeHtml(workstation.node_name)}</td>
+                    <td class="px-3 py-2 text-sm">${escapeHtml(workstation.node_type || 'N/A')}</td>
+                    <td class="px-3 py-2 text-sm">${escapeHtml(workstation.model || 'N/A')}</td>
+                    <td class="px-3 py-2 text-sm">${escapeHtml(workstation.os_name || 'N/A')}</td>
                     <td class="px-3 py-2">
-                        <span class="badge badge-${workstation.status?.toLowerCase() || 'active'} text-xs">${workstation.status || 'Active'}</span>
+                        <span class="badge badge-${workstation.status?.toLowerCase() || 'active'} text-xs">${escapeHtml(workstation.status || 'Active')}</span>
                     </td>
                 `;
                 tbody.appendChild(row);
@@ -2180,12 +2191,12 @@
             switches.forEach(switchNode => {
                 const row = document.createElement('tr');
                 row.innerHTML = `
-                    <td class="px-3 py-2 font-medium text-sm">${switchNode.node_name}</td>
-                    <td class="px-3 py-2 text-sm">${switchNode.node_type || 'N/A'}</td>
-                    <td class="px-3 py-2 text-sm">${switchNode.model || 'N/A'}</td>
-                    <td class="px-3 py-2 text-sm">${switchNode.description || 'N/A'}</td>
+                    <td class="px-3 py-2 font-medium text-sm">${escapeHtml(switchNode.node_name)}</td>
+                    <td class="px-3 py-2 text-sm">${escapeHtml(switchNode.node_type || 'N/A')}</td>
+                    <td class="px-3 py-2 text-sm">${escapeHtml(switchNode.model || 'N/A')}</td>
+                    <td class="px-3 py-2 text-sm">${escapeHtml(switchNode.description || 'N/A')}</td>
                     <td class="px-3 py-2">
-                        <span class="badge badge-${switchNode.status?.toLowerCase() || 'active'} text-xs">${switchNode.status || 'Active'}</span>
+                        <span class="badge badge-${switchNode.status?.toLowerCase() || 'active'} text-xs">${escapeHtml(switchNode.status || 'Active')}</span>
                     </td>
                 `;
                 tbody.appendChild(row);
@@ -2207,9 +2218,9 @@
             unclassified.forEach(node => {
                 const row = document.createElement('tr');
                 row.innerHTML = `
-                    <td class="px-3 py-2 font-medium text-sm">${node.node_name}</td>
-                    <td class="px-3 py-2 text-sm">${node.node_type || 'Unknown'}</td>
-                    <td class="px-3 py-2 text-sm">${node.model || 'N/A'}</td>
+                    <td class="px-3 py-2 font-medium text-sm">${escapeHtml(node.node_name)}</td>
+                    <td class="px-3 py-2 text-sm">${escapeHtml(node.node_type || 'Unknown')}</td>
+                    <td class="px-3 py-2 text-sm">${escapeHtml(node.model || 'N/A')}</td>
                     <td class="px-3 py-2">
                         <select class="form-select text-sm" id="node-type-${node.id}" style="min-width: 180px;">
                             <option value="">-- Select Type --</option>

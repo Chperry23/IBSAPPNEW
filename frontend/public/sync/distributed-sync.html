@@ -339,6 +339,17 @@
     <div id="message" class="message"></div>
 
     <script>
+        function escapeHtml(value) {
+            // SEC-08: escape user/synced text before inserting it with innerHTML
+            if (value === null || value === undefined) return '';
+            return String(value)
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
+
         // Load user info
         document.addEventListener('DOMContentLoaded', function() {
             loadUserInfo();
@@ -377,13 +388,13 @@
                 if (result.success) {
                     deviceDiv.innerHTML = `
                         <h4>📱 This Device</h4>
-                        <p><strong>Device ID:</strong> <span class="device-id">${result.deviceId}</span></p>
-                        <p><strong>Hostname:</strong> ${result.hostname}</p>
-                        <p><strong>Platform:</strong> ${result.platform} (${result.arch})</p>
+                        <p><strong>Device ID:</strong> <span class="device-id">${escapeHtml(result.deviceId)}</span></p>
+                        <p><strong>Hostname:</strong> ${escapeHtml(result.hostname)}</p>
+                        <p><strong>Platform:</strong> ${escapeHtml(result.platform)} (${escapeHtml(result.arch)})</p>
                         <p><strong>Sync Tables:</strong> ${result.syncTables.length} tables monitored</p>
                     `;
                 } else {
-                    deviceDiv.innerHTML = `<p style="color: #dc2626;">Error loading device info: ${result.error}</p>`;
+                    deviceDiv.innerHTML = `<p style="color: #dc2626;">Error loading device info: ${escapeHtml(result.error)}</p>`;
                 }
             } catch (error) {
                 console.error('Device info error:', error);
@@ -409,7 +420,7 @@
                             ✅ Connected to MongoDB Master Server
                         </div>
                         <p>Connection string: mongodb://172.16.10.124:27017/cabinet_pm_db</p>
-                        <p><strong>Device ID:</strong> <span class="device-id">${result.deviceId}</span></p>
+                        <p><strong>Device ID:</strong> <span class="device-id">${escapeHtml(result.deviceId)}</span></p>
                     `;
                     showMessage('MongoDB connection successful!', 'success');
                 } else {
@@ -417,8 +428,8 @@
                         <div style="color: #dc2626; font-weight: 600;">
                             ❌ Failed to connect to MongoDB Master Server
                         </div>
-                        <p>Error: ${result.error || 'Unknown error'}</p>
-                        <p><strong>Device ID:</strong> <span class="device-id">${result.deviceId}</span></p>
+                        <p>Error: ${escapeHtml(result.error || 'Unknown error')}</p>
+                        <p><strong>Device ID:</strong> <span class="device-id">${escapeHtml(result.deviceId)}</span></p>
                     `;
                     showMessage('MongoDB connection failed!', 'error');
                 }
@@ -510,7 +521,7 @@
                     
                     showMessage('Sync status loaded successfully!', 'success');
                 } else {
-                    statusDiv.innerHTML = `<p style="color: #dc2626;">Error loading status: ${result.error || 'Unknown error'}</p>`;
+                    statusDiv.innerHTML = `<p style="color: #dc2626;">Error loading status: ${escapeHtml(result.error || 'Unknown error')}</p>`;
                     showMessage('Failed to load sync status!', 'error');
                 }
             } catch (error) {

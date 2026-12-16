@@ -1,3 +1,14 @@
+function escapeHtml(value) {
+    // SEC-08: escape user/synced text before inserting it with innerHTML
+    if (value === null || value === undefined) return '';
+    return String(value)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
 /**
  * PM.Cabinets Module - Cabinet Management
  * 
@@ -213,7 +224,7 @@
                 cabinetCard.innerHTML = `
                     <div class="cabinet-card-content">
                         <div class="cabinet-card-header">
-                            <h4 class="cabinet-name">${cabinet.cabinet_name}</h4>
+                            <h4 class="cabinet-name">${escapeHtml(cabinet.cabinet_name)}</h4>
                             <button onclick="event.stopPropagation(); PM.Cabinets.deleteCabinet('${cabinet.id}')" class="action-btn delete-btn" title="Delete cabinet">🗑️</button>
                         </div>
                         <div class="cabinet-card-body">
@@ -223,9 +234,9 @@
                                     ${statsHTML}
                                 </div>
                                 <div class="cabinet-inspection">
-                                    <div class="inspection-status ${cabinetSummary.inspectionStatus}">
-                                        <span class="inspection-icon">${cabinetSummary.inspectionIcon}</span>
-                                        <span class="inspection-text">${cabinetSummary.inspectionText}</span>
+                                    <div class="inspection-status ${escapeHtml(cabinetSummary.inspectionStatus)}">
+                                        <span class="inspection-icon">${escapeHtml(cabinetSummary.inspectionIcon)}</span>
+                                        <span class="inspection-text">${escapeHtml(cabinetSummary.inspectionText)}</span>
                                     </div>
                                 </div>
                             </div>
@@ -892,7 +903,7 @@
                 cabinetItem.addEventListener('dragend', PM.Cabinets.handleAssignmentDragEnd);
                 
                 cabinetItem.innerHTML = `
-                    <div class="assignment-item-name">${cabinet.cabinet_name}</div>
+                    <div class="assignment-item-name">${escapeHtml(cabinet.cabinet_name)}</div>
                     <div class="assignment-item-details">
                         Date: ${cabinet.cabinet_date ? new Date(cabinet.cabinet_date).toLocaleDateString() : 'No date'}
                     </div>
@@ -920,10 +931,10 @@
                 ) : [];
                 
                 locationZone.innerHTML = `
-                    <h5>${location.location_name}</h5>
+                    <h5>${escapeHtml(location.location_name)}</h5>
                     <div class="location-cabinets">
                         ${assignedCabinets.map(cabinet => 
-                            `<span class="location-cabinet-tag">${cabinet.cabinet_name}</span>`
+                            `<span class="location-cabinet-tag">${escapeHtml(cabinet.cabinet_name)}</span>`
                         ).join('')}
                         ${assignedCabinets.length === 0 ? '<span class="text-gray-500 text-sm">No cabinets assigned</span>' : ''}
                     </div>
