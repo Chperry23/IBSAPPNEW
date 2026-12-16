@@ -1,521 +1,134 @@
-// Enhanced Merge Sync Endpoints
-// API routes for the enhanced merge replication system
-
-const express = require('express');
+// HTTP API of the sync engine. Contract: /mnt/.../CONTRACT.md "Sync HTTP API" and docs/SYNC.md.
+//
+// Mounted by server-tablet.js:
+//   setupEnhancedMergeSyncEndpoints(app, db, mongoConnectionString, { requireAuth, dataDir })
+// Every /api/sync/* route requires a logged-in session (SYNC-16).
+//
+// Canonical routes:  GET /api/sync/status, POST /api/sync/full | /push | /pull
+// Kept for older UIs: the same routes under /api/sync/enhanced-merge/*, and *-with-cleanup as aliases of the
+// safe /full and /pull (orphan cleanup no longer exists: deletes travel as tombstones, SYNC-01).
+const os = require('os');
+const path = require('path');
 const EnhancedMergeReplication = require('./enhanced-merge-replication');
-const SyncMigrationUtility = require('./sync-migration-utility');
+const S = require('./sync-schema');
 
-function setupEnhancedMergeSyncEndpoints(app, localDb, mongoConnectionString) {
-  const syncManager = new EnhancedMergeReplication(localDb, mongoConnectionString);
-  const migrationUtility = new SyncMigrationUtility(localDb);
+function defaultRequireAuth(req, res, next) {
+  if (req.session && req.session.userId) return next();
+  return res.status(401).json({ success: false, error: 'Authentication required' });
+}
 
-  // ============================================================
-  // CORE SYNC ENDPOINTS
-  // ============================================================
+function setupEnhancedMergeSyncEndpoints(app, localDb, mongoConnectionString, options = {}) {
+  const requireAuth = options.requireAuth || defaultRequireAuth;
+  const dataDir = options.dataDir || (localDb && localDb.filename ? path.dirname(localDb.filename) : path.join(process.cwd(), 'data'));
+  const engine = new EnhancedMergeReplication(localDb, mongoConnectionString, { dataDir, models: options.models });
 
-  // Perform full merge sync (Pull + Push)
-  app.post('/api/sync/enhanced-merge/full', async (req, res) => {
+  app.use('/api/sync', requireAuth);
+
+  const busy = (res) => res.status(409).json({ success: false, error: 'sync_in_progress', message: 'A sync is already running on this tablet.' });
+  const fail = (res, e) => {
+    console.error('Sync endpoint error:', e);
+    res.status(500).json({ success: false, error: 'sync_failed', message: e.message });
+  };
+  const total = (o) => Object.values(o || {}).reduce((a, b) => a + b, 0);
+
+  const syncHandler = (mode) => async (req, res) => {
+    if (engine.running) return busy(res);
     try {
-      console.log('📡 API: Full merge sync requested');
-      const result = await syncManager.performFullMergeSync();
-      
+      const r = await engine.sync(mode);
+      if (r.busy) return busy(res);
       res.json({
-        success: result.success,
-        message: result.message,
-        data: {
-          pulled: result.totalPulled,
-          pushed: result.totalPushed,
-          conflicts: result.totalConflicts,
-          conflictsResolved: result.conflictsResolved,
-          pullResults: result.pullResults,
-          pushResults: result.pushResults,
-          errors: result.errors
-        }
+        success: r.success,
+        message: r.message,
+        error: r.error,
+        pushed: r.pushed,
+        pulled: r.pulled,
+        deleted: r.deleted,
+        restored: r.restored,
+        conflicts: r.conflicts,
+        failed: r.failed,
+        backupFile: r.backupFile,
+        durationMs: r.durationMs,
+        // shape read by the legacy frontend/public sync page
+        data: { pulled: total(r.pulled), pushed: total(r.pushed), conflicts: r.conflicts.length, conflictsResolved: r.conflicts, errors: r.failed },
       });
-    } catch (error) {
-      console.error('❌ Full merge sync failed:', error);
-      res.status(500).json({
-        success: false,
-        error: error.message
-      });
-    }
+    } catch (e) { fail(res, e); }
+  };
+
+  for (const prefix of ['/api/sync', '/api/sync/enhanced-merge']) {
+    app.post(`${prefix}/full`, syncHandler('full'));
+    app.post(`${prefix}/push`, syncHandler('push'));
+    app.post(`${prefix}/pull`, syncHandler('pull'));
+    app.post(`${prefix}/full-with-cleanup`, syncHandler('full'));
+    app.post(`${prefix}/pull-with-cleanup`, syncHandler('pull'));
+
+    app.get(`${prefix}/status`, async (req, res) => {
+      try { res.json(await engine.status()); } catch (e) { fail(res, e); }
+    });
+
+    // "Push missing data": queue everything for a conditional push (never a blind overwrite).
+    app.post(`${prefix}/reset-sync-state`, async (req, res) => {
+      if (engine.running) return busy(res);
+      try {
+        const r = await engine.resetSyncState();
+        if (r.busy) return busy(res);
+        res.json(r);
+      } catch (e) { fail(res, e); }
+    });
+
+    // Removed: it hid local changes from the push (silent data loss, SEC-02).
+    app.post(`${prefix}/mark-all-synced`, (req, res) => res.status(410).json({
+      success: false, error: 'removed', message: 'mark-all-synced was removed because it silently dropped unsynced work. Use Sync instead.',
+    }));
+  }
+
+  app.get('/api/sync/conflicts', async (req, res) => {
+    try { res.json({ success: true, conflicts: await engine.recentConflicts(req.query.limit) }); } catch (e) { fail(res, e); }
   });
 
-  // Pull from master only
-  app.post('/api/sync/enhanced-merge/pull', async (req, res) => {
+  app.get('/api/sync/device/info', async (req, res) => {
     try {
-      console.log('📡 API: Pull from master requested');
-      const result = await syncManager.pullFromMaster();
-      
+      await engine.ready;
       res.json({
-        success: result.success,
-        message: result.message,
-        data: {
-          pulled: result.totalPulled,
-          conflicts: result.totalConflicts,
-          conflictsResolved: result.conflictsResolved,
-          results: result.results
-        }
+        success: true, deviceId: engine.deviceId, hostname: os.hostname(), platform: os.platform(), arch: os.arch(),
+        syncTables: S.SYNCED_TABLES, conflictPolicy: 'last edit wins (UTC edit time, then rev, then device id)',
       });
-    } catch (error) {
-      console.error('❌ Pull from master failed:', error);
-      res.status(500).json({
-        success: false,
-        error: error.message
-      });
-    }
+    } catch (e) { fail(res, e); }
   });
 
-  // Push to master only
-  app.post('/api/sync/enhanced-merge/push', async (req, res) => {
-    try {
-      console.log('📡 API: Push to master requested');
-      const result = await syncManager.pushToMaster();
-      
-      res.json({
-        success: result.success,
-        message: result.message,
-        data: {
-          pushed: result.totalPushed,
-          deleted: result.totalDeleted,
-          results: result.results
-        }
-      });
-    } catch (error) {
-      console.error('❌ Push to master failed:', error);
-      res.status(500).json({
-        success: false,
-        error: error.message
-      });
-    }
-  });
-
-  // ============================================================
-  // ENHANCED SYNC WITH ORPHAN CLEANUP
-  // ============================================================
-
-  // Perform full merge sync with orphan cleanup (RECOMMENDED)
-  app.post('/api/sync/enhanced-merge/full-with-cleanup', async (req, res) => {
-    try {
-      console.log('📡 API: Full merge sync with orphan cleanup requested');
-      const result = await syncManager.performFullMergeSyncWithCleanup();
-      
-      res.json({
-        success: result.success,
-        message: result.message,
-        data: {
-          pulled: result.totalPulled,
-          orphansRemoved: result.totalOrphansRemoved,
-          pushed: result.totalPushed,
-          conflicts: result.totalConflicts,
-          conflictsResolved: result.conflictsResolved,
-          pullResults: result.pullResults,
-          orphanResults: result.orphanResults,
-          pushResults: result.pushResults,
-          errors: result.errors
-        }
-      });
-    } catch (error) {
-      console.error('❌ Full merge sync with cleanup failed:', error);
-      res.status(500).json({
-        success: false,
-        error: error.message
-      });
-    }
-  });
-
-  // Pull with orphan cleanup
-  app.post('/api/sync/enhanced-merge/pull-with-cleanup', async (req, res) => {
-    try {
-      console.log('📡 API: Pull with orphan cleanup requested');
-      const result = await syncManager.pullFromMasterWithCleanup();
-      
-      res.json({
-        success: result.success,
-        message: result.message,
-        data: {
-          pulled: result.pullResults?.totalPulled || 0,
-          orphansRemoved: result.orphanResults?.totalOrphansRemoved || 0,
-          conflicts: result.pullResults?.totalConflicts || 0,
-          conflictsResolved: result.pullResults?.conflictsResolved || [],
-          pullResults: result.pullResults,
-          orphanResults: result.orphanResults
-        }
-      });
-    } catch (error) {
-      console.error('❌ Pull with cleanup failed:', error);
-      res.status(500).json({
-        success: false,
-        error: error.message
-      });
-    }
-  });
-
-  // Orphan detection and cleanup only
-  app.post('/api/sync/enhanced-merge/cleanup-orphans', async (req, res) => {
-    try {
-      console.log('📡 API: Orphan cleanup requested');
-      const result = await syncManager.detectAndCleanOrphans();
-      
-      res.json({
-        success: result.success,
-        message: result.message,
-        data: {
-          orphansRemoved: result.totalOrphansRemoved,
-          results: result.results
-        }
-      });
-    } catch (error) {
-      console.error('❌ Orphan cleanup failed:', error);
-      res.status(500).json({
-        success: false,
-        error: error.message
-      });
-    }
-  });
-
-  // Get sync status
-  app.get('/api/sync/enhanced-merge/status', async (req, res) => {
-    try {
-      const status = await syncManager.getSyncStatus();
-      
-      res.json({
-        success: true,
-        status: status  // Frontend expects 'status' not 'data'
-      });
-    } catch (error) {
-      console.error('❌ Failed to get sync status:', error);
-      res.status(500).json({
-        success: false,
-        error: error.message
-      });
-    }
-  });
-
-  // Set conflict resolution strategy
-  app.post('/api/sync/enhanced-merge/strategy', (req, res) => {
-    try {
-      const { strategy } = req.body;
-      
-      if (!['local_wins', 'master_wins', 'latest_wins'].includes(strategy)) {
-        return res.status(400).json({
-          success: false,
-          error: 'Invalid strategy. Must be: local_wins, master_wins, or latest_wins'
-        });
-      }
-
-      syncManager.conflictStrategy = strategy;
-      
-      console.log(`⚖️  Conflict resolution strategy set to: ${strategy}`);
-      
-      res.json({
-        success: true,
-        message: `Conflict strategy set to: ${strategy}`,
-        data: { strategy }
-      });
-    } catch (error) {
-      console.error('❌ Failed to set conflict strategy:', error);
-      res.status(500).json({
-        success: false,
-        error: error.message
-      });
-    }
-  });
-
-  // ============================================================
-  // MIGRATION ENDPOINTS
-  // ============================================================
-
-  // Run full migration
-  app.post('/api/sync/migration/run', async (req, res) => {
-    try {
-      console.log('🔧 API: Migration requested');
-      const result = await migrationUtility.runFullMigration();
-      
-      res.json(result);
-    } catch (error) {
-      console.error('❌ Migration failed:', error);
-      res.status(500).json({
-        success: false,
-        error: error.message
-      });
-    }
-  });
-
-  // Check migration status
-  app.get('/api/sync/migration/status', async (req, res) => {
-    try {
-      const status = await migrationUtility.checkMigrationStatus();
-      
-      res.json({
-        success: true,
-        data: status
-      });
-    } catch (error) {
-      console.error('❌ Failed to check migration status:', error);
-      res.status(500).json({
-        success: false,
-        error: error.message
-      });
-    }
-  });
-
-  // Generate UUIDs for records without them
-  app.post('/api/sync/migration/generate-uuids', async (req, res) => {
-    try {
-      console.log('🔑 API: UUID generation requested');
-      const result = await migrationUtility.generateUUIDsForAllTables();
-      
-      res.json({
-        success: true,
-        data: result
-      });
-    } catch (error) {
-      console.error('❌ UUID generation failed:', error);
-      res.status(500).json({
-        success: false,
-        error: error.message
-      });
-    }
-  });
-
-  // Ensure sync columns exist
-  app.post('/api/sync/migration/ensure-columns', async (req, res) => {
-    try {
-      console.log('🔧 API: Sync column setup requested');
-      const result = await migrationUtility.addSyncColumnsToAllTables();
-      
-      res.json({
-        success: true,
-        data: result
-      });
-    } catch (error) {
-      console.error('❌ Column setup failed:', error);
-      res.status(500).json({
-        success: false,
-        error: error.message
-      });
-    }
-  });
-
-  // ============================================================
-  // SCHEMA MANAGEMENT ENDPOINTS
-  // ============================================================
-
-  // Ensure sync columns in runtime
-  app.post('/api/sync/schema/ensure-columns', async (req, res) => {
-    try {
-      console.log('🔧 API: Runtime sync column check requested');
-      await syncManager.ensureSyncColumns();
-      
-      res.json({
-        success: true,
-        message: 'Sync columns ensured'
-      });
-    } catch (error) {
-      console.error('❌ Failed to ensure sync columns:', error);
-      res.status(500).json({
-        success: false,
-        error: error.message
-      });
-    }
-  });
-
-  // Generate missing UUIDs
-  app.post('/api/sync/schema/generate-uuids', async (req, res) => {
-    try {
-      console.log('🔑 API: Runtime UUID generation requested');
-      await syncManager.generateMissingUUIDs();
-      
-      res.json({
-        success: true,
-        message: 'UUIDs generated for records without them'
-      });
-    } catch (error) {
-      console.error('❌ Failed to generate UUIDs:', error);
-      res.status(500).json({
-        success: false,
-        error: error.message
-      });
-    }
-  });
-
-  // ============================================================
-  // DIAGNOSTIC ENDPOINTS
-  // ============================================================
-
-  // Get device info
-  app.get('/api/sync/device/info', (req, res) => {
-    try {
-      const os = require('os');
-      const deviceId = syncManager.deviceId;
-      const hostname = os.hostname();
-      const platform = os.platform();
-      const arch = os.arch();
-      
-      res.json({
-        success: true,
-        deviceId,
-        hostname,
-        platform,
-        arch,
-        conflictStrategy: syncManager.conflictStrategy,
-        syncTables: syncManager.syncTables
-      });
-    } catch (error) {
-      console.error('❌ Failed to get device info:', error);
-      res.status(500).json({
-        success: false,
-        error: error.message
-      });
-    }
-  });
-
-  // Test MongoDB connection
+  // Uses the shared connection without ever disconnecting it (SYNC-12).
   app.get('/api/sync/connection/test', async (req, res) => {
-    try {
-      const connected = await syncManager.connectToMongoDB();
-      
-      if (connected) {
-        await syncManager.disconnectFromMongoDB();
-      }
-      
-      res.json({
-        success: connected,
-        message: connected ? 'MongoDB connection successful' : 'MongoDB connection failed'
-      });
-    } catch (error) {
-      console.error('❌ Connection test failed:', error);
-      res.status(500).json({
-        success: false,
-        error: error.message
-      });
-    }
+    try { res.json(await engine.testConnection()); } catch (e) { fail(res, e); }
   });
 
-  // Get unsynced counts per table
   app.get('/api/sync/unsynced/counts', async (req, res) => {
     try {
-      const counts = {};
-      
-      for (const tableName of syncManager.syncTables) {
-        try {
-          const unsyncedRecords = await syncManager.getUnsyncedLocalRecords(tableName);
-          counts[tableName] = unsyncedRecords.length;
-        } catch (error) {
-          counts[tableName] = `Error: ${error.message}`;
-        }
-      }
-      
-      res.json({
-        success: true,
-        data: counts
-      });
-    } catch (error) {
-      console.error('❌ Failed to get unsynced counts:', error);
-      res.status(500).json({
-        success: false,
-        error: error.message
-      });
-    }
+      const s = await engine.status();
+      res.json({ success: true, data: { ...s.unsynced, total: s.totalUnsynced } });
+    } catch (e) { fail(res, e); }
   });
 
-  // Get last sync times per table
-  app.get('/api/sync/last-sync/times', (req, res) => {
+  app.get('/api/sync/last-sync/times', async (req, res) => {
+    try { res.json({ success: true, data: await engine.lastSyncTimes() }); } catch (e) { fail(res, e); }
+  });
+
+  // The schema is prepared at startup; these stay for the legacy sync page and for support.
+  app.post('/api/sync/migration/run', async (req, res) => {
+    if (engine.running) return busy(res);
     try {
-      const times = {};
-      
-      for (const tableName of syncManager.syncTables) {
-        times[tableName] = syncManager.getLastSyncTime(tableName) || 'Never';
-      }
-      
-      res.json({
-        success: true,
-        data: times
-      });
-    } catch (error) {
-      console.error('❌ Failed to get last sync times:', error);
-      res.status(500).json({
-        success: false,
-        error: error.message
-      });
-    }
+      const report = await S.ensureSyncSchema(localDb);
+      res.json({ success: true, message: 'Sync schema is up to date', report });
+    } catch (e) { fail(res, e); }
   });
 
-  // Mark all records as synced (synced = 1)
-  app.post('/api/sync/enhanced-merge/mark-all-synced', async (req, res) => {
+  app.get('/api/sync/migration/status', async (req, res) => {
     try {
-      console.log('📝 Marking all local records as synced...');
-      let totalMarked = 0;
-      
-      for (const tableName of syncManager.syncTables) {
-        const result = localDb.prepare(`UPDATE ${tableName} SET synced = 1`).run();
-        totalMarked += result.changes;
-        console.log(`   ✅ ${tableName}: ${result.changes} records marked as synced`);
-      }
-      
-      res.json({
-        success: true,
-        totalMarked,
-        message: `Marked ${totalMarked} records as synced`
-      });
-    } catch (error) {
-      console.error('❌ Failed to mark all as synced:', error);
-      res.status(500).json({
-        success: false,
-        error: error.message
-      });
-    }
+      const problems = await S.checkSyncSchema(localDb);
+      res.json({ success: true, ready: problems.length === 0, problems });
+    } catch (e) { fail(res, e); }
   });
 
-  // Reset sync state - mark all as unsynced (synced = 0) so they can be pushed
-  app.post('/api/sync/enhanced-merge/reset-sync-state', async (req, res) => {
-    try {
-      console.log('🔄 Resetting sync state for all local records...');
-      let totalReset = 0;
-      
-      for (const tableName of syncManager.syncTables) {
-        const result = localDb.prepare(`UPDATE ${tableName} SET synced = 0`).run();
-        totalReset += result.changes;
-        console.log(`   🔄 ${tableName}: ${result.changes} records marked as unsynced`);
-      }
-      
-      res.json({
-        success: true,
-        totalReset,
-        message: `Reset sync state for ${totalReset} records. They are now ready to push.`
-      });
-    } catch (error) {
-      console.error('❌ Failed to reset sync state:', error);
-      res.status(500).json({
-        success: false,
-        error: error.message
-      });
-    }
-  });
-
-  console.log('✅ Enhanced Merge Sync endpoints registered');
-  console.log('   - POST /api/sync/enhanced-merge/full');
-  console.log('   - POST /api/sync/enhanced-merge/pull');
-  console.log('   - POST /api/sync/enhanced-merge/push');
-  console.log('   - POST /api/sync/enhanced-merge/full-with-cleanup (⭐ RECOMMENDED)');
-  console.log('   - POST /api/sync/enhanced-merge/pull-with-cleanup');
-  console.log('   - POST /api/sync/enhanced-merge/cleanup-orphans');
-  console.log('   - GET  /api/sync/enhanced-merge/status');
-  console.log('   - POST /api/sync/enhanced-merge/strategy');
-  console.log('   - POST /api/sync/enhanced-merge/mark-all-synced');
-  console.log('   - POST /api/sync/enhanced-merge/reset-sync-state');
-  console.log('   - POST /api/sync/migration/run');
-  console.log('   - GET  /api/sync/migration/status');
-  console.log('   - POST /api/sync/migration/generate-uuids');
-  console.log('   - POST /api/sync/migration/ensure-columns');
-  console.log('   - POST /api/sync/schema/ensure-columns');
-  console.log('   - POST /api/sync/schema/generate-uuids');
-  console.log('   - GET  /api/sync/device/info');
-  console.log('   - GET  /api/sync/connection/test');
-  console.log('   - GET  /api/sync/unsynced/counts');
-  console.log('   - GET  /api/sync/last-sync/times');
+  return engine;
 }
 
 module.exports = setupEnhancedMergeSyncEndpoints;
-
+module.exports.setupEnhancedMergeSyncEndpoints = setupEnhancedMergeSyncEndpoints;

@@ -4,6 +4,20 @@ A comprehensive preventive maintenance (PM) and inspection & identification (I&I
 
 **Version 2.1.0** - Enhanced Merge Replication System
 
+> **Current operating notes (supersede older statements in the MD/ docs):**
+> - **Configuration** is read from `config.json` next to the exe (written by the installer) or `data/config.json`:
+>   `mongodbUri` (env `MONGODB_URI` overrides), `port` (env `PORT`), `host` (env `HOST`), `autoOpenBrowser`.
+>   `host` defaults to all interfaces so other devices on the LAN can reach the app; set `"host": "127.0.0.1"`
+>   to allow only the tablet itself.
+> - **Accounts:** a default `admin` account is created only on an empty database. Change its password after the
+>   first login (`POST /api/auth/change-password`). Self-registration is closed: `/register` only works for the
+>   very first account or for a logged-in user. Repeated failed logins are throttled (HTTP 429).
+> - **Database:** migrated automatically at startup (no manual scripts needed; the old `migrate-*.js` /
+>   `run-sync-migration.js` scripts are legacy). Before migrating, and otherwise once a day, a copy is written to
+>   `data/backups/` (newest 10 kept). The DB runs in WAL mode: copy `cabinet_pm_tablet.db` together with its
+>   `-wal`/`-shm` files, or stop the app first. Only one instance can run at a time (`data/cabinet_pm.lock`).
+> - **Logs:** errors go to `logs/error.log`; set `DEBUG=1` for per-request logging.
+
 ## Features
 
 - **Session Management**: Create and manage PM/I&I sessions
@@ -30,7 +44,7 @@ A comprehensive preventive maintenance (PM) and inspection & identification (I&I
 
 2. **Access the Interface**:
    - Open browser to `http://localhost:3000`
-   - Default login: `admin` / `cabinet123`
+   - Sign in as `admin` with the factory password and change it right away
 
 3. **Enhanced Merge Replication Setup** (for multi-device sync):
    

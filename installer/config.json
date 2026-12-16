@@ -1,0 +1,6 @@
+{
+  "mongodbUri": "mongodb://127.0.0.1:27017/cabinet_pm_db",
+  "port": 3000,
+  "host": "0.0.0.0",
+  "autoOpenBrowser": true
+}

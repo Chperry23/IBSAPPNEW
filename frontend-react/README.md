@@ -83,3 +83,32 @@ npm start
 ```
 
 The server will detect the build and serve it at `http://localhost:3000`.
+
+## Known gaps (not yet ported from the legacy `frontend/`)
+
+These are deliberately out of scope for the 2026-12 bug-fix round (see the audit
+`frontend.md`); keep the legacy UI available until they are done:
+
+- **I&I (Installation & Inspection) workflow** (UI-24): no React pages for I&I sessions,
+  documents, equipment, checklists or the I&I PDF export. I&I sessions pulled from the
+  master open in the PM session page.
+- **Rack workstation / smart-switch pickers** (UI-23): racks show and keep already assigned
+  workstations, but there is no picker to assign new workstations or switches.
+- **Other legacy features** (UI-31): rename/delete locations and assign a location from the
+  session page, cabinet CSV import (`/api/cabinets/bulk-import`), controller-usage view,
+  diagnostics duplicate cleanup and multi-select error editing, node-type editing,
+  light theme, session-type badge.
+
+## Server contract the UI relies on
+
+- Sync: `GET /api/sync/status`, `POST /api/sync/{full,push,pull}` (shapes in the audit
+  `CONTRACT.md`); 409 while a sync is running.
+- Session PDF: `POST /api/sessions/:id/pdf` returning `application/pdf` (falls back to
+  `/export-pdfs` on 404). Cabinet PDF: `POST /api/cabinets/:id/pdf`.
+- CSV history: `GET /api/csv-history` (array of `{customer_id, customer_name, node_count,
+  imported_at, filename}`); a 404 shows a "not available" notice.
+- Canonical field names sent: `redundant` (nodes), `error_description` (diagnostics),
+  `location_id` (cabinet/rack create), customer `contact_person`/`email`/`phone`/`address`,
+  cabinet `comments` (also mirrored into `inspection.comments`).
+- Any 401 sends the user to the login page and back to the same route afterwards; the
+  cabinet editor keeps an unsaved local draft and offers to restore it.

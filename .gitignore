@@ -43,3 +43,19 @@ Thumbs.db
 
 # Build artifacts (keep source, ignore built executables for now)
 *.exe
+
+# Build outputs (publish releases as GitHub Release assets, never commit them)
+dist/
+*.zip
+frontend-react/dist/
+
+# Runtime data: databases, backups, secrets, locks, logs (never commit field data)
+data/*.db
+data/*.db-wal
+data/*.db-shm
+data/backups/
+data/session-secret
+data/cabinet_pm.lock
+data/*.csv
+!data/sample-*.csv
+logs/

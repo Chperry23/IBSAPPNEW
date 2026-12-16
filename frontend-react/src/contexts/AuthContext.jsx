@@ -1,16 +1,10 @@
-import { createContext, useContext, useState, useEffect } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import api from '../services/api';
+import api, { errorMessage } from '../services/api';
+import { markSessionExpired } from '../services/authState';
+import { AuthContext, safeNextPath } from './useAuth';
 
-const AuthContext = createContext(null);
-
-export const useAuth = () => {
-  const context = useContext(AuthContext);
-  if (!context) {
-    throw new Error('useAuth must be used within an AuthProvider');
-  }
-  return context;
-};
+const STORAGE_KEY = 'cabinet-pm-user';
 
 export const AuthProvider = ({ children }) => {
   const [user, setUser] = useState(null);
@@ -18,92 +12,107 @@ export const AuthProvider = ({ children }) => {
   const navigate = useNavigate();
 
   useEffect(() => {
-    // Check if user is logged in from localStorage
+    let cancelled = false;
     const checkAuth = async () => {
       try {
-        const savedUser = localStorage.getItem('cabinet-pm-user');
+        const savedUser = localStorage.getItem(STORAGE_KEY);
         if (savedUser) {
-          // Verify session is still valid by checking with backend
-          const response = await fetch('/api/auth/check');
-          if (response.ok) {
-            const data = await response.json();
-            if (data.authenticated) {
-              setUser(JSON.parse(savedUser));
-            } else {
-              localStorage.removeItem('cabinet-pm-user');
-            }
+          // Verify the server session is still valid.
+          const data = await api.checkAuth();
+          if (cancelled) return;
+          if (data && data.authenticated) {
+            setUser(JSON.parse(savedUser));
           } else {
-            // Session expired, clear storage
-            localStorage.removeItem('cabinet-pm-user');
+            localStorage.removeItem(STORAGE_KEY);
           }
         }
       } catch (error) {
         console.error('Auth check error:', error);
-        // If check fails, assume logged out
-        localStorage.removeItem('cabinet-pm-user');
+        // A 401 means logged out; anything else (server down) also means we
+        // cannot trust the stored login.
+        localStorage.removeItem(STORAGE_KEY);
       } finally {
-        setLoading(false);
+        if (!cancelled) setLoading(false);
       }
     };
-    
     checkAuth();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
-  const login = async (username, password) => {
-    try {
-      const result = await api.login(username, password);
-      if (result.success) {
-        const userData = { username };
-        setUser(userData);
-        // Persist to localStorage
-        localStorage.setItem('cabinet-pm-user', JSON.stringify(userData));
-        navigate('/dashboard');
-        return { success: true };
-      }
-      return { success: false, error: result.error };
-    } catch (error) {
-      return { success: false, error: 'Network error' };
-    }
-  };
+  // Any API call answered with 401 (server restarted, cookie expired) sends
+  // the user to the login page and brings them back afterwards.
+  useEffect(() => {
+    api.setUnauthorizedHandler(() => {
+      const here = window.location.pathname + window.location.search;
+      if (window.location.pathname === '/') return;
+      markSessionExpired(true);
+      localStorage.removeItem(STORAGE_KEY);
+      setUser(null);
+      navigate(`/?expired=1&next=${encodeURIComponent(here)}`, { replace: true });
+    });
+    return () => api.setUnauthorizedHandler(null);
+  }, [navigate]);
 
-  const register = async (userData) => {
-    try {
-      const result = await api.register(userData);
-      if (result.success) {
-        const user = { username: userData.username };
-        setUser(user);
-        // Persist to localStorage
-        localStorage.setItem('cabinet-pm-user', JSON.stringify(user));
-        navigate('/dashboard');
-        return { success: true };
-      }
-      return { success: false, error: result.error };
-    } catch (error) {
-      return { success: false, error: 'Network error' };
-    }
-  };
+  const completeLogin = useCallback(
+    (username, next) => {
+      const userData = { username };
+      markSessionExpired(false);
+      setUser(userData);
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(userData));
+      navigate(safeNextPath(next), { replace: true });
+    },
+    [navigate]
+  );
 
-  const logout = async () => {
+  const login = useCallback(
+    async (username, password, next) => {
+      try {
+        const result = await api.login(username, password);
+        if (result && result.success) {
+          completeLogin(username, next);
+          return { success: true };
+        }
+        return { success: false, error: result?.error || 'Login failed' };
+      } catch (error) {
+        return { success: false, error: errorMessage(error, 'Network error') };
+      }
+    },
+    [completeLogin]
+  );
+
+  const register = useCallback(
+    async (userData, next) => {
+      try {
+        const result = await api.register(userData);
+        if (result && result.success) {
+          completeLogin(userData.username, next);
+          return { success: true };
+        }
+        return { success: false, error: result?.error || 'Registration failed' };
+      } catch (error) {
+        return { success: false, error: errorMessage(error, 'Network error') };
+      }
+    },
+    [completeLogin]
+  );
+
+  const logout = useCallback(async () => {
     try {
       await api.logout();
-      setUser(null);
-      localStorage.removeItem('cabinet-pm-user');
-      navigate('/');
     } catch (error) {
       console.error('Logout error:', error);
-      setUser(null);
-      localStorage.removeItem('cabinet-pm-user');
-      navigate('/');
     }
-  };
+    setUser(null);
+    localStorage.removeItem(STORAGE_KEY);
+    navigate('/');
+  }, [navigate]);
 
-  const value = {
-    user,
-    loading,
-    login,
-    register,
-    logout,
-  };
+  const value = useMemo(
+    () => ({ user, loading, login, register, logout }),
+    [user, loading, login, register, logout]
+  );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 };

@@ -1,13 +1,31 @@
-import { useState, useEffect } from 'react';
-import api from '../services/api';
+import { useCallback, useEffect, useState } from 'react';
+import api, { errorMessage } from '../services/api';
+import useFlash from '../hooks/useFlash';
 import soundSystem from '../utils/sounds';
+import { isRedundant } from '../utils/nodes';
+import FlashMessage from './FlashMessage';
+
+function buildControllersStructure(diagList) {
+  const controllerMap = {};
+  diagList.forEach((diag) => {
+    if (!controllerMap[diag.controller_name]) {
+      controllerMap[diag.controller_name] = { name: diag.controller_name, cards: {} };
+    }
+    if (!controllerMap[diag.controller_name].cards[diag.card_number]) {
+      controllerMap[diag.controller_name].cards[diag.card_number] = [];
+    }
+    controllerMap[diag.controller_name].cards[diag.card_number].push(diag);
+  });
+  return Object.values(controllerMap);
+}
 
 export default function DiagnosticsAdvanced({ sessionId, isCompleted, customerId }) {
   const [controllers, setControllers] = useState([]);
   const [diagnostics, setDiagnostics] = useState([]);
   const [nodes, setNodes] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [message, setMessage] = useState(null);
+  const [message, showMessage, dismissMessage] = useFlash();
+  const [saving, setSaving] = useState(false);
   
   // Modal states
   const [showCardModal, setShowCardModal] = useState(false);
@@ -29,83 +47,43 @@ export default function DiagnosticsAdvanced({ sessionId, isCompleted, customerId
     { value: 'no_card', label: 'No Card', icon: '🚫', description: 'Card missing' },
   ];
 
-  useEffect(() => {
-    loadData();
-  }, [sessionId, customerId]);
-
-  const loadData = async () => {
+  const loadData = useCallback(async () => {
     try {
-      // Load diagnostics first
-      const diagResponse = await fetch(`/api/sessions/${sessionId}/diagnostics`);
-      let diagData = [];
-      if (diagResponse.ok) {
-        diagData = await diagResponse.json() || [];
-        setDiagnostics(diagData);
-      }
+      const [diagResult, maintenanceData, nodesResult] = await Promise.all([
+        api.getDiagnostics(sessionId),
+        api.getNodeMaintenance(sessionId),
+        api.getNodes(customerId),
+      ]);
+      const diagData = Array.isArray(diagResult) ? diagResult : [];
+      setDiagnostics(diagData);
 
-      // Load node maintenance to check which controllers are marked with errors
-      const maintenanceResponse = await fetch(`/api/sessions/${sessionId}/node-maintenance`);
-      let controllersMarkedWithErrors = [];
-      if (maintenanceResponse.ok) {
-        const maintenanceData = await maintenanceResponse.json();
-        // The "Errors" checkbox in Diagnostics: CHECKED = has errors
-        // Database field "no_errors_checked" - we need to invert this
-        // If the "Errors" checkbox is checked, no_errors_checked should be FALSE (has errors)
-        // So we show controllers where no_errors_checked is FALSE or missing
-        controllersMarkedWithErrors = Object.entries(maintenanceData)
-          .filter(([nodeId, data]) => data.no_errors_checked === false) // false = has errors
-          .map(([nodeId]) => parseInt(nodeId));
-      }
+      // The "Errors" checkbox in node maintenance: CHECKED = has errors, which
+      // is stored as no_errors_checked = false.
+      const controllersMarkedWithErrors = Object.entries(maintenanceData || {})
+        .filter(([, data]) => data && data.no_errors_checked === false)
+        .map(([nodeId]) => parseInt(nodeId, 10));
 
-      // Get unique controller names from existing diagnostics
-      const controllersWithIOErrors = [...new Set(diagData.map(d => d.controller_name))];
-      
-      // Load nodes
-      const nodesResponse = await fetch(`/api/customers/${customerId}/nodes`);
-      if (nodesResponse.ok) {
-        const nodesData = await nodesResponse.json();
-        // Show controllers that either:
-        // 1. Have I/O errors in diagnostics table, OR
-        // 2. Are marked with errors in node maintenance (no_errors_checked = false)
-        const controllerNodes = nodesData.filter(
-          (n) =>
-            ['Controller', 'CIOC', 'CSLS'].includes(n.node_type) &&
-            !n.node_name.endsWith('-partner') &&
-            (controllersWithIOErrors.includes(n.node_name) || controllersMarkedWithErrors.includes(n.id))
-        );
-        setNodes(controllerNodes);
-        buildControllersStructure(controllerNodes, diagData);
-      } else {
-        buildControllersStructure([], diagData);
-      }
+      const controllersWithIOErrors = [...new Set(diagData.map((d) => d.controller_name))];
+      const nodesData = Array.isArray(nodesResult) ? nodesResult : [];
+      // Show controllers that have I/O errors or are marked with errors.
+      const controllerNodes = nodesData.filter(
+        (n) =>
+          ['Controller', 'CIOC', 'CSLS', 'SIS'].includes(n.node_type) &&
+          !String(n.node_name || '').endsWith('-partner') &&
+          (controllersWithIOErrors.includes(n.node_name) || controllersMarkedWithErrors.includes(n.id))
+      );
+      setNodes(controllerNodes);
+      setControllers(buildControllersStructure(diagData));
     } catch (error) {
-      console.error('Error loading diagnostics:', error);
+      showMessage(`Could not load diagnostics: ${errorMessage(error)}`, 'error');
     } finally {
       setLoading(false);
     }
-  };
+  }, [sessionId, customerId, showMessage]);
 
-  const buildControllersStructure = (nodesList, diagList) => {
-    const controllerMap = {};
-
-    // Build from diagnostics
-    diagList.forEach((diag) => {
-      if (!controllerMap[diag.controller_name]) {
-        controllerMap[diag.controller_name] = { name: diag.controller_name, cards: {} };
-      }
-      if (!controllerMap[diag.controller_name].cards[diag.card_number]) {
-        controllerMap[diag.controller_name].cards[diag.card_number] = [];
-      }
-      controllerMap[diag.controller_name].cards[diag.card_number].push(diag);
-    });
-
-    setControllers(Object.values(controllerMap));
-  };
-
-  const showMessage = (text, type = 'info') => {
-    setMessage({ text, type });
-    setTimeout(() => setMessage(null), 5000);
-  };
+  useEffect(() => {
+    loadData();
+  }, [loadData]);
 
   const addCard = (controllerName) => {
     setCurrentController(controllerName);
@@ -142,22 +120,28 @@ export default function DiagnosticsAdvanced({ sessionId, isCompleted, customerId
       return;
     }
 
-    try {
-      const errors = selectedChannels.map((channel) => ({
-        controller_name: currentCard.controller,
-        card_number: currentCard.cardNumber,
-        channel_number: channel,
-        error_type: selectedErrorType,
-        description: errorDescription || errorTypes.find((t) => t.value === selectedErrorType)?.description || '',
-      }));
+    const errors = selectedChannels.map((channel) => ({
+      controller_name: currentCard.controller,
+      card_number: currentCard.cardNumber,
+      channel_number: channel,
+      error_type: selectedErrorType,
+      // canonical field name (CONTRACT.md); server also accepts `description`
+      error_description:
+        errorDescription || errorTypes.find((t) => t.value === selectedErrorType)?.description || '',
+    }));
 
-      for (const error of errors) {
-        await api.request(`/api/sessions/${sessionId}/diagnostics`, {
-          method: 'POST',
-          body: JSON.stringify(error),
-        });
+    setSaving(true);
+    const failures = [];
+    for (const diag of errors) {
+      try {
+        await api.addDiagnostic(sessionId, diag);
+      } catch (error) {
+        failures.push(`channel ${diag.channel_number}: ${errorMessage(error)}`);
       }
+    }
+    setSaving(false);
 
+    if (failures.length === 0) {
       soundSystem.playSuccess();
       showMessage(`Added ${errors.length} error(s) successfully`, 'success');
       setShowErrorModal(false);
@@ -166,11 +150,15 @@ export default function DiagnosticsAdvanced({ sessionId, isCompleted, customerId
       setErrorDescription('');
       setCurrentCard(null);
       setCurrentController(null);
-      loadData();
-    } catch (error) {
+    } else {
       soundSystem.playError();
-      showMessage('Error saving diagnostics', 'error');
+      showMessage(
+        `Saved ${errors.length - failures.length} of ${errors.length} error(s). Failed:\n${failures.join('\n')}`,
+        'error'
+      );
+      setShowErrorModal(false);
     }
+    loadData();
   };
 
   if (loading) {
@@ -183,20 +171,7 @@ export default function DiagnosticsAdvanced({ sessionId, isCompleted, customerId
 
   return (
     <div className="space-y-6">
-      {/* Message */}
-      {message && (
-        <div
-          className={`px-4 py-3 rounded-lg ${
-            message.type === 'success'
-              ? 'bg-green-900/50 text-green-200 border border-green-500'
-              : message.type === 'error'
-              ? 'bg-red-900/50 text-red-200 border border-red-500'
-              : 'bg-blue-900/50 text-blue-200 border border-blue-500'
-          }`}
-        >
-          {message.text}
-        </div>
-      )}
+      <FlashMessage message={message} onDismiss={dismissMessage} className="" />
 
       {/* Header */}
       <div>
@@ -234,7 +209,7 @@ export default function DiagnosticsAdvanced({ sessionId, isCompleted, customerId
                   <div>
                     <h4 className="text-lg font-semibold text-gray-100">
                       🎛️ {node.node_name}
-                      {node.is_redundant && <span className="ml-2 badge badge-green text-xs">Redundant</span>}
+                      {isRedundant(node) && <span className="ml-2 badge badge-green text-xs">Redundant</span>}
                     </h4>
                     <div className="text-sm text-gray-400 mt-1">
                       {cardNumbers.length} Card{cardNumbers.length !== 1 ? 's' : ''} | {totalErrors} Error{totalErrors !== 1 ? 's' : ''}
@@ -313,24 +288,22 @@ export default function DiagnosticsAdvanced({ sessionId, isCompleted, customerId
                     <td>{error.channel_number}</td>
                     <td>
                       <span className="badge badge-red text-xs">
-                        {error.error_type.replace(/_/g, ' ').toUpperCase()}
+                        {String(error.error_type || '').replace(/_/g, ' ').toUpperCase()}
                       </span>
                     </td>
-                    <td className="text-sm">{error.description}</td>
+                    <td className="text-sm">{error.error_description ?? error.description}</td>
                     {!isCompleted && (
                       <td>
                         <button
                           onClick={async () => {
                             if (!confirm('Delete this error?')) return;
                             try {
-                              await api.request(`/api/sessions/${sessionId}/diagnostics/${error.id}`, {
-                                method: 'DELETE',
-                              });
+                              await api.deleteDiagnostic(sessionId, error.id);
                               soundSystem.playSuccess();
                               loadData();
                             } catch (err) {
                               soundSystem.playError();
-                              showMessage('Error deleting', 'error');
+                              showMessage(`Error deleting: ${errorMessage(err)}`, 'error');
                             }
                           }}
                           className="text-red-400 hover:text-red-300"
@@ -525,7 +498,7 @@ export default function DiagnosticsAdvanced({ sessionId, isCompleted, customerId
               </button>
               <button
                 onClick={saveErrors}
-                disabled={!selectedErrorType}
+                disabled={!selectedErrorType || saving}
                 className="btn btn-primary"
               >
                 Add Error(s)

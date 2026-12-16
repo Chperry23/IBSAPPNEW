@@ -1,0 +1,13 @@
+Node Name,Type,Model,Description,Serial,Firmware,Version,Status,Redundant,OS Name,OS Service Pack,Bios Version,OEM Type Description,SMS Filter,SMS Type
+CTRL-01,Controller,SX Controller,Sample controller 1,SAMPLE-0001,14.3.1,14.3.1,Good,Yes,,,,,,
+CTRL-02,Controller,SX Controller,Sample controller 2,SAMPLE-0002,14.3.1,14.3.1,Good,Yes,,,,,,
+CTRL-03,Controller,MX Controller,Sample controller 3,SAMPLE-0003,14.3.1,14.3.1,Good,No,,,,,,
+CIOC-01,CIOC,CHARM I/O Card,Sample CIOC 1,SAMPLE-0101,14.3.1,14.3.1,Good,Yes,,,,,,
+CIOC-02,CIOC,CHARM I/O Card,Sample CIOC 2,SAMPLE-0102,14.3.1,14.3.1,Good,Yes,,,,,,
+OPS-01,Local Operator,Workstation,Sample operator station 1,SAMPLE-0201,,14.3.1,Good,No,Windows 10 Enterprise LTSC,,SAMPLE-BIOS-1.0,Sample Workstation,,
+OPS-02,Local Operator,Workstation,Sample operator station 2,SAMPLE-0202,,14.3.1,Good,No,Windows 10 Enterprise LTSC,,SAMPLE-BIOS-1.0,Sample Workstation,,
+APP-01,Local Application,Server,Sample application station,SAMPLE-0301,,14.3.1,Good,No,Windows Server 2019,,SAMPLE-BIOS-2.0,Sample Server,,
+PROPLUS-01,Local ProfessionalPlus,Server,Sample ProfessionalPlus,SAMPLE-0401,,14.3.1,Good,No,Windows Server 2019,,SAMPLE-BIOS-2.0,Sample Server,,
+SW-01,Smart Network Devices,Managed Switch,Sample switch 1,SAMPLE-0501,1.2.3,,Good,No,,,,,,
+SW-02,Smart Network Devices,Managed Switch,Sample switch 2,SAMPLE-0502,1.2.3,,Good,No,,,,,,
+PS-01,Power Supply,Bulk Power Supply,Sample power supply,SAMPLE-0601,,,Good,No,,,,,,

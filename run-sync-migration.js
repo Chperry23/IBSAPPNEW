@@ -8,31 +8,8 @@ const sqlite3 = require('sqlite3').verbose();
 const path = require('path');
 const fs = require('fs');
 
-// Find the database
-const isPackaged = typeof process.pkg !== 'undefined';
-const possiblePaths = [
-  path.join(process.cwd(), 'cabinet_pm_tablet.db'),
-  path.join(__dirname, 'cabinet_pm_tablet.db'),
-  path.join(__dirname, 'data', 'cabinet_pm_tablet.db'),
-  path.join(__dirname, 'dist', 'CabinetPM-v2.1.0', 'data', 'cabinet_pm_tablet.db'),
-  'C:\\IBS APP\\TABLET-DEPLOYMENT\\cabinet_pm_tablet.db',
-  'C:\\IBS APP\\TABLET-DEPLOYMENT\\dist\\CabinetPM-v2.1.0\\data\\cabinet_pm_tablet.db'
-];
-
-let dbPath = null;
-for (const p of possiblePaths) {
-  if (fs.existsSync(p)) {
-    dbPath = p;
-    break;
-  }
-}
-
-if (!dbPath) {
-  console.error('❌ Could not find database file!');
-  console.log('Searched paths:');
-  possiblePaths.forEach(p => console.log(`  - ${p}`));
-  process.exit(1);
-}
+// LEGACY: requires an explicit DB path and backs it up first (see legacy-script-guard.js)
+const dbPath = require('./legacy-script-guard')(__filename);
 
 console.log(`✅ Found database: ${dbPath}`);
 console.log('');

@@ -1,7 +1,9 @@
-import { useState, useEffect } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useParams, Link, useNavigate } from 'react-router-dom';
 import Layout from '../components/Layout';
-import api from '../services/api';
+import FlashMessage from '../components/FlashMessage';
+import api, { errorMessage } from '../services/api';
+import useFlash from '../hooks/useFlash';
 import soundSystem from '../utils/sounds';
 
 export default function CustomerDetail() {
@@ -9,38 +11,39 @@ export default function CustomerDetail() {
   const navigate = useNavigate();
   const [customer, setCustomer] = useState(null);
   const [sessions, setSessions] = useState([]);
-  const [loading, setLoading] = useState(true);
-  const [message, setMessage] = useState(null);
+  const [loadState, setLoadState] = useState('loading'); // loading | loaded | notfound | error
+  const [loadError, setLoadError] = useState(null);
+  const [message, showMessage, dismissMessage] = useFlash();
   const [activeTab, setActiveTab] = useState('active');
   const [showEditModal, setShowEditModal] = useState(false);
   const [showNewSessionModal, setShowNewSessionModal] = useState(false);
   const [showEditSessionModal, setShowEditSessionModal] = useState(false);
   const [editingSession, setEditingSession] = useState(null);
 
+  const loadCustomerData = useCallback(
+    () =>
+      Promise.all([api.getCustomer(id), api.getSessions()]).then(
+        ([customerData, allSessions]) => {
+          setCustomer(customerData);
+          setSessions((Array.isArray(allSessions) ? allSessions : []).filter((s) => String(s.customer_id) === String(id)));
+          setLoadState('loaded');
+        },
+        (error) => {
+          if (error.status === 404) {
+            setLoadState('notfound');
+          } else {
+            setLoadError(errorMessage(error, 'Error loading customer data'));
+            setLoadState('error');
+          }
+        }
+      ),
+    [id]
+  );
+
   useEffect(() => {
     loadCustomerData();
-  }, [id]);
+  }, [loadCustomerData]);
 
-  const loadCustomerData = async () => {
-    try {
-      const [customerData, allSessions] = await Promise.all([
-        api.getCustomer(id),
-        api.getSessions(),
-      ]);
-      setCustomer(customerData);
-      setSessions(allSessions.filter(s => s.customer_id.toString() === id));
-    } catch (error) {
-      console.error('Error loading customer:', error);
-      showMessage('Error loading customer data', 'error');
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const showMessage = (text, type = 'info') => {
-    setMessage({ text, type });
-    setTimeout(() => setMessage(null), 5000);
-  };
 
   const handleUpdateCustomer = async (e) => {
     e.preventDefault();
@@ -57,7 +60,7 @@ export default function CustomerDetail() {
         showMessage(result.error || 'Error updating customer', 'error');
       }
     } catch (error) {
-      showMessage('Error updating customer', 'error');
+      showMessage(`Error updating customer: ${errorMessage(error)}`, 'error');
     }
   };
 
@@ -80,14 +83,14 @@ export default function CustomerDetail() {
         showMessage(result.error || 'Error creating session', 'error');
       }
     } catch (error) {
-      showMessage('Error creating session', 'error');
+      showMessage(`Error creating session: ${errorMessage(error)}`, 'error');
     }
   };
 
   const activeSessions = sessions.filter(s => s.status !== 'completed');
   const completedSessions = sessions.filter(s => s.status === 'completed');
 
-  if (loading) {
+  if (loadState === 'loading') {
     return (
       <Layout>
         <div className="flex items-center justify-center h-64">
@@ -97,14 +100,25 @@ export default function CustomerDetail() {
     );
   }
 
-  if (!customer) {
+  if (loadState !== 'loaded' || !customer) {
     return (
       <Layout>
         <div className="text-center py-12">
-          <p className="text-gray-400">Customer not found</p>
-          <Link to="/customers" className="btn btn-primary mt-4">
-            Back to Customers
-          </Link>
+          <div className="text-5xl mb-4">{loadState === 'notfound' ? '🔍' : '⚠️'}</div>
+          <p className="text-gray-300 text-lg">
+            {loadState === 'notfound' ? 'Customer not found' : 'Could not load this customer'}
+          </p>
+          {loadError && <p className="text-red-300 mt-2">{loadError}</p>}
+          <div className="flex gap-3 justify-center mt-4">
+            {loadState === 'error' && (
+              <button onClick={loadCustomerData} className="btn btn-primary">
+                Retry
+              </button>
+            )}
+            <Link to="/customers" className="btn btn-secondary">
+              Back to Customers
+            </Link>
+          </div>
         </div>
       </Layout>
     );
@@ -143,20 +157,7 @@ export default function CustomerDetail() {
         </div>
       </div>
 
-      {/* Message */}
-      {message && (
-        <div
-          className={`mb-6 px-4 py-3 rounded-lg ${
-            message.type === 'success'
-              ? 'bg-green-900/50 text-green-200 border border-green-500'
-              : message.type === 'error'
-              ? 'bg-red-900/50 text-red-200 border border-red-500'
-              : 'bg-blue-900/50 text-blue-200 border border-blue-500'
-          }`}
-        >
-          {message.text}
-        </div>
-      )}
+      <FlashMessage message={message} onDismiss={dismissMessage} />
 
       {/* Customer Info & Quick Actions */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 mb-8">
@@ -344,7 +345,7 @@ export default function CustomerDetail() {
                                 }
                               } catch (error) {
                                 soundSystem.playError();
-                                showMessage('Error completing session', 'error');
+                                showMessage(`Error completing session: ${errorMessage(error)}`, 'error');
                               }
                             }}
                             className="text-green-400 hover:text-green-300 font-medium"
@@ -548,7 +549,7 @@ export default function CustomerDetail() {
                   }
                 } catch (error) {
                   soundSystem.playError();
-                  showMessage('Error updating session', 'error');
+                  showMessage(`Error updating session: ${errorMessage(error)}`, 'error');
                 }
               }}
             >
@@ -594,7 +595,7 @@ export default function CustomerDetail() {
                       }
                     } catch (error) {
                       soundSystem.playError();
-                      showMessage('Error deleting session', 'error');
+                      showMessage(`Error deleting session: ${errorMessage(error)}`, 'error');
                     }
                   }}
                   className="btn btn-danger"
